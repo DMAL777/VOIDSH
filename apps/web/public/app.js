@@ -1,0 +1,585 @@
+/**
+ * VoidSH 最薄浏览器界面（M0：输入、流式输出、停止）。
+ * 零外部资源：不加载远程脚本、字体、分析（规划 §2 职责表对 apps/web 的硬约束）。
+ * 会话令牌来自首页注入的 meta，写请求带 X-VSH-Token 头做双提交校验。
+ */
+const token = document.querySelector('meta[name="vsh-token"]')?.getAttribute("content") ?? "";
+
+const thread = document.getElementById("thread");
+const authBox = document.getElementById("authorizations");
+const authList = document.getElementById("authList");
+const statusLine = document.getElementById("status");
+const input = document.getElementById("input");
+const sendBtn = document.getElementById("send");
+const stopBtn = document.getElementById("stop");
+const connLine = document.getElementById("conn");
+const connSelect = document.getElementById("connSelect");
+const egressBox = document.getElementById("egress");
+
+let runId = null;
+let lastSeq = 0;
+let source = null;
+// busy：提交在途或任务还在跑；这段时间一律不再发第二份任务。
+let busy = false;
+// stopIntent：提交还没回来时按下的停止，等 runId 到手只对「这个新任务」兑现一次。
+let stopIntent = false;
+// canceling：取消请求在途，连按停止不重发。
+let canceling = false;
+// storeFailure：恢复记录写不进去要在连接行说明，不能静默丢掉。
+let storeFailure = false;
+// terminalSeen：任务终态已经入账，取消接口的迟到答复不许再改写状态行。
+let terminalSeen = false;
+
+const STORE_KEY = "vsh.run";
+const EOL = String.fromCharCode(10);
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { "content-type": "application/json", "x-vsh-token": token, ...(options.headers ?? {}) },
+    credentials: "same-origin",
+  });
+  // 204 表示「没有内容」（例如事件流游标已读到终态），既不是失败也不是空 JSON。
+  if (response.status === 204) return null;
+  const text = await response.text();
+  let body = null;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+  }
+  if (!response.ok) {
+    // 宿主把失败写成 { error: 错误码, detail?: 说明 }（apps/host/src/http.ts）。
+    // 统一在此抛错，调用方必须显式反馈：401/403/404 不得当成成功渲染。
+    const error = new Error(body?.detail ?? `HTTP ${response.status}`);
+    error.status = response.status;
+    error.code = body?.error;
+    throw error;
+  }
+  return body;
+}
+
+/** 把宿主错误码翻成中文提示；未知码保留原码，便于用户回报。 */
+function describeError(error) {
+  const labels = {
+    VSH_E_HOST_UNAUTHENTICATED: "本地会话已失效，刷新页面重新取得令牌",
+    VSH_E_HOST_ORIGIN_REJECTED: "请求来源被宿主拒绝",
+    VSH_E_RUN_NOT_FOUND: "这个任务已经不在宿主里了",
+  };
+  const label = labels[error?.code];
+  if (label) return label;
+  return error?.code ? `${error.code}：${error.message}` : (error?.message ?? "网络不可用");
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function clearHint() {
+  thread.querySelector(".hint")?.remove();
+}
+
+/** 一条 run 内的块级渲染：messageId 对应助手消息，callId 对应工具调用。 */
+const blocks = new Map();
+
+function messageNode(messageId) {
+  let node = blocks.get(messageId);
+  if (!node) {
+    node = el("div", "msg");
+    node.append(el("div", "who", "助手"));
+    node.append(el("div", "body", ""));
+    blocks.set(messageId, node);
+    thread.append(node);
+  }
+  return node;
+}
+
+function toolNode(callId) {
+  let node = blocks.get(callId);
+  if (!node) {
+    node = el("div", "tool");
+    node.append(el("div", "who", "工具调用"));
+    node.append(el("pre", "args", ""));
+    node.append(el("div", "result", ""));
+    blocks.set(callId, node);
+    thread.append(node);
+  }
+  return node;
+}
+
+function render(event) {
+  const e = event.event;
+  // 旧运行（或别的运行）的迟到事件不得改写当前视图：只渲染属于当前 run 的事件。
+  if (e?.runId && runId && e.runId !== runId) return;
+  clearHint();
+  switch (e.type) {
+    case "run_started":
+      statusLine.textContent = "运行中";
+      break;
+    case "message_start":
+      messageNode(e.messageId);
+      break;
+    case "text_delta":
+      messageNode(e.messageId).querySelector(".body").textContent += e.delta;
+      break;
+    case "thinking_delta": {
+      const node = messageNode(e.messageId);
+      let thinking = node.querySelector(".thinking");
+      if (!thinking) {
+        thinking = el("div", "thinking", "");
+        node.append(thinking);
+      }
+      thinking.textContent += e.delta;
+      break;
+    }
+    case "message_end":
+      if (e.stopReason === "aborted") statusLine.textContent = "已停止";
+      break;
+    case "tool_requested": {
+      const node = toolNode(e.callId);
+      node.querySelector(".who").textContent = `工具调用：${e.tool}`;
+      node.querySelector(".args").textContent = e.argsSummary || "（无参数）";
+      node.querySelector(".result").textContent = "等待授权…";
+      break;
+    }
+    case "authorization_required":
+      renderAuthorization(e.request);
+      break;
+    case "authorization_decided": {
+      setStatusForRequest(e.requestId, e.decision);
+      break;
+    }
+    case "tool_finished": {
+      const node = toolNode(e.callId);
+      node.querySelector(".result").textContent = `${e.ok ? "完成" : "失败"}：${e.summary || ""}`;
+      node.classList.toggle("failed", !e.ok);
+      break;
+    }
+    case "file_change": {
+      const node = el("div", "change", `${e.kind === "created" ? "新建" : "覆盖"} ${e.target}（${e.bytes} 字节${e.recoverable ? "，已留可恢复副本" : ""}）`);
+      thread.append(node);
+      break;
+    }
+    case "notice": {
+      const node = el("div", `notice ${e.level}`, `${e.level === "error" ? "错误" : "提示"} ${e.code}${e.detail ? `（${e.detail}）` : ""}`);
+      thread.append(node);
+      break;
+    }
+    case "run_finished":
+      finishRun(e.status, e.reason);
+      break;
+  }
+}
+
+function setStatusForRequest(requestId, decision) {
+  const card = authList.querySelector(`[data-request="${requestId}"]`);
+  if (!card) return;
+  card.classList.add("settled");
+  card.querySelector(".verdict").textContent = decision === "approved" ? "已批准" : decision === "denied" ? "已拒绝" : decision === "expired" ? "已过期" : "参数已变化";
+  card.querySelectorAll("button").forEach((button) => (button.disabled = true));
+}
+
+function renderAuthorization(request) {
+  // 快照的 pending 与事件流的 authorization_required 是同一件事的两种投递，
+  // 卡片按 requestId 归一：已存在就只复用，不再新建第二张。
+  const already = authList.querySelector(`[data-request="${request.id}"]`);
+  if (already) return already;
+  statusLine.textContent = "等待授权";
+  authBox.hidden = false;
+  const card = el("div", "auth");
+  card.dataset.request = request.id;
+  card.append(el("div", "verdict", "等待你的决定"));
+  card.append(el("div", "row", `能力：${request.capability}`));
+  card.append(el("div", "row", `操作：${request.operation}`));
+  card.append(el("div", "row", `目标：${request.normalizedTarget}`));
+  card.append(el("div", "row", `参数摘要：${request.argsDigest}`));
+  card.append(el("div", "row", `有效期至：${new Date(request.expiresAt).toLocaleTimeString("zh-CN")}`));
+  const actions = el("div", "actions");
+  for (const [label, decision, kind] of [["批准", "approved", "primary"], ["拒绝", "denied", "ghost"]]) {
+    const button = el("button", kind, label);
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      const buttons = actions.querySelectorAll("button");
+      for (const b of buttons) b.disabled = true;
+      try {
+        const reply = await api(`/api/authorizations/${encodeURIComponent(request.id)}`, { method: "POST", body: JSON.stringify({ decision }) });
+        // 宿主的决定接口恒 200，受理与否在应答体里（apps/host/src/http.ts：{decided}）。
+        // decided:false 表示这条决定没被受理（请求不存在、已被决定或已过期），
+        // 绝不能就地显示成已批准；最终结果以宿主推来的 authorization_decided 为准。
+        if (reply?.decided !== true) {
+          if (!card.classList.contains("settled")) {
+            statusLine.textContent = "决定未受理：请求可能已被决定或已过期，以事件流为准（可重试）";
+            for (const b of buttons) b.disabled = false;
+          }
+          return;
+        }
+        // decided:true 只说明宿主受理了这次决定，最终结果以宿主推来的 authorization_decided 为准。
+        // 事件未到时卡片保持等待确认：不就地定案，按钮保持禁用防重复提交。
+        // 宿主事件先定案时，迟到的成功应答也不得改写卡片。
+        if (card.classList.contains("settled")) return;
+        statusLine.textContent = "决定已提交，等待宿主确认";
+      } catch (error) {
+        // 迟到的失败同样不得改写已定案的卡片，也不得把按钮重新启用。
+        if (card.classList.contains("settled")) return;
+        statusLine.textContent = `决定提交失败：${describeError(error)}（可重试）`;
+        for (const b of buttons) b.disabled = false;
+      }
+    });
+    actions.append(button);
+  }
+  card.append(actions);
+  authList.append(card);
+}
+
+function finishRun(status, reason) {
+  terminalSeen = true;
+  busy = false;
+  canceling = false;
+  stopIntent = false;
+  // 终态即清掉当前任务编号：此后按停止只会被当作「提交在途」的意图，
+  // 不会再拿旧编号去发取消；新任务的编号由下一次提交写入。
+  runId = null;
+  stopBtn.disabled = true;
+  sendBtn.disabled = false;
+  const labels = { succeeded: "完成", failed: "失败", cancelled: "已取消" };
+  const reasons = {
+    VSH_E_ENGINE_CANCELLED: "用户停止",
+    VSH_E_GATEWAY_STREAM_INTERRUPTED: "模型流中断",
+    VSH_E_GATEWAY_UNAUTHORIZED: "网关未授权",
+    VSH_E_GATEWAY_TIMEOUT: "网关超时",
+    VSH_E_POLICY_DENIED: "策略拒绝",
+    VSH_E_POLICY_EXPIRED: "授权已过期",
+    VSH_E_TOOL_FAILED: "工具执行失败",
+  };
+  // 终态原因要留着：刷新恢复后也能看出是停止、失败还是中断。
+  statusLine.textContent = `${labels[status] ?? status}${reason ? `（${reasons[reason] ?? reason}）` : ""}`;
+  // 终态之前预约过的重连必须撤掉：否则 300ms 到点会重开一条没人要的流，
+  // 断流/重连痕迹也会一直挂在连接行上。终态后流按设计关闭，痕迹一并清掉。
+  if (retryTimer !== null) {
+    window.clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  streamInterrupted = false;
+  streamReconnected = false;
+  paintConnection();
+  source?.close();
+  source = null;
+}
+
+let streamInterrupted = false;
+let streamReconnected = false;
+let streamDead = false;
+let streamRetries = 0;
+let connectionSummary = "";
+let pageClosing = false;
+let retryTimer = null;
+
+/** 连续重连失败上限：到限视为永久关闭，停止重连并提示刷新，不无限重开。 */
+const MAX_STREAM_RETRIES = 5;
+
+/** 连接行同时给出当前连接与事件流状态：断线痕迹不会被后续事件冲掉。 */
+function paintConnection() {
+  let suffix = streamDead
+    ? " · 事件流已永久关闭（多次重连失败），请刷新页面恢复"
+    : streamInterrupted ? " · 事件流中断，正在按已确认位置重连" : streamReconnected ? " · 事件流已重连" : "";
+  if (storeFailure) suffix += " · 恢复记录没存下（刷新后不能续传）";
+  connLine.textContent = `${connectionSummary}${suffix}`;
+}
+
+/** 永久关闭：停掉这条流并释放引用。只置 streamDead 不 close 的话，原生
+ * EventSource 在浏览器侧仍可能自动重连，绕开页面上限用旧游标重放。 */
+function markStreamDead() {
+  streamDead = true;
+  streamInterrupted = false;
+  paintConnection();
+  source?.close();
+  source = null;
+}
+
+function openStream(id, since) {
+  source?.close();
+  // 每条流认自己：回调和重连计时器都先核对「这条流还是不是当前流」。
+  // 同一 run 的旧流对象可能还活着（浏览器重放、未关干净的旧连接），它捕获的
+  // 回调迟到触发时不得改游标、不得写视图、不得触发重连。
+  const self = new EventSource(`/api/runs/${encodeURIComponent(id)}/events?since=${since}`);
+  source = self;
+  self.onmessage = (message) => {
+    if (source !== self) return;
+    const payload = JSON.parse(message.data);
+    // 先过滤旧流与异任务的帧，再更新游标：异任务帧不得推进续传位置，
+    // 否则之后正常的低序号事件会被当成重复吞掉。归属看内层事件 runId
+    // （SequencedEvent 顶层没有 runId；runId 为 null 的全局帧放行）。
+    const owner = payload.event?.runId ?? null;
+    if (owner !== null && owner !== runId) return;
+    // 连接活着：连续失败计数清零。
+    streamRetries = 0;
+    // 浏览器 EventSource 重连沿用当初的 URL，宿主会把旧事件重放：
+    // 只接受比已确认游标更新的事件，重复序号不回写。
+    if (payload.seq <= lastSeq) return;
+    lastSeq = payload.seq;
+    if (streamInterrupted) {
+      streamInterrupted = false;
+      streamReconnected = true;
+      paintConnection();
+    }
+    render(payload);
+    // 游标按「这条流所属的任务」写存储：终态把活动身份清掉后，
+    // 存储仍须指向刚收尾的任务，刷新恢复才找得回终态与原因。
+    writeStore(id);
+  };
+  self.onerror = () => {
+    // 旧流的迟到错误：与当前流无关，不得触发重连或改写断流痕迹。
+    if (source !== self) return;
+    // 不依赖 EventSource 的自动重连（它按旧游标重放）。页面自己按 lastSeq 重开一条流，
+    // 期间绝不重新提交任务；页面已关闭则不再重连。
+    if (pageClosing) return;
+    // 终态已确认：流按设计关闭，迟到的错误不得再开新流。
+    if (terminalSeen) return;
+    // 已到重连上限：视为永久关闭，停止重连并提示刷新恢复。
+    if (streamDead) return;
+    // readyState=2（CLOSED）是原生 EventSource 的永久关闭：再预约重连没有
+    // 意义，立即停、主动关流、提示刷新。
+    if (self.readyState === 2) {
+      markStreamDead();
+      return;
+    }
+    streamInterrupted = true;
+    paintConnection();
+    if (retryTimer !== null) return;
+    if (streamRetries >= MAX_STREAM_RETRIES) {
+      markStreamDead();
+      return;
+    }
+    streamRetries += 1;
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      // 计时器也认当前流：期间已经换过流（终态、新提交）就不再重开。
+      if (source !== self) return;
+      if (pageClosing || !runId || terminalSeen) return;
+      openStream(runId, lastSeq);
+    }, 300);
+  };
+}
+
+/** 把「接着看哪一条事件」写进本地存储；写失败只影响刷新续传，要如实标出来。 */
+function writeStore(id) {
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify({ runId: id, lastSeq }));
+    if (storeFailure) {
+      storeFailure = false;
+      paintConnection();
+    }
+  } catch {
+    storeFailure = true;
+    paintConnection();
+  }
+}
+
+/**
+ * 发出一次取消。取消只是请求：宿主回 cancelled:true 也只说「正在停止」，
+ * 真正的终态由事件流的 run_finished 确认；回 cancelled:false 就写明未生效。
+ */
+function requestStop(id) {
+  if (canceling) return;
+  canceling = true;
+  api(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" })
+    .then((body) => {
+      // 应答属于旧任务（编号已换或已清）：不碰新任务的在途标志，也不碰状态行。
+      if (runId !== id) return;
+      canceling = false;
+      // 终态可能比这次取消的答复先到页面；那种情况下别把已经确认的结果改写回「正在停止」。
+      if (terminalSeen) return;
+      if (body?.cancelled === true) {
+        statusLine.textContent = "正在停止";
+      } else {
+        statusLine.textContent = "停止未生效：任务可能已经结束或已被停止";
+      }
+    })
+    .catch((error) => {
+      if (runId !== id) return;
+      canceling = false;
+      if (terminalSeen) return;
+      statusLine.textContent = `停止失败：${describeError(error)}`;
+    });
+}
+
+async function submit() {
+  // 启动恢复、提交在途、运行中统一挡住重复提交；输入保留，让用户看清还没发出去。
+  if (busy) {
+    statusLine.textContent = runId ? "上一次任务还在运行" : "正在提交，请稍候";
+    return;
+  }
+  const prompt = input.value.trim();
+  if (!prompt) return;
+  busy = true;
+  terminalSeen = false;
+  // 提交一开始就清掉旧的活动身份：恢复失败残留的编号不得在提交在途时被停止命中。
+  runId = null;
+  input.value = "";
+  sendBtn.disabled = true;
+  stopBtn.disabled = false;
+  blocks.clear();
+  clearHint();
+  thread.append(el("div", "msg user", prompt));
+  let body = null;
+  try {
+    body = await api("/api/runs", {
+      method: "POST",
+      body: JSON.stringify({ prompt, session: "web", ...(connSelect.value ? { connection: connSelect.value } : {}) }),
+    });
+  } catch (error) {
+    // 网络异常：不假称已发送、不自动重发，把发送键交还给用户。
+    // 停止意图随这次提交一起作废：没有任务编号可兑现，留着会误伤下一次提交。
+    busy = false;
+    stopIntent = false;
+    statusLine.textContent = `发送失败：${describeError(error)}`;
+    sendBtn.disabled = false;
+    stopBtn.disabled = true;
+    return;
+  }
+  if (!body?.runId) {
+    busy = false;
+    stopIntent = false;
+    statusLine.textContent = "发送失败：宿主没有返回任务编号";
+    sendBtn.disabled = false;
+    stopBtn.disabled = true;
+    return;
+  }
+  runId = body.runId;
+  lastSeq = 0;
+  writeStore(runId);
+  // 新任务拿到全新的流：上一轮的断线/永久关闭痕迹全部作废。
+  streamInterrupted = false;
+  streamReconnected = false;
+  streamDead = false;
+  streamRetries = 0;
+  paintConnection();
+  openStream(runId, 0);
+  if (stopIntent) {
+    // 提交未返回时按过停止：意图只对这个新任务兑现一次，不碰任何旧编号。
+    stopIntent = false;
+    requestStop(runId);
+  }
+}
+
+sendBtn.addEventListener("click", () => void submit());
+stopBtn.addEventListener("click", () => {
+  if (!runId) {
+    if (busy) {
+      stopIntent = true;
+      statusLine.textContent = "正在提交，停止将在任务建立后立即生效";
+    }
+    return;
+  }
+  requestStop(runId);
+});
+
+// 中文输入法：组合输入过程中的回车（选词、确认候选）不得触发发送。
+// 规划把这条列为 M2 的实测验收项，这里先按 isComposing 与 keyCode 229 双重判断实现。
+input.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey) return;
+  if (event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  submit();
+});
+
+document.querySelector(".audit summary")?.addEventListener("click", async () => {
+  try {
+    const body = await api("/api/egress");
+    egressBox.textContent =
+      (body?.egress ?? [])
+        .map((row) => `${row.at.slice(11)} ${row.outcome.padEnd(16)} ${row.host}:${row.port}${row.path}`)
+        .join(EOL) || "（无记录）";
+  } catch (error) {
+    egressBox.textContent = `出口记录读取失败：${describeError(error)}`;
+  }
+});
+
+async function boot() {
+  let body;
+  try {
+    body = await api("/api/session");
+  } catch (error) {
+    connLine.textContent = "会话失效";
+    statusLine.textContent = `未连接：${describeError(error)}`;
+    return;
+  }
+  const connections = body?.connections ?? [];
+  connSelect.innerHTML = "";
+  for (const c of connections) {
+    const option = document.createElement("option");
+    option.value = c.id;
+    option.textContent = `${c.id} · ${c.modelId}`;
+    connSelect.append(option);
+  }
+  connectionSummary = connections
+    .map((c) => `${c.id} → ${new URL(c.baseUrl).host} · 模型 ${c.modelId} · 凭据引用 ${c.credentialRef}`)
+    .join("；");
+  paintConnection();
+
+  // 刷新恢复：按 localStorage 里的 runId + seq 向宿主续传事件，不重新提交任务。
+  let stored = null;
+  try {
+    stored = JSON.parse(localStorage.getItem(STORE_KEY) ?? "null");
+  } catch {}
+  if (!stored?.runId) return;
+  // 恢复期间同样不许提交；每条提前退出的路径都要把状态放回去，别把页面锁死。
+  busy = true;
+  terminalSeen = false;
+  runId = stored.runId;
+  lastSeq = 0;
+  let snapshot;
+  try {
+    snapshot = await api(`/api/runs/${encodeURIComponent(runId)}`);
+  } catch (error) {
+    busy = false;
+    // 恢复失败：活动身份一并清掉，残留的旧编号不得被停止命中。
+    runId = null;
+    statusLine.textContent = `恢复失败：${describeError(error)}`;
+    try {
+      localStorage.removeItem(STORE_KEY);
+    } catch {}
+    return;
+  }
+  if (!snapshot?.events?.length) {
+    busy = false;
+    // 空快照：无事可恢复，活动身份同样清掉。
+    runId = null;
+    return;
+  }
+  let terminalReason = null;
+  for (const event of snapshot.events) {
+    if (event.event?.type === "run_finished") terminalReason = event.event.reason ?? null;
+    render(event);
+  }
+  lastSeq = snapshot.events[snapshot.events.length - 1].seq;
+  for (const request of snapshot.pending ?? []) renderAuthorization(request);
+  if (snapshot.status && !["succeeded", "failed", "cancelled"].includes(snapshot.status)) {
+    stopBtn.disabled = false;
+    sendBtn.disabled = true;
+    openStream(runId, lastSeq);
+  } else {
+    // 终态原因从叙述里的 run_finished 取，刷新后也要显示「已取消（用户停止）」这类可辨认说明。
+    finishRun(snapshot.status, terminalReason ?? undefined);
+  }
+}
+
+// 关闭页面只关流：不发取消、不留连接，也不在页面已卸载后继续重连。
+if (typeof window !== "undefined" && window.addEventListener) {
+  window.addEventListener("pagehide", () => {
+    pageClosing = true;
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    source?.close();
+    source = null;
+  });
+}
+
+boot();

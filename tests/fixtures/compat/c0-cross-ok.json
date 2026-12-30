@@ -1,0 +1,1 @@
+{"id":"c0-cross-ok","type":"cross","ends":["desktop","web","mobile"],"entry":"entries/cross.js","version":"^0.2.0","deps":{},"patch":{"insert":[{"id":"c0-cross-ok","name":"@example/c0-cross","config":{}}]},"refEnv":{"dsh":"0.2.2-rc.5"}}

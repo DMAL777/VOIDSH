@@ -1,0 +1,1 @@
+{"id":"c0-bad-install-script","type":"tool","entry":"entries/tool.js","version":"^0.2.0","deps":{},"scripts":{"install":"node setup.js"},"patch":{"insert":[{"id":"c0-bad-install-script","name":"@example/x","config":{}}]},"refEnv":{"dsh":"0.2.2-rc.5"}}

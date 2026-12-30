@@ -1,0 +1,32 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.data/
+.upstream-audit/
+coverage/
+
+# 本机配置、密钥、会话及调试产物
+.env
+.env.*
+!.env.example
+*.local.json
+*.local.yml
+*.local.yaml
+*.key
+*.pem
+*.pfx
+*.p12
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.har
+*.pcap*
+playwright-report/
+test-results/
+
+# 本地调试产物（curl 输出、cookie jar），不进入版本库
+.tmp/
+# 本地模拟运行工作区
+/scratch/

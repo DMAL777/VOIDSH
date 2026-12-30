@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+# 不放行任何构建脚本。protobufjs 来自本原型未使用的 provider 依赖链（pi-ai 的 aws/anthropic provider 支路）；
+# pnpm 12 的 strictDepBuilds 会把「有构建脚本但被忽略」当成安装失败。这里保持 ignore-scripts=true（见 .npmrc），
+# 仅关闭 hard fail，并在 docs/PROGRESS.md 记录这条依赖债务。
+strictDepBuilds: false
+

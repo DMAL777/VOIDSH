@@ -1,0 +1,16 @@
+{
+  "name": "@voidsh/host",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "main": "./src/main.ts",
+  "exports": { ".": "./src/main.ts" },
+  "dependencies": {
+    "@deepseek-ai/cordis": "4.3.0",
+    "@voidsh/contracts": "workspace:*",
+    "@voidsh/core": "workspace:*",
+    "@voidsh/policy": "workspace:*",
+    "@voidsh/engine-pi": "workspace:*",
+    "@voidsh/model-gateway": "workspace:*"
+  }
+}

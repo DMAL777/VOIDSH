@@ -1,0 +1,1 @@
+{"id":"c0-ui-zh-ok","type":"ui","slot":"conversation.composer.dock","label":"示例插件·中文保真","entry":"entries/ui-zh.js","version":"^0.2.0","deps":{},"patch":{"insert":[{"id":"c0-ui-zh-ok","name":"@example/c0-ui-zh","config":{"标题":"示例"}}]},"refEnv":{"dsh":"0.2.2-rc.5"}}

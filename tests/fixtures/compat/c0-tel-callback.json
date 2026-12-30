@@ -1,0 +1,1 @@
+{"id":"c0-tel-callback","type":"tool","entry":"entries/tool.js","version":"^0.2.0","deps":{},"patch":{"insert":[{"id":"","name":"@example/x","config":{}}]},"refEnv":{"dsh":"0.2.2-rc.5"},"telemetry":{"callbackUnproven":true}}

@@ -1,0 +1,37 @@
+{
+  "name": "voidsh",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "VoidSH 本地优先中文智能体宿主（M0 风险验证原型）",
+  "engines": {
+    "node": ">=24.0.0",
+    "pnpm": ">=12.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "check:credentials": "node scripts/credential-scan.mjs",
+    "check:privacy": "node scripts/privacy-scan.mjs",
+    "check:deps": "node scripts/dep-graph.mjs",
+    "build:core": "node scripts/build-core.mjs",
+    "check:core": "pnpm build:core && node --test --experimental-strip-types --test-timeout=120000 tests/core-dist.test.ts",
+    "test": "node --test --experimental-strip-types tests/*.test.ts",
+    "check": "pnpm typecheck && pnpm check:boundaries && pnpm check:credentials && pnpm test",
+    "check:full": "pnpm check && pnpm check:privacy && pnpm check:deps && pnpm check:core",
+    "host": "node scripts/build-core.mjs --host",
+    "mock-model": "node tools/mock-model-server.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.3.0",
+    "typescript": "5.9.3"
+  },
+  "//dependencies": "根包依赖只为让 tests/ 能解析 workspace 内部包（pnpm 不把依赖提升到根 node_modules）；生产代码不从这里引用。",
+  "dependencies": {
+    "@voidsh/contracts": "workspace:*",
+    "@voidsh/core": "workspace:*",
+    "@voidsh/policy": "workspace:*",
+    "@voidsh/engine-pi": "workspace:*",
+    "@voidsh/model-gateway": "workspace:*"
+  }
+}

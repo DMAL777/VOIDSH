@@ -1,0 +1,136 @@
+/**
+ * @voidsh/contracts —— 版本化消息、权限、错误码、事件与数据格式。
+ * 依赖边界：本包不得引用 Pi / DSH / Cordis / 数据库 / UI 运行时，也不得引用 node: 内置模块。
+ */
+
+export const CONTRACT_VERSION = "1.0.0" as const;
+export const EVENT_SCHEMA_VERSION = 1 as const;
+
+export type RunId = string;
+export type SessionId = string;
+export type CallId = string;
+export type RequestId = string;
+export type Seq = number;
+
+/** 规划 §2 执行与持久化约束：每次运行有独立 runId，状态取以下六值之一。 */
+export type RunStatus = "queued" | "running" | "awaiting_authorization" | "succeeded" | "failed" | "cancelled";
+
+export const TERMINAL_STATUSES: readonly RunStatus[] = ["succeeded", "failed", "cancelled"];
+
+export function isTerminal(status: RunStatus): boolean {
+  return TERMINAL_STATUSES.includes(status);
+}
+
+/** 重启时对未完成任务的标注；不是状态机终态，不触发重放。 */
+export type RecoveryMark = "interrupted";
+
+/** 本地错误码。规划要求普通日志只存错误码与必要诊断，不记正文、凭据、完整路径。 */
+export type VshErrorCode =
+  | "VSH_E_GATEWAY_TARGET_NOT_ALLOWED"
+  | "VSH_E_GATEWAY_REDIRECT_REFUSED"
+  | "VSH_E_GATEWAY_UNAUTHORIZED"
+  | "VSH_E_GATEWAY_TIMEOUT"
+  | "VSH_E_GATEWAY_STREAM_INTERRUPTED"
+  | "VSH_E_GATEWAY_UNAVAILABLE"
+  | "VSH_E_ENGINE_CANCELLED"
+  | "VSH_E_ENGINE_UNAVAILABLE"
+  | "VSH_E_POLICY_DENIED"
+  | "VSH_E_POLICY_EXPIRED"
+  | "VSH_E_POLICY_ARG_MISMATCH"
+  | "VSH_E_TOOL_UNKNOWN"
+  | "VSH_E_TOOL_FAILED"
+  | "VSH_E_FS_OUT_OF_ROOTS"
+  | "VSH_E_FS_EXISTS"
+  | "VSH_E_FS_VERSION_CONFLICT"
+  | "VSH_E_RUN_NOT_FOUND"
+  | "VSH_E_LATE_WRITE_REJECTED"
+  | "VSH_E_HOST_UNAUTHENTICATED"
+  | "VSH_E_HOST_ORIGIN_REJECTED";
+
+export type StopReason = "stop" | "length" | "toolUse" | "aborted" | "error";
+
+/** 归一化对话消息。工具参数与结果在对话流中展示，不另设隐藏通道。 */
+export interface TextBlock {
+  type: "text";
+  text: string;
+}
+export interface ToolCallBlock {
+  type: "toolCall";
+  callId: CallId;
+  tool: string;
+  args: Record<string, unknown>;
+}
+export interface ToolResultBlock {
+  type: "toolResult";
+  callId: CallId;
+  ok: boolean;
+  content: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  runId?: RunId;
+  content: (TextBlock | ToolCallBlock | ToolResultBlock)[];
+  stopReason?: StopReason;
+  createdAt: string;
+}
+
+/** 能力名。扩展与工具只能引用能力，不能自行声明权限。 */
+export type Capability = "file.read" | "file.write.new" | "file.write.overwrite" | "net.model";
+
+export interface AuthorizationRequest {
+  id: RequestId;
+  runId: RunId;
+  callId: CallId;
+  capability: Capability;
+  operation: string;
+  /** 规范化后的绝对目标（分隔符统一、无 .. 、大小写按本机文件系统语义折叠）。 */
+  normalizedTarget: string;
+  /** 参数摘要，用于「参数改变必须重批」。 */
+  argsDigest: string;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export type AuthorizationDecision = "approved" | "denied" | "expired" | "mismatch";
+
+/** 事件：宿主→WebUI 的唯一对外叙述，带递增序号，终态后拒收迟到写入。 */
+export type VshEvent =
+  | { type: "run_started"; runId: RunId; sessionId: SessionId }
+  | { type: "run_status"; runId: RunId; status: RunStatus }
+  | { type: "message_start"; runId: RunId; messageId: string }
+  | { type: "text_delta"; runId: RunId; messageId: string; delta: string }
+  | { type: "thinking_delta"; runId: RunId; messageId: string; delta: string }
+  | { type: "message_end"; runId: RunId; messageId: string; stopReason: StopReason }
+  | { type: "tool_requested"; runId: RunId; callId: CallId; tool: string; argsSummary: string }
+  | { type: "authorization_required"; runId: RunId; request: AuthorizationRequest }
+  | { type: "authorization_decided"; runId: RunId; requestId: RequestId; decision: AuthorizationDecision }
+  | { type: "tool_finished"; runId: RunId; callId: CallId; ok: boolean; summary: string }
+  | { type: "file_change"; runId: RunId; callId: CallId; kind: "created" | "replaced"; target: string; bytes: number; recoverable: boolean }
+  | { type: "notice"; runId: RunId | null; level: "info" | "warn" | "error"; code: VshErrorCode; detail?: string }
+  | { type: "run_finished"; runId: RunId; status: RunStatus; reason?: VshErrorCode };
+
+export interface SequencedEvent {
+  seq: Seq;
+  at: string;
+  event: VshEvent;
+}
+
+/** 模型连接描述（不含凭据本体，只含引用名）。 */
+export interface ModelConnectionSpec {
+  id: string;
+  adapter: "openai-compatible";
+  baseUrl: string;
+  modelId: string;
+  credentialRef: string;
+  connectTimeoutMs: number;
+  streamIdleTimeoutMs: number;
+}
+
+export interface ToolDescriptor {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  capability: Capability;
+}

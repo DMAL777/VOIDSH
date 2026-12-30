@@ -1,0 +1,1 @@
+{"id":"c0-bad-js-tag","type":"tool","entry":"entries/tool.js","version":"^1.0.0","deps":{},"patch":{"insert":[{"id":"c0-bad-js-tag","name":"@example/x","config":{"fn":"!!js process.exit"}}]},"refEnv":{"dsh":"0.2.2-rc.5"}}

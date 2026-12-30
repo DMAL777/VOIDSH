@@ -1,0 +1,1 @@
+{"id":"c0-bad-cross-null","type":"cross","entry":"entries/tool.js","version":"^0.2.0","deps":{},"patch":{"insert":[{"id":"c0-bad-cross-null","name":"@example/c0","config":{}}]},"refEnv":{"dsh":"0.2.2-rc.5"},"ends":null}

@@ -1,0 +1,1 @@
+{"id":"c0-tool-ok","type":"tool","entry":"entries/tool.js","version":"^0.2.0","deps":{"@example/base":"^2.0.0"},"patch":{"insert":[{"id":"c0-tool-ok","name":"@example/c0-tool","config":{}}]},"refEnv":{"dsh":"0.2.2-rc.5"}}

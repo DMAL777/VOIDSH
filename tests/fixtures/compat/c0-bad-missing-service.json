@@ -1,0 +1,1 @@
+{"id":"c0-bad-missing-service","type":"service","entry":"entries/tool.js","version":"^0.2.0","deps":{},"patch":{"insert":[{"id":"c0-bad-missing-service","name":"@example/x","config":{"timeout":5}}]},"refEnv":{"dsh":"0.2.2-rc.5"},"requiredService":"absent"}

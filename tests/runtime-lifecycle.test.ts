@@ -1,0 +1,464 @@
+// 宿主实时推送与收尾释放（规划 §4 风险清单：事件必须由「已入账序列」驱动一次；
+// 取消、退订与 dispose 之后不得残留监听、订阅表条目或待授权等待）。
+// 这里刻意用真实 Cordis 上下文实例化 apps/host/src/runtime.ts 的 VshRuntime——
+// 之前 runtime 只有源码形状断言，没有进程级断言（docs/PROGRESS.md §6 P-013 未测项⑤）。
+// 零外联：假推理节点只绑 127.0.0.1，模型出口仍必须经 apps/model-gateway。
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { getEventListeners } from "node:events";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import type { AddressInfo } from "node:net";
+import type { ModelConnectionSpec, SequencedEvent } from "@voidsh/contracts";
+import { VshRuntime } from "../apps/host/src/runtime.ts";
+import { createMockServer } from "../tools/mock-model-server.mjs";
+
+// cordis 只装在 apps/host 下，测试目录解析不到；按主审给的办法用 createRequire 从宿主包解析。
+const rootDir = path.resolve(import.meta.dirname, "..");
+const requireFromHost = createRequire(path.join(rootDir, "apps", "host", "package.json"));
+const { Context } = requireFromHost("@deepseek-ai/cordis") as { Context: new () => CordisContext };
+type HostContext = ConstructorParameters<typeof VshRuntime>[0];
+interface CordisContext {
+  plugin(fn: (nested: CordisContext) => void | Promise<void>): Promise<unknown>;
+  fiber: { dispose(): Promise<unknown> };
+}
+
+interface Host {
+  runtime: VshRuntime;
+  scratch: string;
+  stop(): Promise<void>;
+}
+
+async function startHost(): Promise<Host> {
+  const server = createMockServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "voidsh-lifecycle-"));
+  process.env.VSH_TEST_KEY = "local-mock-key";
+  const connection: ModelConnectionSpec = {
+    id: "local-mock",
+    adapter: "openai-compatible",
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    modelId: "mock/stream",
+    credentialRef: "VSH_TEST_KEY",
+    connectTimeoutMs: 4000,
+    streamIdleTimeoutMs: 4000,
+  };
+  const scenarios: ModelConnectionSpec[] = [{ ...connection, id: "local-mock-tool", modelId: "mock/tool" }];
+
+  const ctx = new Context() as unknown as HostContext;
+  let runtime: VshRuntime | undefined;
+  await (ctx as unknown as CordisContext).plugin((nested: CordisContext) => {
+    runtime = new VshRuntime(nested as unknown as HostContext, {
+      connection,
+      extraConnections: scenarios,
+      fileRoots: [scratch],
+      backupDir: path.join(scratch, ".vsh-backup"),
+    });
+  });
+  if (!runtime) throw new Error("运行时服务未注册");
+  const owned = runtime;
+  const cordis = ctx as unknown as CordisContext;
+  return {
+    runtime: owned,
+    scratch,
+    async stop() {
+      owned.dispose();
+      await cordis.fiber.dispose();
+      // 关闭合成节点：先拆掉仍在流式的连接，否则 close 的回调要等所有连接自己结束（取消路径上会挂住测试）。
+      (server as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
+      // 仍在流式的连接可能没干净：测试进程不被合成节点的句柄吊住（残留与否由用例自己断言）。
+      (server as unknown as { unref?: () => void }).unref?.();
+      await Promise.race([
+        new Promise<void>((resolve) => server.close(() => resolve())),
+        new Promise<void>((resolve) => setTimeout(resolve, 300)),
+      ]);
+      rmSync(scratch, { recursive: true, force: true });
+    },
+  };
+}
+
+/** 轮询等待终态：只等本机进程内的状态，不靠 sleep 猜。 */
+async function waitTerminal(runtime: VshRuntime, runId: string, limitMs = 6000): Promise<string> {
+  const deadline = Date.now() + limitMs;
+  for (;;) {
+    const status = runtime.status(runId);
+    if (status === "succeeded" || status === "failed" || status === "cancelled") return status;
+    if (Date.now() > deadline) return status ?? "unknown";
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** 订阅只做记录。授权由轮询 pendingAuthorizations 给出（与 WebUI 同一条查询路径），
+ *  否则「工具事件漏推」会被批准路径掩盖，看不出推送本身的问题。 */
+function recordOnly(runtime: VshRuntime, runId: string, push: SequencedEvent[]): () => void {
+  return runtime.subscribe(runId, (event) => push.push(event));
+}
+
+/** 模拟界面上有人在点批准/拒绝：谁在等就给谁决定，直到任务终态。返回给过决定的请求 id。 */
+async function settleAuthorizations(
+  runtime: VshRuntime,
+  runId: string,
+  decision: "approved" | "denied",
+  limitMs = 5000,
+): Promise<string[]> {
+  const decided: string[] = [];
+  const deadline = Date.now() + limitMs;
+  while (Date.now() < deadline) {
+    for (const request of runtime.pendingAuthorizations(runId)) {
+      if (runtime.decide(request.id, decision)) decided.push(request.id);
+    }
+    const status = runtime.status(runId);
+    if (status === "succeeded" || status === "failed" || status === "cancelled") break;
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  // 收尾后再扫一遍：别让最后一次申请带着 TTL 定时器留在进程里（那正是本单要清的残留）。
+  for (const request of runtime.pendingAuthorizations(runId)) {
+    if (runtime.decide(request.id, decision)) decided.push(request.id);
+  }
+  return decided;
+}
+
+test("实时推送与 since 是同一份已入账序列，工具与终态都不绕过订阅", async () => {
+  const h = await startHost();
+  try {
+    const push: SequencedEvent[] = [];
+    const runId = h.runtime.startRun("写一个文件", "s-1", "local-mock-tool");
+    // 与 WebUI 的 stream 同一条接线：先按序号补历史，再订阅实时，两步之间同步完成，不漏不重。
+    const replay = h.runtime.since(runId, 0);
+    const unsubscribe = recordOnly(h.runtime, runId, push);
+    const approvals = settleAuthorizations(h.runtime, runId, "approved");
+    const status = await waitTerminal(h.runtime, runId);
+    const decided = await approvals;
+    unsubscribe();
+    assert.ok(decided.length >= 1, `这次运行应至少申请一次授权并由界面给出决定，实际 ${decided.length}`);
+    assert.equal(status, "succeeded", `合成节点应能跑完，实际停在 ${status}`);
+
+    const buffered = h.runtime.since(runId, 0);
+    const delivered = [...replay, ...push];
+    assert.deepEqual(
+      delivered.map((e) => e.seq),
+      buffered.map((e) => e.seq),
+      "补历史 + 实时推送拼起来必须与续传读到的序列一致（不重不漏）",
+    );
+    for (const e of push) {
+      assert.ok(buffered.includes(e), `推给订阅者的必须是入账的那一个对象（seq ${e.seq}）`);
+    }
+    const types = buffered.map((e) => e.event.type);
+    for (const needed of ["tool_requested", "authorization_required", "authorization_decided", "tool_finished", "run_finished"]) {
+      assert.equal(types.filter((t) => t === needed).length, 1, `${needed} 必须恰好一条：实际 ${JSON.stringify(types)}`);
+      assert.ok(push.some((e) => e.event.type === needed), `${needed} 没有推给订阅者：实际推送 ${JSON.stringify(push.map((e) => e.event.type))}`);
+    }
+    const finished = buffered.at(-1)!.event as { type: string; status: string };
+    assert.equal(finished.type, "run_finished");
+    assert.equal(finished.status, "succeeded");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("取消：订阅者收到恰好一条 run_finished(cancelled)，重复取消第二次无效", async () => {
+  const h = await startHost();
+  try {
+    const push: SequencedEvent[] = [];
+    const runId = h.runtime.startRun("跑一条会被取消的流", "s-1");
+    const unsubscribe = recordOnly(h.runtime, runId, push);
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    assert.equal(h.runtime.cancel(runId), true, "第一次取消生效");
+    assert.equal(h.runtime.cancel(runId), false, "重复取消不得第二次生效");
+    const status = await waitTerminal(h.runtime, runId);
+    unsubscribe();
+    assert.equal(status, "cancelled", `取消不得被迟到的成功收尾改写，实际 ${status}`);
+
+    const finished = push.filter((e) => e.event.type === "run_finished");
+    assert.equal(finished.length, 1, `取消后必须给订阅者恰好一条收尾叙述，实际 ${finished.length}`);
+    assert.equal((finished[0]!.event as { status: string }).status, "cancelled");
+    assert.equal(h.runtime.since(runId, 0).filter((e) => e.event.type === "run_finished").length, 1, "缓冲里的收尾也只有一条");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("订阅者抛错不得影响任务收尾，且失败可被计数", async () => {
+  const h = await startHost();
+  try {
+    const runId = h.runtime.startRun("订阅者会抛错的运行", "s-1");
+    let thrown = 0;
+    let delivered = 0;
+    const unsubscribe = h.runtime.subscribe(runId, (event) => {
+      delivered += 1;
+      if (delivered === 1) {
+        thrown += 1;
+        throw new Error("订阅者故意抛错");
+      }
+    });
+    const status = await waitTerminal(h.runtime, runId);
+    unsubscribe();
+    assert.ok(delivered > 0, "订阅者至少被回调一次");
+    assert.equal(thrown, 1, "确实抛了一次错");
+    assert.equal(status, "succeeded", "订阅者抛错不得改写任务结论");
+    const failures = h.runtime.runs.observerFailures;
+    assert.equal(failures, 1, `订阅者抛错必须被计数（observerFailures=${failures}）`);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("未知 runId 不留订阅条目，也不给假历史", async () => {
+  const h = await startHost();
+  try {
+    const unsubscribe = h.runtime.subscribe("run-does-not-exist", () => {});
+    assert.equal(h.runtime.since("run-does-not-exist", 0).length, 0, "不存在的 run 不得凭空造叙述");
+    assert.equal(h.runtime.subscriberCount("run-does-not-exist"), 0, "给未知连接订阅不得留下条目");
+    unsubscribe();
+
+    const known = h.runtime.startRun("占位运行", "s-2");
+    const off = h.runtime.subscribe(known, () => {});
+    assert.equal(h.runtime.subscriberCount(known), 1);
+    off();
+    assert.equal(h.runtime.subscriberCount(known), 0, "退订后不得留下空的订阅集合");
+    assert.equal(h.runtime.subscriberCount(), 0, "退订后整张订阅表不得残留条目");
+    await waitTerminal(h.runtime, known);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("授权等待收尾后拆掉 abort 监听，正常决定不残留", async () => {
+  const h = await startHost();
+  try {
+    const push: SequencedEvent[] = [];
+    const runId = h.runtime.startRun("先申请再拒绝", "s-3", "local-mock-tool");
+    const unsubscribe = recordOnly(h.runtime, runId, push);
+    // 走拒绝分支：拒绝也要把等待与监听一起拆掉，不能只靠 TTL。
+    const approvals = settleAuthorizations(h.runtime, runId, "denied");
+    const status = await waitTerminal(h.runtime, runId);
+    const decided = await approvals;
+    unsubscribe();
+    assert.equal(decided.length, 1, `这次运行应申请一次授权并被拒绝，实际 ${decided.length}`);
+    assert.ok(["succeeded", "failed"].includes(status), `拒绝后运行应正常收口，实际 ${status}`);
+    assert.equal(h.runtime.authorizationAbortHooks(), 0, "决定之后不得残留授权等待的 abort 监听");
+    assert.deepEqual(h.runtime.pendingAuthorizations(runId), [], "收尾后本 run 不应还有待授权");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("dispose 释放订阅表与等待，并把未收尾的 run 标中断", async () => {
+  const h = await startHost();
+  try {
+    const runId = h.runtime.startRun("dispose 时仍在跑的流", "s-4");
+    const push: SequencedEvent[] = [];
+    const offA = h.runtime.subscribe(runId, (event) => push.push(event));
+    const offB = h.runtime.subscribe(runId, () => {});
+    assert.equal(h.runtime.subscriberCount(runId), 2);
+    // 不预先退订：dispose 必须自己把订阅表与等待收干净（offA/offB 之后再调用也不能复活条目）。
+    h.runtime.dispose();
+    const statusAfter = h.runtime.status(runId);
+    assert.ok(
+      statusAfter === "failed" || statusAfter === "cancelled",
+      `dispose 时未收尾的 run 必须进终态，实际停在 ${statusAfter}`,
+    );
+    assert.equal(
+      push.filter((e) => e.event.type === "run_finished").length,
+      1,
+      `中断也只给一条终态叙述，实际 ${push.filter((e) => e.event.type === "run_finished").length}`,
+    );
+    offA();
+    offB();
+    assert.equal(h.runtime.subscriberCount(), 0, "dispose 之后订阅表必须为空");
+    assert.deepEqual(h.runtime.pendingAuthorizations(runId), [], "dispose 之后不得有待授权等待");
+    assert.equal(h.runtime.authorizationAbortHooks(), 0, "dispose 之后不得残留 abort 监听计数");
+  } finally {
+    await h.stop();
+  }
+});
+
+// ---- 退修单补的实测（主审 07:13 消息）----
+
+test("取消待授权的运行：终态叙述的同步回调里不得还有可批准的等待，决定事件必须进叙述", async () => {
+  const h = await startHost();
+  try {
+    const runId = h.runtime.startRun("读一个文件", "s-5", "local-mock-tool");
+    const push: SequencedEvent[] = [];
+    let requestId = "";
+    const observed: { pending: number; decide: boolean } = { pending: -1, decide: true };
+    const unsubscribe = h.runtime.subscribe(runId, (entry) => {
+      push.push(entry);
+      const event = entry.event;
+      if (event.type === "authorization_required") requestId = event.request.id;
+      if (event.type === "run_finished") {
+        // 这条回调发生在终态派发之内：此刻若 pending 还在、decide 还能返回 true，
+        // 说明取消只封了状态，没把在途的批准收干净。
+        observed.pending = h.runtime.pendingAuthorizations(runId).length;
+        observed.decide = h.runtime.decide(requestId, "approved");
+      }
+    });
+    while (h.runtime.pendingAuthorizations(runId).length === 0 && h.runtime.status(runId) !== "cancelled") {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(requestId, "这次运行必须走到待授权");
+    assert.equal(h.runtime.cancel(runId), true);
+    assert.equal(observed.pending, 0, "终态叙述的同步回调内不得仍有待授权");
+    assert.equal(observed.decide, false, "取消之后迟到的批准不得兑现");
+
+    const decided = h.runtime.since(runId, 0).filter((e) => e.event.type === "authorization_decided");
+    assert.equal(decided.length, 1, `取消必须把在途请求作为真实决定入账，实际 ${decided.length}`);
+    assert.equal((decided[0]!.event as { decision: string }).decision, "denied");
+    assert.ok(
+      push.some((e) => e.event.type === "authorization_decided"),
+      `决定事件也必须推给订阅者，实际推送 ${JSON.stringify(push.map((e) => e.event.type))}`,
+    );
+    assert.equal(h.runtime.pendingAuthorizations(runId).length, 0);
+    assert.equal(h.runtime.subscriberCount(runId), 0, "终态叙述派发完不再保留订阅条目");
+    unsubscribe();
+  } finally {
+    await h.stop();
+  }
+});
+
+test("已批准的请求不被改记为拒绝，取消后也不再兑现", async () => {
+  const h = await startHost();
+  try {
+    const runId = h.runtime.startRun("读一个文件", "s-6", "local-mock-tool");
+    const push: SequencedEvent[] = [];
+    const unsubscribe = recordOnly(h.runtime, runId, push);
+    while (h.runtime.pendingAuthorizations(runId).length === 0 && h.runtime.status(runId) !== "cancelled") {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const [request] = h.runtime.pendingAuthorizations(runId);
+    assert.ok(request, "必须走到待授权");
+    assert.equal(h.runtime.decide(request!.id, "approved"), true, "先给出批准");
+    assert.equal(h.runtime.cancel(runId), true, "批准之后取消");
+    const status = await waitTerminal(h.runtime, runId);
+    assert.equal(status, "cancelled");
+
+    const decided = push.filter((e) => e.event.type === "authorization_decided");
+    assert.equal(decided.length, 1, `一条请求只记一次用户决定，实际 ${JSON.stringify(decided.map((e) => e.event))}`);
+    assert.equal((decided[0]!.event as { decision: string }).decision, "approved", "已批准不得被改记为拒绝");
+    const finishedTool = push.filter((e) => e.event.type === "tool_finished");
+    for (const e of finishedTool) {
+      assert.equal((e.event as { ok: boolean }).ok, false, "取消后在途的调用不得报告执行成功");
+    }
+    assert.equal(h.runtime.decide(request!.id, "approved"), false, "取消之后同一请求的批准不能再兑现");
+    unsubscribe();
+  } finally {
+    await h.stop();
+  }
+});
+
+test("dispose 时在途的待授权同样入账为拒绝，并留下唯一终态叙述", async () => {
+  const h = await startHost();
+  try {
+    const runId = h.runtime.startRun("读一个文件", "s-7", "local-mock-tool");
+    const push: SequencedEvent[] = [];
+    const unsubscribe = recordOnly(h.runtime, runId, push);
+    while (h.runtime.pendingAuthorizations(runId).length === 0 && h.runtime.status(runId) !== "cancelled") {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const [request] = h.runtime.pendingAuthorizations(runId);
+    assert.ok(request, "必须走到待授权");
+    h.runtime.dispose();
+
+    const decided = push.filter((e) => e.event.type === "authorization_decided");
+    assert.equal(decided.length, 1, `dispose 必须把在途请求入账为一次决定，实际 ${decided.length}`);
+    assert.equal((decided[0]!.event as { decision: string }).decision, "denied");
+    assert.equal(push.filter((e) => e.event.type === "run_finished").length, 1, "dispose 也只留一条终态叙述");
+    assert.equal(h.runtime.pendingAuthorizations(runId).length, 0, "dispose 之后不得有待授权等待");
+    assert.equal(h.runtime.authorizationAbortHooks(), 0);
+    unsubscribe();
+  } finally {
+    await h.stop();
+  }
+});
+
+test("未知连接的 startRun 不创建记录、不写历史、不留订阅条目", async () => {
+  const h = await startHost();
+  try {
+    assert.throws(() => h.runtime.startRun("喂模型", "s-8", "nope"), /未注册的连接/);
+    assert.deepEqual(h.runtime.runs.list(), [], "校验失败不得留下 queued 占位");
+    assert.equal(h.runtime.subscriberCount(), 0, "未知连接不得在订阅表里留条目");
+    // 没有记录就没有叙述可续传：这里显式确认没有「假历史」。
+    const ghost = h.runtime.runs.list().map((r) => h.runtime.since(r.runId, 0).length);
+    assert.deepEqual(ghost, []);
+  } finally {
+    await h.stop();
+  }
+});
+
+// 主审 07:35 实测：订阅回调 `if (e.event.type === "authorization_required") v.cancel(id)` 时，
+// 叙述里 seq7 required、seq8 notice、seq9 finished，中间没有 denied；等 pending 建好再取消就正常。
+// 成因是 policy 已登记请求（core 已发布 required），但宿主 runtime.pending 还没登记这个等待，
+// 于是取消路径的 settlePendingFor 找不到可收的等待，决定事件漏记。
+test("在 authorization_required 的同步回调里取消：已发布未结的申请也要补一条真实拒绝", async () => {
+  const h = await startHost();
+  try {
+    const push: SequencedEvent[] = [];
+    const runId = h.runtime.startRun("写一个文件", "s-cancel-in-callback", "local-mock-tool");
+    const replay = h.runtime.since(runId, 0);
+    let canceled = false;
+    const unsubscribe = h.runtime.subscribe(runId, (entry) => {
+      push.push(entry);
+      if (!canceled && entry.event.type === "authorization_required") {
+        canceled = true;
+        h.runtime.cancel(runId);
+      }
+    });
+    const status = await waitTerminal(h.runtime, runId);
+    unsubscribe();
+    assert.equal(canceled, true, "订阅回调应看到 authorization_required 并当场取消");
+    assert.equal(status, "cancelled", `应按取消收尾，实际停在 ${status}`);
+
+    const ledger = [...replay, ...push];
+    const kinds = ledger.map((e) => e.event.type);
+    const required = ledger.find((e) => e.event.type === "authorization_required");
+    if (!required) throw new Error(`这次运行应申请一次授权，实际叙述 ${JSON.stringify(kinds)}`);
+    const requestId = (required.event as unknown as { request: { id: string } }).request.id;
+    const decided = ledger.filter((e) => e.event.type === "authorization_decided");
+    assert.equal(
+      decided.length,
+      1,
+      `已发布未结的申请必须补恰好一条决定事件，实际叙述 ${JSON.stringify(kinds)}`,
+    );
+    const decidedEntry = decided[0]!;
+    const decidedEvent = decidedEntry.event as { requestId: string; decision: string };
+    assert.equal(decidedEvent.requestId, requestId, "决定事件要指向那条已发布未结的申请");
+    assert.equal(decidedEvent.decision, "denied", "取消给出的收口是真实拒绝");
+    const finished = ledger.filter((e) => e.event.type === "run_finished");
+    assert.equal(finished.length, 1, "终态叙述仍只有一条");
+    const finishedEntry = finished[0]!;
+    assert.ok(
+      decidedEntry.seq > required.seq && decidedEntry.seq < finishedEntry.seq,
+      `决定事件要排在 required(${required.seq}) 与 run_finished(${finishedEntry.seq}) 之间，实际 ${decidedEntry.seq}`,
+    );
+    assert.equal(h.runtime.pendingAuthorizations(runId).length, 0, "取消后不得留下可批准的等待");
+  } finally {
+    await h.stop();
+  }
+});
+
+// 反向边界：没有「已发布未结」的申请时，取消不许凭空造决定事件。
+test("取消时没有已发布未结的申请，就不许凭空补 authorization_decided", async () => {
+  const h = await startHost();
+  try {
+    const runId = h.runtime.startRun("只是聊一句", "s-cancel-no-pending", "local-mock");
+    const unsubscribe = h.runtime.subscribe(runId, () => {});
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    assert.equal(h.runtime.cancel(runId), true);
+    const status = await waitTerminal(h.runtime, runId);
+    unsubscribe();
+    assert.equal(status, "cancelled");
+    const kinds = h.runtime.since(runId, 0).map((e) => e.event.type);
+    assert.equal(kinds.filter((t) => t === "authorization_required").length, 0, "这条运行没申请过授权");
+    assert.equal(
+      kinds.filter((t) => t === "authorization_decided").length,
+      0,
+      `没申请过就不该出现决定事件：${JSON.stringify(kinds)}`,
+    );
+    assert.equal(kinds.filter((t) => t === "run_finished").length, 1, "终态叙述恰好一条");
+  } finally {
+    await h.stop();
+  }
+});

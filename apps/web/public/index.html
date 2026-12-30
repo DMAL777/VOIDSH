@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="vsh-token" content="__VSH_TOKEN__">
+<title>VoidSH 本机界面（M0 原型）</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <div class="brand">VoidSH <span class="tag">M0 原型</span></div>
+  <div class="conn" id="conn">连接信息加载中…</div>
+</header>
+
+<main>
+  <section class="thread" id="thread" aria-live="polite" aria-label="对话与工具流">
+    <p class="hint">输入任务后回车发送。需要写入文件的动作会先弹出授权请求，参数被改动会重新申请。</p>
+  </section>
+
+  <section class="authorizations" id="authorizations" hidden>
+    <h2>待授权</h2>
+    <div id="authList"></div>
+  </section>
+</main>
+
+<footer>
+  <div class="composer">
+    <textarea id="input" rows="3" placeholder="例：把一句话写进 notes/mock.txt" autocomplete="off"></textarea>
+    <div class="conn-row">
+      <label for="connSelect">模型连接</label>
+      <select id="connSelect"></select>
+      <span class="hint">连接决定端点与凭据引用；未注册的连接会被网关直接拒。</span>
+    </div>
+    <div class="buttons">
+      <button id="send" type="button">发送</button>
+      <button id="stop" type="button" disabled>停止</button>
+    </div>
+  </div>
+  <div class="status" id="status">空闲</div>
+  <details class="audit">
+    <summary>出口审计（模型节点的每次请求）</summary>
+    <pre id="egress">（点我刷新）</pre>
+  </details>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>
