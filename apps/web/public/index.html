@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="vsh-token" content="__VSH_TOKEN__">
+<meta name="vsh-demo-readonly" content="__VSH_DEMO_READONLY__">
 <title>VoidSH 本机界面（M0 原型）</title>
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -35,6 +36,8 @@
     <div class="buttons">
       <button id="send" type="button">发送</button>
       <button id="stop" type="button" disabled>停止</button>
+      <button id="newSession" type="button">新会话</button>
+      <div id="sessions" aria-label="会话列表"></div>
     </div>
   </div>
   <div class="status" id="status">空闲</div>

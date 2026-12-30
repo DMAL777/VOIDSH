@@ -290,7 +290,7 @@ test("产物内的真实宿主能启动并伺服自己的界面，加载来源�
     // 宿主会把页面里的 __VSH_TOKEN__ 占位换成当场生成的会话令牌，比对时按同一个口径替换。
     const servedToken = /<meta name="vsh-token" content="([^"]*)"/.exec(html)?.[1] ?? "";
     assert.ok(servedToken && servedToken !== "__VSH_TOKEN__", "宿主没注入会话令牌");
-    assert.equal(html.trim(), ownHtml.replace("__VSH_TOKEN__", servedToken).trim(), "伺服的界面不是产物里那份 index.html");
+    assert.equal(html.trim(), ownHtml.replace("__VSH_TOKEN__", servedToken).replace("__VSH_DEMO_READONLY__", process.env.VSH_DEMO_READONLY === "1" ? "1" : "").trim(), "伺服的界面不是产物里那份 index.html");
     const loaded = readFileSync(traceFile, "utf8").trim().split("\n");
     const outHref = pathToFileURL(built.outDir).href;
     const outside = loaded.filter((url) => url.startsWith("file://") && !url.startsWith(outHref));
@@ -653,7 +653,7 @@ test("显式绝对工作根：换一份产物重启，scratch 里的合成文件
   const portA = await freePort();
   const hostA = spawnArtifactHost(first.outDir, { VSH_PORT: String(portA), VSH_WORKSPACE_ROOT: wsRoot });
   try {
-    const ready = await waitUntil(() => hostA.log().includes(`http://127.0.0.1:${portA}`), 45_000);
+    const ready = await waitUntil(() => hostA.log().includes(`http://127.0.0.1:${portA}`) && hostA.log().includes('工作根 ') && hostA.log().includes('允许的文件根：'), 45_000);
     assert.ok(ready, `第一次宿主没起来：${hostA.log().slice(-800)}`);
     const declaredA = /允许的文件根：(.+)/.exec(hostA.log())![1]!.trim();
     await stopHost(hostA.child, portA);
@@ -668,7 +668,7 @@ test("显式绝对工作根：换一份产物重启，scratch 里的合成文件
     const hostB = spawnArtifactHost(secondOut, { VSH_PORT: String(portB), VSH_WORKSPACE_ROOT: wsRoot });
     let declaredB = "";
     try {
-      const readyB = await waitUntil(() => hostB.log().includes(`http://127.0.0.1:${portB}`), 45_000);
+      const readyB = await waitUntil(() => hostB.log().includes(`http://127.0.0.1:${portB}`) && hostB.log().includes('工作根 ') && hostB.log().includes('允许的文件根：'), 45_000);
       assert.ok(readyB, `换产物后宿主没起来：${hostB.log().slice(-800)}`);
       declaredB = /允许的文件根：(.+)/.exec(hostB.log())![1]!.trim();
     } finally {

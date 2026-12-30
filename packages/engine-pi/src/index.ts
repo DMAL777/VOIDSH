@@ -60,6 +60,11 @@ export interface RunInput {
   sessionId: string;
   prompt: string;
   systemPrompt?: string;
+  /**
+   * 同会话已完成的历史（双方消息，按序）。宿主负责「当前消息只传一次」：
+   * history 不含本轮 prompt，引擎也不得把它再拼进 prompt。失败/取消的历史不污染（宿主只记成功轮）。
+   */
+  history?: { role: "user" | "assistant"; text: string }[];
 }
 
 export interface RunOutcome {
@@ -173,7 +178,8 @@ export class PiEngine {
         model: this.ports.model,
         systemPrompt: input.systemPrompt ?? "你是 VoidSH 的本地助手。所有工具调用都会被逐条请求授权。",
         tools,
-        messages: [],
+        // 同会话按序历史进入初始消息（仅文本块；当前 prompt 不在此列，只传一次）。
+        messages: (input.history ?? []).map((h) => ({ role: h.role, content: [{ type: "text", text: h.text }] })) as unknown as AgentMessage[],
       },
       beforeToolCall: async (context, hookSignal) => {
         // 取消之后即使模型还在往里推，也绝不放行工具：授权申请与写入都得停在门外。

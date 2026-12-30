@@ -16,6 +16,15 @@ const connLine = document.getElementById("conn");
 const connSelect = document.getElementById("connSelect");
 const egressBox = document.getElementById("egress");
 
+// S04（task-31）：只读演示模式——中文入口提示读取文件；模拟故障连接已由宿主侧排除。
+if (document.querySelector('meta[name="vsh-demo-readonly"]')?.getAttribute("content") === "1") {
+  const inputEl = document.getElementById("input");
+  if (inputEl) inputEl.placeholder = "读取文件（只读演示）";
+  // 只读演示：把写入授权说明替换为只读说明（原模式保留原文案）。
+  const hintEl = document.querySelector("p.hint");
+  if (hintEl) hintEl.textContent = "只能读取合成目录，不可写入。";
+}
+
 let runId = null;
 let lastSeq = 0;
 let source = null;
@@ -30,6 +39,20 @@ let storeFailure = false;
 // terminalSeen：任务终态已经入账，取消接口的迟到答复不许再改写状态行。
 let terminalSeen = false;
 
+// 会话身份：随机唯一（新会话不串话）；只存会话 ID（禁存原文），页面刷新恢复身份，
+// 不回退 web 串首会话。Node 页面替身无 localStorage/按钮时安全降级。
+const SESSION_KEY = "vsh.session";
+function newSessionId() {
+  return `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+let session = newSessionId();
+try {
+  const stored = localStorage.getItem(SESSION_KEY);
+  if (stored && /^web-[a-z0-9]+-[a-z0-9]+$/i.test(stored)) session = stored;
+  else localStorage.setItem(SESSION_KEY, session);
+} catch {
+  /* 替身环境无 localStorage：用内存里的随机身份，不串话 */
+}
 const STORE_KEY = "vsh.run";
 const EOL = String.fromCharCode(10);
 
@@ -255,6 +278,7 @@ function finishRun(status, reason) {
     VSH_E_POLICY_DENIED: "策略拒绝",
     VSH_E_POLICY_EXPIRED: "授权已过期",
     VSH_E_TOOL_FAILED: "工具执行失败",
+    VSH_E_ENGINE_UNAVAILABLE: "遗留运行中断（进程重启）",
   };
   // 终态原因要留着：刷新恢复后也能看出是停止、失败还是中断。
   statusLine.textContent = `${labels[status] ?? status}${reason ? `（${reasons[reason] ?? reason}）` : ""}`;
@@ -269,6 +293,8 @@ function finishRun(status, reason) {
   paintConnection();
   source?.close();
   source = null;
+  // 终态刷新会话列表：新会话/续聊的任务结束后列表要跟上（QA 退修）。
+  void refreshSessions();
 }
 
 let streamInterrupted = false;
@@ -414,6 +440,8 @@ async function submit() {
     statusLine.textContent = runId ? "上一次任务还在运行" : "正在提交，请稍候";
     return;
   }
+  // 切换会话在途：禁止提交，避免响应竞态换错身份。
+  if (switching) { statusLine.textContent = "正在切换会话，请稍候"; return; }
   const prompt = input.value.trim();
   if (!prompt) return;
   busy = true;
@@ -430,7 +458,7 @@ async function submit() {
   try {
     body = await api("/api/runs", {
       method: "POST",
-      body: JSON.stringify({ prompt, session: "web", ...(connSelect.value ? { connection: connSelect.value } : {}) }),
+      body: JSON.stringify({ prompt, session, ...(connSelect.value ? { connection: connSelect.value } : {}) }),
     });
   } catch (error) {
     // 网络异常：不假称已发送、不自动重发，把发送键交还给用户。
@@ -468,6 +496,93 @@ async function submit() {
 }
 
 sendBtn.addEventListener("click", () => void submit());
+// 中文「新会话」：重置本页身份——随机唯一编号（只存 ID，禁存原文）、清空 thread、恢复状态。
+// busy 期间不重置：停止与失败收尾照常走完。Node 页面替身缺按钮时安全跳过（?.）。
+document.getElementById("newSession")?.addEventListener("click", () => {
+  if (busy) { statusLine.textContent = "请先停止当前任务，再新建会话"; return; }
+  if (switching) { statusLine.textContent = "正在切换会话，请稍候"; return; }
+  session = newSessionId();
+  try { localStorage.setItem(SESSION_KEY, session); } catch {}
+  runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
+  thread.replaceChildren();
+  try { localStorage.removeItem(STORE_KEY); } catch {}
+  statusLine.textContent = `新会话 ${session} 已就绪`;
+});
+
+// ---- S03（task-30）：会话列表与续聊（中文页面可选回、续聊） ----
+const sessionListEl = document.getElementById("sessions");
+function messageText(m) {
+  return (m.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
+}
+// switching：切换会话在途——禁止提交与并发切换，响应竞态不得换错身份（QA 退修）。
+let switching = false;
+async function openSession(id) {
+  if (switching) return;
+  if (busy) { statusLine.textContent = "请先停止当前任务，再切换会话"; return; }
+  switching = true;
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
+    if (!res.ok) { statusLine.textContent = `会话 ${id} 读取失败`; return; }
+    const data = await res.json();
+    // 成功后才切换身份；清旧 run 缓存（活动身份、续传游标、消息节点）。
+    session = id;
+    try { localStorage.setItem(SESSION_KEY, id); } catch {}
+    runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
+    try { localStorage.removeItem(STORE_KEY); } catch {}
+    blocks.clear();
+    thread.replaceChildren();
+    for (const m of data.messages ?? []) {
+      const div = document.createElement("div");
+      div.textContent = `${m.role === "assistant" ? "助手" : "我"}：${messageText(m)}`;
+      thread.appendChild(div);
+    }
+    statusLine.textContent = `已恢复会话 ${id}，可继续发送`;
+  } catch {
+    statusLine.textContent = `会话 ${id} 读取失败`;
+  } finally {
+    switching = false;
+  }
+  await refreshSessions();
+}
+/**
+ * 恢复会话完整对话（全量消息，非末轮）：不改身份、不清 run 缓存、不覆盖状态行
+ * （停止/中断原因保留）。空会话不渲染不切换（避免空会话初始页无端切换）。
+ */
+async function restoreConversation() {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(session)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const msgs = data.messages ?? [];
+    if (!msgs.length) return;
+    blocks.clear();
+    thread.replaceChildren();
+    for (const m of msgs) {
+      const div = document.createElement("div");
+      div.textContent = `${m.role === "assistant" ? "助手" : "我"}：${messageText(m)}`;
+      thread.appendChild(div);
+    }
+  } catch {
+    /* 替身/离线环境静默 */
+  }
+}
+async function refreshSessions() {
+  if (!sessionListEl) return;
+  try {
+    const res = await fetch("/api/sessions");
+    if (!res.ok) return;
+    const data = await res.json();
+    sessionListEl.replaceChildren();
+    for (const id of data.sessions ?? []) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = id;
+      b.addEventListener("click", () => { void openSession(id); });
+      sessionListEl.appendChild(b);
+    }
+  } catch { /* 替身/离线环境静默 */ }
+}
+void refreshSessions();
 stopBtn.addEventListener("click", () => {
   if (!runId) {
     if (busy) {
@@ -527,7 +642,11 @@ async function boot() {
   try {
     stored = JSON.parse(localStorage.getItem(STORE_KEY) ?? "null");
   } catch {}
-  if (!stored?.runId) return;
+  if (!stored?.runId) {
+    // 空闲启动：自动恢复上次会话的完整对话（不能只显示末轮）；空会话不无端切换。
+    void restoreConversation();
+    return;
+  }
   // 恢复期间同样不许提交；每条提前退出的路径都要把状态放回去，别把页面锁死。
   busy = true;
   terminalSeen = false;
@@ -548,8 +667,9 @@ async function boot() {
   }
   if (!snapshot?.events?.length) {
     busy = false;
-    // 空快照：无事可恢复，活动身份同样清掉。
+    // 空快照：无事可恢复，活动身份清掉后回到空闲恢复（完整对话；空会话不切换）。
     runId = null;
+    void restoreConversation();
     return;
   }
   let terminalReason = null;
@@ -566,6 +686,9 @@ async function boot() {
   } else {
     // 终态原因从叙述里的 run_finished 取，刷新后也要显示「已取消（用户停止）」这类可辨认说明。
     finishRun(snapshot.status, terminalReason ?? undefined);
+    // 终态分支恢复完整会话历史（快照事件只有末轮；两轮成功后重启要能看到全部原文），
+    // 状态行保留停止/中断原因（restoreConversation 不覆盖状态行）。
+    void restoreConversation();
   }
 }
 

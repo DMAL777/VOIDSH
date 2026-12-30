@@ -92,11 +92,22 @@ export class HostHttp {
         return json(400, { error: code });
       }
     }
+    // S03（task-30）：会话清单与单会话消息；只读、沿用既有 token 校验。
+    if (url.pathname === "/api/sessions" && req.method === "GET") {
+      if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      return json(200, { sessions: this.runtime.sessionList() });
+    }
+    const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
+    if (sessionMatch && req.method === "GET") {
+      if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      const sessionId = decodeURIComponent(sessionMatch[1]!);
+      return json(200, { sessionId, messages: this.runtime.history(sessionId) });
+    }
     const runMatch = /^\/api\/runs\/([^/]+)$/.exec(url.pathname);
     if (runMatch && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const runId = decodeURIComponent(runMatch[1]!);
-      return json(200, { runId, status: this.runtime.status(runId) ?? null, events: this.runtime.since(runId, 0), pending: this.runtime.pendingAuthorizations(runId) });
+      return json(200, { runId, status: this.runtime.status(runId) ?? null, events: this.runtime.since(runId, 0), pending: this.runtime.pendingAuthorizations(runId), reply: this.runtime.runReply(runId) ?? null });
     }
     const cancelMatch = /^\/api\/runs\/([^/]+)\/cancel$/.exec(url.pathname);
     if (cancelMatch && req.method === "POST") {
@@ -162,7 +173,8 @@ export class HostHttp {
       const html = body
         .toString("utf8")
         .replace("__VSH_TOKEN__", this.token)
-        .replace("__VSH_PORT__", String(url.port || this.config.port));
+        .replace("__VSH_PORT__", String(url.port || this.config.port))
+        .replace("__VSH_DEMO_READONLY__", process.env.VSH_DEMO_READONLY === "1" ? "1" : "");
       res.writeHead(200, { "content-type": type, "cache-control": "no-store", "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'" });
       res.end(html);
       return;

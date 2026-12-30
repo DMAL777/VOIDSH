@@ -121,6 +121,9 @@ const scenarios =
       }))
     : [];
 
+// S04（task-31）：显式只读演示模式——仅注册 file.read、不显示模拟故障连接。未设即原行为。
+const demoReadonly = process.env.VSH_DEMO_READONLY === "1";
+
 const scratch = path.join(workspaceRoot, "scratch");
 const backupDir = path.join(workspaceRoot, ".vsh-backup");
 // 两个根都在工作根下：换产物、换端口都不影响它们的位置。宿主只创建缺失的目录，
@@ -141,9 +144,12 @@ let runtime: VshRuntime | undefined;
 await ctx.plugin((nested: Context) => {
   runtime = new VshRuntime(nested, {
     connection,
-    extraConnections: scenarios,
+    extraConnections: demoReadonly ? [] : scenarios,
+    readOnlyDemo: demoReadonly,
     fileRoots: [scratch],
     backupDir,
+    // S03（task-30）：本地会话存储在显式工作根下、工具 fileRoots（scratch）之外。
+    storeDir: path.join(workspaceRoot, ".vsh-store"),
   });
 });
 if (!runtime) throw new Error("运行时服务未注册");
