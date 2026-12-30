@@ -35,6 +35,7 @@ interface Kit {
 let kitSeq = 0;
 
 async function kit(options: { maxReadBytes?: number } = {}): Promise<Kit> {
+  await mkdir(path.join(process.cwd(), ".tmp"), { recursive: true });
   const base = await mkdtemp(path.join(process.cwd(), ".tmp", `b2-kit-${process.pid}-${kitSeq++}-`));
   const scratch = path.join(base, "scratch");
   const backupDir = path.join(base, "backups");
@@ -465,6 +466,7 @@ interface InjectReport {
 
 /** 起注入子进程：mode 决定在实现建暂存的那一刻发生什么。 */
 async function inject(mode: string, op: "file.write.new" | "file.write.overwrite", seedTarget: boolean): Promise<{ base: string; report: InjectReport }> {
+  await mkdir(path.join(process.cwd(), ".tmp"), { recursive: true });
   const base = await mkdtemp(path.join(process.cwd(), ".tmp", `b2-inject-${process.pid}-${injectSeq++}-`));
   const scratch = path.join(base, "scratch");
   await mkdir(scratch, { recursive: true });
