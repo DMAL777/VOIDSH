@@ -96,35 +96,42 @@ const READ_DIGEST_QUOTA_MESSAGE = `本运行已记录 ${READ_DIGEST_LIMIT} 个�
 const DIGEST_RESERVED = "\u0000reserved";
 
 export class FileTools {
-  register(dispatcher: ToolDispatcher<AuthorizationRequest>, readOnly = false): void {
+  register(dispatcher: ToolDispatcher<AuthorizationRequest>, readOnly = false, mode: "legacy" | "pi" | "pi-discovery" = "pi"): void {
     dispatcher.onRelease((id) => this.discardApprovalVersions(id));
-    for (const descriptor of this.definitions()) {
+    for (const descriptor of this.definitions(mode)) {
       const name = descriptor.name;
       if (readOnly && name !== "file.read") continue;
-      const editing = name === "file.edit";
+      const editing = name === "file.edit" || name === "write";
+      const publicName = mode === "legacy" ? name : name.replace(/^file[.]/, "");
       dispatcher.register({
-        ...descriptor,
+        ...descriptor, name: publicName,
         resolveTarget: this.resolveTarget,
         prepareTarget: target => this.realTarget(target),
         bindingError: { code: "VSH_E_FS_OUT_OF_ROOTS", reason: "无法确认真实路径或目标已变化，请核对路径和访问权限后重新申请" },
         isExternal: target => !this.policy.root(target),
         validate: args => {
           const reason = descriptor.validate(args);
-          if (reason) return reason;
+          if (reason) return reason.replace(name, publicName);
           try { this.resolveTarget(args); }
           catch (error) { return error instanceof FileGuardError ? error.message : "请提供有效的本机路径"; }
           return undefined;
         },
-        execute: (args, ctx) => this.execute(name, { ...args, path: ctx.target }, {
-          ...ctx, ...(ctx.externalTarget !== undefined ? { approvedTarget: ctx.externalTarget } : {}),
-        }),
+        execute: async (args, ctx) => {
+          const result = await this.execute(name, { ...args, path: ctx.target }, {
+            ...ctx, shortNames: mode !== "legacy", ...(ctx.externalTarget !== undefined ? { approvedTarget: ctx.externalTarget } : {}),
+          });
+          if (mode === "legacy" || result.ok) return result;
+          const message = result.content.replaceAll("file.write.new", "write").replaceAll("file.edit", "edit").replaceAll("file.read", "read").replaceAll("file.search", "search").replaceAll("file.list", "list");
+          return { ...result, content: message, summary: message };
+        },
         ...(editing ? { beforeIntercept: async ({ runId, callId, signal, target }) => {
           if (target && this.policy.root(target)) await this.captureApprovalVersion(runId, callId, { path: target });
           if (signal.aborted) this.discardApprovalVersions(runId);
         } } : {}),
         preview: (request, args) => {
           const version = editing ? this.peekApprovalVersion(request.runId, request.callId) : undefined;
-          const preview = buildAuthorizationPreview(request, args, version && approvalVersionSummary(version));
+          const operation = name === "write" && version?.state === "missing" ? "file.write.new" : name;
+          const preview = buildAuthorizationPreview({ ...request, operation }, args, version && approvalVersionSummary(version));
           return this.policy.root(request.normalizedTarget) ? preview : `【工作区外 · 仅本次】结果可能发送给当前模型。\n${preview}`;
         },
       });
@@ -424,7 +431,7 @@ export class FileTools {
     }
   }
 
-  private definitions() {
+  private definitions(mode: "legacy" | "pi" | "pi-discovery" = "legacy") {
     const path = { type: "string", description: "工作区相对路径或本机绝对路径" };
     const text = { type: "string" };
     const line = { type: "integer", minimum: 1 };
@@ -449,15 +456,21 @@ export class FileTools {
         },
       };
     };
-    return [
+    const definitions = [
       define("file.read", "file.read", "读取文本文件。可用 offset 指定起始行（从 1 开始），limit 指定行数。", {}, { offset: line, limit: line }),
       define("file.list", "file.read", "列出目录下一层的文件和子目录，工作区根目录用 .。", {}),
       define("file.search", "file.read", "在文件或目录中搜索单行文本 query，忽略大小写。单文件可用 locate 只定位行号。", { query: text }, { locate: { type: "boolean" } }),
       define("file.edit", "file.write.overwrite", "把唯一匹配的原文 oldText 替换成 newText，保留原文换行和缩进。空串表示删除。", { oldText: text, newText: text }),
       define("file.write.new", "file.write.new", "用 content 新建文本文件，不覆盖已有文件。", { content: text }),
     ];
+    if (mode === "legacy") return definitions;
+    const write = define("write", "file.write.overwrite", "将 content 完整写入文本文件。不存在时新建，已存在时备份并覆盖，空字符串会清空文件。", { content: text });
+    const builtins = new Map(definitions.map(tool => [tool.name, tool]));
+    const discovery = mode === "pi-discovery" ? [builtins.get("file.list")!, builtins.get("file.search")!] : [];
+    return [builtins.get("file.read")!, write, builtins.get("file.edit")!, ...discovery];
   }
 
+  /** 直接调用 execute 的内部操作描述，模型清单由 register 生成。 */
   descriptors(): ToolDescriptor[] {
     return this.definitions().map(({ validate, ...descriptor }) => descriptor);
   }
@@ -482,7 +495,7 @@ export class FileTools {
     name: string,
     args: Record<string, unknown>,
     // signal 由 ToolDispatcher 透传（core/tools.ts 已经带上），取消必须在提交之前起效。
-    ctx: { runId: RunId; callId: CallId; signal?: AbortSignal; approvedTarget?: string },
+    ctx: { runId: RunId; callId: CallId; signal?: AbortSignal; approvedTarget?: string; shortNames?: boolean },
   ): Promise<{ ok: boolean; content: string; summary?: string; errorCode?: VshErrorCode }> {
     const fail = (code: VshErrorCode, message: string) => ({ ok: false as const, content: message, summary: message, errorCode: code });
     const cancelled = () => ctx.signal?.aborted === true;
@@ -505,7 +518,7 @@ export class FileTools {
       const rp: unknown = Object.hasOwn(args, "path") ? args.path : undefined;
       if (typeof rp !== "string") throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "path 缺失或非字符串");
       abs = await this.guarded(rp, ctx.approvedTarget);
-      if (ctx.approvedTarget && name === "file.edit" && !cancelled()) {
+      if (ctx.approvedTarget && (name === "file.edit" || name === "write") && !cancelled()) {
         await this.captureApprovalVersion(ctx.runId, ctx.callId, args, ctx.approvedTarget);
         if (cancelled()) this.discardApprovalVersions(ctx.runId);
       }
@@ -517,6 +530,12 @@ export class FileTools {
     }
 
     try {
+      // 只根据该调用的快照选择新建或覆盖，提交时绝不因目标变化而切换分支。
+      if (name === "write") {
+        const snapshot = this.peekApprovalVersion(ctx.runId, ctx.callId);
+        if (!snapshot) return fail("VSH_E_FS_VERSION_CONFLICT", "缺少写入前版本快照，请重新申请");
+        if (snapshot.state === "missing") name = "file.write.new";
+      }
       switch (name) {
         case "file.read": {
           const epochAtRead = runEpoch; // task-15：沿用入口代次快照（task-6 F10：迟到记录不污染同 ID 新代次表）
@@ -896,6 +915,7 @@ export class FileTools {
           }
         }
         // 唯一替换后备份原文件，提交前复核版本。
+        case "write":
         case "file.edit": {
           if (cancelled()) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消，未覆盖");
           // 起点身份取【路径】的 lstat，不取句柄的 stat：句柄锁的是旧 inode，
@@ -942,7 +962,15 @@ export class FileTools {
             }
           }
           let content: string;
-          {
+          if (name === "write") {
+            if (typeof args.content !== "string" || args.content.includes("\u0000") || hasLoneSurrogate(args.content)) {
+              return fail("VSH_E_TOOL_FAILED", "content 必须是有效的非二进制文本");
+            }
+            const source = await this.readTextBounded(abs, before, "编辑", cancelled);
+            if (cancelled()) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消");
+            if (!source.ok) return fail(source.code, source.message);
+            content = args.content;
+          } else {
             // content 明确拒绝：新内容只能来自 oldText→newText 的字面替换，杜绝借编辑口注入任意正文。
             if (Object.hasOwn(args, "content")) return fail("VSH_E_TOOL_FAILED", "file.edit 不接受 content 参数：新内容只能来自 oldText→newText 替换");
             // P080：只取自有字段且各读一次——原直访会让原型链继承的 oldText/newText
@@ -1091,7 +1119,7 @@ export class FileTools {
             return this.notifyAfterCommit(
               { runId: ctx.runId, callId: ctx.callId, kind: "replaced", target: abs, bytes: Buffer.byteLength(content), recoverable: true },
               `已写入 ${abs}`,
-              `编辑 ${path.basename(abs)}（副本已保留）`,
+              `${name === "write" ? "覆盖" : "编辑"} ${path.basename(abs)}（副本已保留）`,
             );
           } finally {
             // task-4：提交前全部失败出口（含 createBackup 抛错/同步异常）统一释放预占；
@@ -1273,7 +1301,7 @@ export class FileTools {
             } else {
               out.push(`定位 ${name}：共 ${totalLines} 行，匹配 ${hits.length} 处${truncatedHits ? `（仅列前 ${MAX_HITS} 处）` : ""}`);
               out.push(`匹配行号：${hits.slice(0, MAX_HITS).map((h) => h.line).join(",")}`);
-              out.push(`分页读取：${hits.slice(0, 5).map((h) => `file.read offset=${h.line} limit=1`).join("；")}${hits.length > 5 ? "；其余按行号 offset 读取" : ""}`);
+              out.push(`分页读取：${hits.slice(0, 5).map((h) => `${ctx.shortNames ? "read" : "file.read"} offset=${h.line} limit=1`).join("；")}${hits.length > 5 ? "；其余按行号 offset 读取" : ""}`);
               const oversized = hits.filter((h) => h.oversized).map((h) => h.line);
               if (oversized.length > 0) {
                 out.push(`第 ${oversized.slice(0, 20).join(",")}${oversized.length > 20 ? ",…" : ""} 行超过回读上限，无法整行分页读取`);
@@ -1329,7 +1357,7 @@ export class FileTools {
           if (res.dirFailed) notes.push("目录读取失败，结果不完整");
           if (res.truncated) notes.push("达到深度/条目/字节/结果上限，结果不完整");
           // P104：触及深度上限（tooDeep>0）时给出逐层定位与二次搜索的路径。
-          if (res.skipped.tooDeep > 0) notes.push("可用 file.list 逐层定位，再对目标子目录调用 file.search");
+          if (res.skipped.tooDeep > 0) notes.push(ctx.shortNames ? "可用 list 逐层定位，再对目标子目录调用 search" : "可用 file.list 逐层定位，再对目标子目录调用 file.search");
           // P106：目录模式下文件级未扫描（changed/oversized/条目级不可读，含无效 UTF8 与 lstat 异常）明确回报；
           // 目录源故障已单独计入 dirFailures，从 unreadable 剥离——不因目录故障误报文件故障，混合时两者都报。
           const entryUnreadable = res.skipped.unreadable - (res.dirFailures ?? 0);
@@ -1733,6 +1761,12 @@ function buildAuthorizationPreview(request: AuthorizationRequest, args: Record<s
       const newText = previewField(args, "newText");
       const mark = newText === "" ? "【将删除匹配原文】" : "";
       return withVersion(`编辑预览${mark} ${target}\n将做唯一字面替换（其余内容不变，覆盖前会保留可恢复副本）：\n--- 原文 ---\n${fieldPreview(oldText)}\n--- 替换后 ---\n${fieldPreview(newText)}`);
+    }
+    case "write": {
+      const text = previewField(args, "content");
+      return withVersion(`${versionLine ? "完整覆盖" : "新建或完整覆盖"}${text === "" ? "【内容为空】" : ""} ${target}
+已有文件将保留副本，原内容将全部替换为：
+${fieldPreview(text)}`);
     }
     case "file.write.new": {
       const content = previewField(args, "content");

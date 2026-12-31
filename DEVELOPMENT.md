@@ -43,6 +43,12 @@ const undo = window.VoidSH.register({
 
 [Store](apps/web/public/store.js)维护会话、草稿、消息和审批状态，视图卸载后停止消费更新，恢复时从快照重绘。删除某个视图目录后，宿主页自动裁掉对应标记内的专属 DOM 和脚本，保留空槽供替代插件注册。没有审批面板时仍可通过 API 决定，超时不会批准。此接口没有安全隔离，不能加载未经审查的脚本。新增随产品发布的脚本要同步维护首页脚本顺序、宿主静态白名单、裁剪清单与页面测试。
 
+## 默认工具
+
+标准宿主对模型提供四个工具。`read` 分页读取文本，`write` 新建或完整覆盖文本（空字符串会清空），`edit` 精确替换唯一匹配片段，`bash` 执行命令。`write` 统一按 `file.write.overwrite` 申请权限，覆盖时保留副本。工作区内按审批前快照选择写入方式，新建时同名文件已出现则拒绝。工作区外按次批准后才读取文件并绑定版本。
+
+目录浏览和搜索默认交给 Bash。设置 `VSH_FILE_DISCOVERY=1` 或嵌入配置 `fileDiscovery: true` 可额外启用 `list` 和 `search`。自定义 Profile 的工具过滤请使用短名称。
+
 ## Bash 基础工具
 
 标准宿主默认提供 [bash](apps/host/src/builtins/services/bash.ts)，只读演示、read 和 chat 不提供。Windows 使用 Git Bash，其他平台使用系统 Bash。可指定 VSH_BASH_PATH 为解释器绝对路径，或用 VSH_BASH=0 停用。不回退到 CMD 或 PowerShell。嵌入 VshRuntime 时须明确配置 bash 为 true 或绝对路径。
@@ -53,9 +59,9 @@ const undo = window.VoidSH.register({
 
 ## 工具插件与能力切换
 
-1. [注册栈](packages/core/src/registrations.ts)按名称保留覆盖顺序，每次注册返回独立、幂等的撤销函数。宿主在[插件作用域](apps/host/src/plugins.ts)中提供 `tool`、`onDispose`、`ctx` 和配置。插件可动态增删工具，`file.*` 留给内置实现。每轮固定工具描述和调用实现，撤销后仅影响新任务。旧配置最后一个运行结束后按逆序清理。
+1. [注册栈](packages/core/src/registrations.ts)按名称保留覆盖顺序，每次注册返回独立、幂等的撤销函数。宿主在[插件作用域](apps/host/src/plugins.ts)中提供 `tool`、`onDispose`、`ctx` 和配置。插件可动态增删工具，`file.*` 和六个内置短名称留给内置实现。每轮固定工具描述和调用实现，撤销后仅影响新任务。旧配置最后一个运行结束后按逆序清理。
 2. 默认把原生插件的工具按外部能力 `plugin.invoke` 处理。只有宿主明确在 `trustedPlugins` 中列出的插件 ID 才能自行声明免审能力。可信装配端通过 `RuntimeConfig.plugins` 提供 `catalog`、`profiles` 和 `initial`。配置的 `plugins` 按顺序列出 ID 或 `{ id, config }`，`tools` 省略时不额外过滤，空数组关闭工具。切换串行执行，候选加载失败时回收候选作用域，保留原能力和版本。插件自行产生的外部副作用无法自动回滚。
-3. 启动时用 `VSH_PROFILE` 选择 `default`（默认）、`read`（仅 `file.read`）或 `chat`（纯对话）。右侧面板通过鉴权接口 `POST /api/profiles/switch` 提交 `{ name }`。切换影响本宿主所有会话的新任务，其他页面可点重载资源同步显示，重启按环境变量重新选择。网页不能传入模块路径、实现或权限。
+3. 启动时用 `VSH_PROFILE` 选择 `default`（默认）、`read`（仅 `read`）或 `chat`（纯对话）。右侧面板通过鉴权接口 `POST /api/profiles/switch` 提交 `{ name }`。切换影响本宿主所有会话的新任务，其他页面可点重载资源同步显示，重启按环境变量重新选择。网页不能传入模块路径、实现或权限。
 4. [适配器](apps/host/src/adapters/index.ts)只接入可信预加载模块，须显式列出工具名并启用审批。DSH 支持 `apply`、`ctx.tools.register`、`ctx.effect` 及文本渲染，Pi 支持 `registerTool` 和工具数组。默认策略对 `plugin.invoke` 按次审批。插件和宿主同进程，加载代码本身不受工具审批保护。未提供第三方沙箱、包安装、HMR 或完整上游插件 API。
 
 ## 四个阶段

@@ -68,7 +68,7 @@ for (const name of ["file.read", "file.write.new"]) {
       runs.create("run", "session");
       const policy = createBuiltinPolicy(runs);
       const dispatcher = new ToolDispatcher(runs, policy.interceptor);
-      k.files.register(dispatcher);
+      k.files.register(dispatcher, false, "legacy");
       const signal = new AbortController().signal;
       const req = await dispatcher.prepareCall("run", "call", name, args, signal);
       assert.ok(req);

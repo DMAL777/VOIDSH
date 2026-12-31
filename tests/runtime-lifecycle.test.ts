@@ -517,14 +517,14 @@ test("显式关闭策略仍可读、写、编辑真实文件，保留路径与�
         mutate?.();
         results.push(await ports.runTool(runId, id, name, args, signal));
       };
-      await call("file.write.new", { path: "a.txt", content: "alpha" });
-      await call("file.read", { path: "a.txt" });
-      await call("file.edit", { path: "a.txt", oldText: "alpha", newText: "beta" });
-      await call("file.edit", { path: "a.txt", oldText: "beta", newText: "gamma" },
+      await call("write", { path: "a.txt", content: "alpha" });
+      await call("read", { path: "a.txt" });
+      await call("edit", { path: "a.txt", oldText: "alpha", newText: "beta" });
+      await call("edit", { path: "a.txt", oldText: "beta", newText: "gamma" },
         () => writeFileSync(path.join(h.scratch, "a.txt"), "beta!"));
-      await call("file.read", { path: external });
-      await call("file.read", { path: ".env" });
-      await call("file.write.new", { path: "a.txt", content: "oops" });
+      await call("read", { path: external });
+      await call("read", { path: ".env" });
+      await call("write", { path: "a.txt", content: "oops" });
       return { status: "succeeded", text: "done" };
     },
   }) } });
@@ -717,7 +717,7 @@ test('Profile：无审批策略时拒绝两类适配器，未列名和保留工�
 test('Profile：纯对话和只读提示与实际工具一致，描述副本不可反写', async () => {
   const seen: [string[], string][] = [];
   const h = await startHost({ plugins: { initial: 'read', catalog: {}, profiles: {
-    read: { plugins: [], tools: ['file.read'] }, chat: { plugins: [], tools: [] },
+    read: { plugins: [], tools: ['read'] }, chat: { plugins: [], tools: [] },
   } }, services: { engine: ports => ({ abort() {}, async run(input) {
     ports.toolDescriptors().splice(0);
     seen.push([ports.toolDescriptors().map(d => d.name), input.systemPrompt ?? '']);
@@ -728,7 +728,7 @@ test('Profile：纯对话和只读提示与实际工具一致，描述副本不�
       await h.runtime.switchProfile(id);
       await waitTerminal(h.runtime, await h.runtime.startRun(id));
     }
-    assert.deepEqual(seen.map(s => s[0]), [['file.read'], []]);
+    assert.deepEqual(seen.map(s => s[0]), [['read'], []]);
     assert.match(seen[0]![1], /仅可读取/);
     assert.doesNotMatch(seen[1]![1], /文件|写入/);
   } finally { await h.stop(); }
@@ -755,12 +755,40 @@ test('原生工具自报只读且内部调用，默认仍逐次审批', async ()
 });
 
 import { bashTool, findBash } from '../apps/host/src/builtins/services/bash.ts';
+test('write 按审批快照整份覆盖、清空，拒绝新建与覆盖期间的外部更改', async () => {
+  const results: boolean[] = [];
+  const cases = [
+    { path: 'target.txt', content: '完整正文\r\n' },
+    { path: 'target.txt', content: '' },
+    { path: 'target.txt', content: '不能覆盖外部版本' },
+    { path: 'new.txt', content: '不能覆盖同名文件' },
+  ];
+  const h = await startHost({ services: { engine: ports => ({ abort() {}, async run({ runId }, signal) {
+    for (const [index, args] of cases.entries()) {
+      const call = String(index);
+      if (await ports.beforeToolCall(runId, call, 'write', args, signal)) throw Error('审批未通过');
+      const file = path.join(h.scratch, args.path);
+      if (index >= 2) writeFileSync(file, '外部版本');
+      const result = await ports.runTool(runId, call, 'write', args, signal);
+      assert.equal(readFileSync(file, 'utf8'), index < 2 ? args.content : '外部版本');
+      results.push(result.ok);
+    }
+    return { status: 'succeeded', text: 'done' };
+  } }) } });
+  try {
+    writeFileSync(path.join(h.scratch, 'target.txt'), '原文');
+    const id = await h.runtime.startRun('整份写入');
+    assert.equal((await settleAuthorizations(h.runtime, id, 'approved')).length, 4);
+    assert.deepEqual(results, [true, true, false, false]);
+  } finally { await h.stop(); }
+});
+
 const bash = findBash();
 test('Bash 逐次审批、工作目录、命令隐私与配置过滤', { skip: !bash }, async () => {
   const results: string[] = [];
   const command = 'printf bash_marker | cat > result.txt; cat result.txt; printenv VSH_TEST_KEY || true';
   const h = await startHost({ bash: true, plugins: { initial: 'default', catalog: {}, profiles: {
-    default: { plugins: [] }, read: { plugins: [], tools: ['file.read'] }, chat: { plugins: [], tools: [] },
+    default: { plugins: [] }, read: { plugins: [], tools: ['read'] }, chat: { plugins: [], tools: [] },
   } }, services: { engine: ports => ({ abort() {}, async run({ runId }, signal) {
     const args = { command };
     if (!await ports.beforeToolCall(runId, 'one', 'bash', args, signal)) {
@@ -771,7 +799,7 @@ test('Bash 逐次审批、工作目录、命令隐私与配置过滤', { skip: !
   try {
     const r = h.runtime;
     await r.ready;
-    assert.ok(r.resourceSnapshot().tools.includes('bash'));
+    assert.deepEqual(r.resourceSnapshot().tools, ['read', 'write', 'edit', 'bash']);
     const denied = await r.startRun('deny');
     assert.equal((await settleAuthorizations(r, denied, 'denied')).length, 1);
     assert.throws(() => readFileSync(path.join(h.scratch, 'result.txt')), /ENOENT/);

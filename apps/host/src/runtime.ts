@@ -60,7 +60,7 @@ export interface RuntimeConfig {
   backupDir: string;
   /** 受保护的数据库目录。测试可省略或显式传 :memory:。 */
   storeDir?: string;
-  /** S04（task-31）：显式只读演示（VSH_DEMO_READONLY=1）——注册表与模型声明都只有 file.read。 */
+  /** S04（task-31）：显式只读演示（VSH_DEMO_READONLY=1）——注册表与模型声明都只有 read。 */
   readOnlyDemo?: boolean;
   systemPrompt?: string;
   /** 仅供可信装配端注入，不从网页、模型或会话数据解析。 */
@@ -68,6 +68,7 @@ export interface RuntimeConfig {
   services?: ServiceOverrides;
   policy?: PolicyFactory | false;
   files?: false;
+  fileDiscovery?: boolean;
   /** 嵌入方显式启用，标准宿主默认开启。 */
   bash?: boolean | string;
   tools?: (dispatcher: ToolDispatcher<AuthorizationRequest>) => void;
@@ -174,15 +175,16 @@ export class VshRuntime extends Service {
   private registerTools(dispatcher: ToolDispatcher<AuthorizationRequest>, roots: string[]) {
     // requireApprovalSnapshots：宿主侧覆盖类调用必须带着批准版本快照进执行入口，缺失即拒（P055 fail-closed）。
     this.config.tools?.(dispatcher);
+    if (this.filesEnabled) {
+      const files = this.services.get("files")({ roots, protectedDirs: this.protectedDirs(), backupDir: this.config.backupDir, requireApprovalSnapshots: true }, (notice) => {
+        this.publish({ type: "file_change", runId: notice.runId, callId: notice.callId, kind: notice.kind, target: notice.target, bytes: notice.bytes, recoverable: notice.recoverable });
+      });
+      files.register(dispatcher, this.config.readOnlyDemo, this.config.fileDiscovery ? "pi-discovery" : "pi");
+    }
     if (this.bashPath) {
       const connections = [this.config.connection, ...this.config.extraConnections ?? []];
       dispatcher.register(bashTool(this.bashPath, path.resolve(roots[0]!), connections.map(c => c.credentialRef)));
     }
-    if (!this.filesEnabled) return;
-    const files = this.services.get("files")({ roots, protectedDirs: this.protectedDirs(), backupDir: this.config.backupDir, requireApprovalSnapshots: true }, (notice) => {
-      this.publish({ type: "file_change", runId: notice.runId, callId: notice.callId, kind: notice.kind, target: notice.target, bytes: notice.bytes, recoverable: notice.recoverable });
-    });
-    files.register(dispatcher, this.config.readOnlyDemo);
   }
 
   private async restore(): Promise<void> {

@@ -94,7 +94,7 @@ const handler = async (req, res) => {
         index: 0,
         id: "call-1",
         type: "function",
-        function: { name: "file.write.new", arguments: '{"path":"notes/mock.txt","content":"来自模拟节点的写入\\n"}' },
+        function: { name: body.tools?.some(t => t.function?.name === "write") ? "write" : "file.write.new", arguments: '{"path":"notes/mock.txt","content":"来自模拟节点的写入\\n"}' },
       }],
     }));
     send(res, chunk(model, {}, "tool_calls"));

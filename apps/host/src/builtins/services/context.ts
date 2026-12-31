@@ -8,7 +8,7 @@ export const transformContext: NonNullable<EnginePorts["transformContext"]> = as
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m?.role !== "toolResult" || m.isError) continue;
-    const group = m.toolName === "file.read" ? read : m.toolName === "file.search" || m.toolName === "file.list" ? scan : null;
+    const group = ["read", "file.read"].includes(m.toolName) ? read : ["search", "list", "file.search", "file.list"].includes(m.toolName) ? scan : null;
     if (!group) continue;
     if (group.left >= 0) {
       for (const part of m.content) if (part.type === "text") group.left -= Buffer.byteLength(part.text);

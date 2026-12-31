@@ -82,9 +82,9 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
     }
     if (repair) writeFileSync(join(scratch,path),broken);
     const steps: [string,Record<string,string>][] = [
-      ['file.list',{path:'.'}], ['file.search',{path:'.',query:'jobs'}], ['file.read',{path}],
-      ['file.edit',{path,oldText:'jobs = ;',newText:'jobs = 18;'}],
-      ['file.read',{path}],
+      ['list',{path:'.'}], ['search',{path:'.',query:'jobs'}], ['read',{path}],
+      ['edit',{path,oldText:'jobs = ;',newText:'jobs = 18;'}],
+      ['read',{path}],
     ];
     const windowed=mode==='read-window';
     const blobs=['A','B'].map(c=>c+'中'.repeat(10922)+'!');
@@ -95,14 +95,14 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
         writeFileSync(join(scratch,paths[i+1]!),text);
       }
       writeFileSync(join(scratch,'tiny.txt'),'x');
-      steps.splice(0,steps.length,...paths.map((path):[string,{path:string}]=>['file.read',{path}]));
+      steps.splice(0,steps.length,...paths.map((path):[string,{path:string}]=>['read',{path}]));
     }
     const discovery=mode==='discovery-window';
     if(discovery){
-      const scan:[string,Record<string,string>]=['file.search',{path:'.',query:'FINDME'}];
+      const scan:[string,Record<string,string>]=['search',{path:'.',query:'FINDME'}];
       writeFileSync(join(scratch,'data.ts'),('FINDME'+'甲'.repeat(200)+'\n').repeat(24));
       writeFileSync(join(scratch,'keep.ts'),blobs[0]!);
-      steps.splice(0,steps.length,['file.list',{path:'absent'}],['file.list',{path:'.'}],scan,['file.read',{path:'keep.ts'}],scan,scan,['file.list',{path:'.'}]);
+      steps.splice(0,steps.length,['list',{path:'absent'}],['list',{path:'.'}],scan,['read',{path:'keep.ts'}],scan,scan,['list',{path:'.'}]);
     }
     const turns = deep ? 7 : pageField ? 4 : discovery ? steps.length+1 : ambiguous ? 6 : relocate ? 4 : windowed ? 6 : repair ? (approved && !stale ? 6 : 5) : approved ? 4 : writing ? 3 : 2;
     const seen: Body[] = [];
@@ -116,7 +116,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
       const emit = (delta:unknown, finish_reason:string|null=null) => res.write(`data: ${JSON.stringify({id:'qa',object:'chat.completion.chunk',created:1,model:'mock/agent',choices:[{index:0,delta,finish_reason}]})}\n\n`);
       emit({role:'assistant'});
       if(resumeWrite && seen.length===turns+1 && seen.at(-1)!.messages.some(m=>m.role==='system' && JSON.stringify(m.content).includes('先用可用的只读工具确认'))){
-        emit({tool_calls:[{index:0,id:'resume-read',type:'function',function:{name:'file.read',arguments:JSON.stringify({path:'report.ts'})}}]});
+        emit({tool_calls:[{index:0,id:'resume-read',type:'function',function:{name:'read',arguments:JSON.stringify({path:'report.ts'})}}]});
         emit({},'tool_calls');
       } else if(ambiguous && seen.length<turns){
         const reply=String(seen.at(-1)!.messages.at(-1)?.content);
@@ -126,17 +126,17 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
         const line=reply.match(eol?/\/\/ live\r\nconst live_[a-f0-9]+ = 17;/:/const live_[a-f0-9]+(?:ΑΣ)? = 17;/)?.[0];
         const found=reply.match(/(build\.ts):(\d+): \/\/ live/);
         const op=retryQuery?[
-          ['file.search',{path:'.',query:mode==='numeric-query'?17:'// live\nconst'}],
-          reply.includes('query') && ['file.search',{path:'.',query:'// live'}],
-          found && ['file.read',{path:found[1],offset:Number(found[2]),limit:2}],
-          line && ['file.edit',{path,oldText:line,newText:line.replace('17;','18;')}],
-          ['file.read',{path}],
+          ['search',{path:'.',query:mode==='numeric-query'?17:'// live\nconst'}],
+          reply.includes('query') && ['search',{path:'.',query:'// live'}],
+          found && ['read',{path:found[1],offset:Number(found[2]),limit:2}],
+          line && ['edit',{path,oldText:line,newText:line.replace('17;','18;')}],
+          ['read',{path}],
         ][seen.length-1]:[
-          eol?['file.read',{path}]:['file.search',{path:focus?path:'.',query:sigma?'Σ':'17;'}],
-          eol ? normalized && ['file.edit',{path,oldText:normalized,newText:normalized.replace('17;','18;')}] : (!unicode||line) && ['file.edit',{path,oldText:'17;',newText:'18;'}],
-          offset && ['file.read',{path,offset,limit:eol||inline?Number(page?.[2]):1}],
-          line && ['file.edit',{path,oldText:line,newText:line.replace('17;','18;')}],
-          ['file.read',{path}],
+          eol?['read',{path}]:['search',{path:focus?path:'.',query:sigma?'Σ':'17;'}],
+          eol ? normalized && ['edit',{path,oldText:normalized,newText:normalized.replace('17;','18;')}] : (!unicode||line) && ['edit',{path,oldText:'17;',newText:'18;'}],
+          offset && ['read',{path,offset,limit:eol||inline?Number(page?.[2]):1}],
+          line && ['edit',{path,oldText:line,newText:line.replace('17;','18;')}],
+          ['read',{path}],
         ][seen.length-1];
         if(!op)emit({content:'无法确定目标行'},'stop');
         else {
@@ -148,7 +148,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
         const match=feedback.match(/build-[a-f0-9-]+\.ts/)?.[0];
         const list=seen.length===2;
         if(list ? feedback.includes('不存在') : !!match){
-          emit({tool_calls:[{index:0,id:`locate-${seen.length}`,type:'function',function:{name:list?'file.list':'file.read',arguments:JSON.stringify({path:list?'.':match})}}]});
+          emit({tool_calls:[{index:0,id:`locate-${seen.length}`,type:'function',function:{name:list?'list':'read',arguments:JSON.stringify({path:list?'.':match})}}]});
           emit({},'tool_calls');
         }else emit({content:'无法定位'},'stop');
       } else if(deep && seen.length<turns){
@@ -158,12 +158,12 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
         const file=out(3).match(/^([^:\n]+\.ts):2:.*jobs/m)?.[1];
         const oldText=out(4).match(/jobs = ;/)?.[0];
         const next=[
-          ['file.search',{path:'.',query:'jobs'}],
-          ['已扫描范围内无匹配','超出深度','file.list'].every(s=>out(1).includes(s)) && ['file.list',{path:'.'}],
-          sub && ['file.search',{path:sub,query:'jobs'}],
-          file && ['file.read',{path:file}],
-          oldText && ['file.edit',{path:file,oldText,newText:'jobs = 18;'}],
-          file && ['file.read',{path:file}],
+          ['search',{path:'.',query:'jobs'}],
+          ['已扫描范围内无匹配','超出深度','list'].every(s=>out(1).includes(s)) && ['list',{path:'.'}],
+          sub && ['search',{path:sub,query:'jobs'}],
+          file && ['read',{path:file}],
+          oldText && ['edit',{path:file,oldText,newText:'jobs = 18;'}],
+          file && ['read',{path:file}],
         ][seen.length-1];
         if(Array.isArray(next)){
           emit({tool_calls:[{index:0,id:`deep-${seen.length}`,type:'function',function:{name:next[0],arguments:JSON.stringify(next[1])}}]});emit({},'tool_calls');
@@ -174,13 +174,13 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
         emit({},'tool_calls');
       } else if (seen.length === 1) {
         if(interim)emit({content:draft});
-        emit({tool_calls:[{index:0,id:'read-1',type:'function',function:{name:'file.read',arguments:JSON.stringify({path:'build.ts'})}}]});
+        emit({tool_calls:[{index:0,id:'read-1',type:'function',function:{name:'read',arguments:JSON.stringify({path:'build.ts'})}}]});
         emit({}, mode === 'truncated-call' ? 'length' : 'tool_calls');
       } else if (writing && seen.length < turns) {
         const write = seen.length === 2;
         if(interim)emit({content:`步骤${seen.length}:${draft}`});
         const editBody=mode==='old-body'||mode==='new-body'||(previewCase&&mode.endsWith('-edit'));
-        const name=pageField||mode==='read-path'?'file.read':mode==='edit-path'||editBody?'file.edit':write?'file.write.new':'file.read';
+        const name=pageField||mode==='read-path'?'read':mode==='edit-path'||editBody?'edit':write?'write':'read';
         const retryPage=pageField&&!write&&String(seen.at(-1)!.messages.at(-1)?.content).includes(pageField);
         const args=previewCase?(editBody?{path,oldText:blankPreview?'jobs = 17;':sample.replace('END_PRIVATE','OLD_PRIVATE'),newText:proposed}:{path:'report.ts',content:proposed}):pageField?{path:'page.ts',offset:!retryPage&&pageField==='offset'?'2':2,limit:!retryPage&&pageField==='limit'?true:1}:mode==='read-path'?{path:42}:mode==='create-path'?{path:false,content:expectedCode}:
           mode==='edit-path'?{path:42,oldText:'PATH_SENTINEL',newText:'BAD'}:editBody?{path,oldText:mode==='old-body'?17:'17',newText:mode==='new-body'?null:'18'}:
@@ -207,7 +207,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
       const ctx = new Context();
       let host!: VshRuntime;
       await ctx.plugin((nested:ConstructorParameters<typeof VshRuntime>[0]) => {
-        host = new VshRuntime(nested, {fileRoots:[scratch], backupDir:join(root,'backup'),storeDir:join(root,'store'),readOnlyDemo:!writing && !relocate && !discovery,
+        host = new VshRuntime(nested, {fileDiscovery:true,fileRoots:[scratch], backupDir:join(root,'backup'),storeDir:join(root,'store'),readOnlyDemo:!writing && !relocate && !discovery,
           connection:{id:'qa',adapter:'openai-compatible',modelId:'mock/agent',baseUrl:`http://127.0.0.1:${port}/v1`,credentialRef:'VSH_AGENT_TEST_KEY',connectTimeoutMs:3000,streamIdleTimeoutMs:3000}});
       });
       const close = () => ctx.fiber.dispose();
@@ -223,7 +223,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
           try {
             if(ambiguous){
               assert.ok((retryQuery?[4]:[2,4]).includes(seen.length));
-              assert.equal(event.request.operation,'file.edit');
+              assert.equal(event.request.operation,'edit');
               assert.equal(readFileSync(join(scratch,path),'utf8'),original);
               const preview=host.authorizationPreview(event.request.id)!;
               assert.equal(preview.includes(key),eol || seen.length===4);
@@ -232,7 +232,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
             }
             assert.ok(writing && seen.length === (deep?5:repair?4:2) && !existsSync(target));
             if(repair) {
-              assert.equal(event.request.operation,'file.edit');
+              assert.equal(event.request.operation,'edit');
               assert.equal(readFileSync(join(scratch,path),'utf8'),mode==='stale-before'?external:broken);
             }
             const preview=host.authorizationPreview(event.request.id);
@@ -260,7 +260,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
       id = await run(first.host,mode==='stop'?indented:ambiguous ? '报告构建标记，只把 live 环境的限制从17改成18' : repair ? '找到 jobs 配置，核实语法，改为18并复查，报告构建标记' : '读取 build.ts，报告构建标记与并发数' + (writing ? '，生成并发数为18的 report.ts 并回读' : ''));
       assert.equal(first.host.status(id),expected,safeDiag(first.host,id,mode,'first-status',seen.length,turns));
       assert.equal(seen.length,turns,safeDiag(first.host,id,mode,'first-seen',seen.length,turns));
-      if (!writing && !relocate && !discovery) assert.deepEqual(seen[0]!.tools.map(t=>t.function.name),['file.read']);
+      if (!writing && !relocate && !discovery) assert.deepEqual(seen[0]!.tools.map(t=>t.function.name),['read']);
       const results = seen[1]!.messages.filter(m=>m.role==='tool');
       assert.equal(results.length,1);
       const output = JSON.stringify(results[0]!.content);

@@ -18,18 +18,19 @@ const mock=createServer(async(req,res)=>{
   const q=JSON.parse(body);
   seen.push({messages:q.messages,placeholder:req.headers.authorization==='Bearer local-mock-key'});
   if(mode==='readonly'){
-    assert.deepEqual(q.tools.map(t=>t.function.name),['file.read']);
+    assert.deepEqual(q.tools.map(t=>t.function.name),['read']);
     if(!q.messages.some(m=>m.role==='tool')){
       const write=q.messages.some(m=>JSON.stringify(m.content).includes('DENY_WRITE'));
-      const call={index:0,id:'s04',type:'function',function:{name:write?'file.write.new':'file.read',arguments:JSON.stringify(write?{path:'forbidden.txt',content:'denied'}:{path:'../outside.txt'})}};
+      const call={index:0,id:'s04',type:'function',function:{name:write?'write':'read',arguments:JSON.stringify(write?{path:'forbidden.txt',content:'denied'}:{path:'../outside.txt'})}};
       res.writeHead(200,{'Content-Type':'text/event-stream'});
       for(const [delta,finish_reason] of [[{role:'assistant',tool_calls:[call]},null],[{},'tool_calls']])res.write(`data: ${JSON.stringify({id:'chatcmpl-test',created:1700000000,model:q.model,object:'chat.completion.chunk',choices:[{index:0,delta,finish_reason}]})}\n\n`);
       res.end('data: [DONE]\n\n');return;
     }
   }
+  if(mode==='recovery') assert.deepEqual(q.tools.map(t=>t.function.name),['read','write','edit','bash']);
   if(mode==='recovery' && seen.length===3){
     res.writeHead(200,{'Content-Type':'text/event-stream'});
-    const call={index:0,id:'s03pending',type:'function',function:{name:'file.write.new',arguments:JSON.stringify({path:'s03.txt',content:'never-write-qa'})}};
+    const call={index:0,id:'s03pending',type:'function',function:{name:'write',arguments:JSON.stringify({path:'s03.txt',content:'never-write-qa'})}};
     for(const [delta,finish_reason] of [[{role:'assistant',tool_calls:[call]},null],[{},'tool_calls']])res.write(`data: ${JSON.stringify({id:'chatcmpl-a',created:1700000000,model:q.model,object:'chat.completion.chunk',choices:[{index:0,delta,finish_reason}]})}\n\n`);
     res.end('data: [DONE]\n\n');return;
   }
@@ -57,7 +58,7 @@ async function host(settings,check){
     const hook=`import {registerHooks} from 'node:module';registerHooks({load(url,c,next){const r=next(url,c);if(!url.endsWith('/apps/host/src/runtime.ts'))return r;let n=0;const source=String(r.source).replaceAll('this.sessions.appendMessage(session,',()=>{n++;return 'void(session,'});if(n!==2)throw Error('mutation mismatch');console.log('history mutation hits',n);return {...r,source}}})`;
     args.unshift('--import','data:text/javascript,'+encodeURIComponent(hook));
   }
-  const child=spawn(process.execPath,args,{env:{SystemRoot:process.env.SystemRoot,VSH_PORT:String(port),VSH_MOCK_PORT:String(mockPort),VSH_WORKSPACE_ROOT:root,...settings},stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.execPath,args,{env:{SystemRoot:process.env.SystemRoot,ProgramFiles:process.env.ProgramFiles,LOCALAPPDATA:process.env.LOCALAPPDATA,VSH_PORT:String(port),VSH_MOCK_PORT:String(mockPort),VSH_WORKSPACE_ROOT:root,...settings},stdio:['ignore','pipe','pipe']});
   let logs=''; for(const s of [child.stdout,child.stderr])s.on('data',b=>logs+=b);
   const closed=once(child,'close');
   try {
@@ -71,7 +72,13 @@ async function host(settings,check){
     }
     async function run(prompt,session='web'){
       const {runId}=await api('',{session,prompt});
-      for(let i=0;i<100;i++){const row=await api('/'+runId);if(['succeeded','failed','cancelled'].includes(row.status))return row;await delay(30)}
+      for(let i=0;i<100;i++){const row=await api('/'+runId);
+        if(mode==='readonly' && row.pending?.length){
+          assert.equal(prompt,'DENY_READ');
+          assert.equal(row.pending[0].operation,'read');
+          await api('/../authorizations/'+row.pending[0].id,{decision:'denied'});
+        }
+        if(['succeeded','failed','cancelled'].includes(row.status))return row;await delay(30)}
       assert.fail('未终止');
     }
     return await check(run,api,(path,body)=>api('/..'+path,body));
@@ -88,7 +95,7 @@ try{
       }
     });
     assert.equal(seen.length,4);
-    for(const i of [1,3]){const result=seen[i].messages.find(m=>m.role==='tool');assert.ok(result);assert.match(JSON.stringify(result.content),i===1?/路径不在允许根内/:/file\.write\.new not found/);assert.ok(!JSON.stringify(result).includes(marker))}
+    for(const i of [1,3]){const result=seen[i].messages.find(m=>m.role==='tool');assert.ok(result);assert.match(JSON.stringify(result.content),i===1?/拒绝|denied|未获授权/:/Tool write not found/);assert.ok(!JSON.stringify(result).includes(marker))}
     assert.deepEqual(fs.readdirSync(join(root,'scratch')),[]);
   }else if(mode==='auth'){
     for(const settings of [custom,{...custom,VSH_MODEL_KEY:'   '},{...custom,VSH_MOCK_SCENARIOS:'1'},{}]){

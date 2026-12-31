@@ -147,13 +147,14 @@ await ctx.plugin((nested: Context) => {
     connection,
     extraConnections: demoReadonly ? [] : scenarios,
     readOnlyDemo: demoReadonly,
+    fileDiscovery: process.env.VSH_FILE_DISCOVERY === "1",
     bash: process.env.VSH_BASH === '0' ? false : (process.env.VSH_BASH_PATH ?? true),
     plugins: {
       initial: process.env.VSH_PROFILE || "default",
       catalog: {},
       profiles: {
         default: { plugins: [] },
-        read: { plugins: [], tools: ["file.read"] },
+        read: { plugins: [], tools: ["read"] },
         chat: { plugins: [], tools: [] },
       },
     },

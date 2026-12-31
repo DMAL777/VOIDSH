@@ -157,7 +157,7 @@ export class ProfileManager {
       onDispose(fn) { check(); cleanups.push(fn); },
       tool(tool) {
         check();
-        if (!valid(tool.name) || tool.name === 'bash' || tool.name.startsWith('file.') || typeof tool.execute !== 'function') throw new Error('invalid or reserved tool');
+        if (!valid(tool.name) || ['bash', 'read', 'write', 'edit', 'list', 'search'].includes(tool.name) || tool.name.startsWith('file.') || typeof tool.execute !== 'function') throw new Error('invalid or reserved tool');
         const entry: Tool = { ...tool, parameters: structuredClone(tool.parameters) };
         if (!trusted) {
           entry.capability = 'plugin.invoke';
