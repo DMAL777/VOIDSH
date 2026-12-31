@@ -66,7 +66,11 @@ export class HostHttp {
 
     if (url.pathname === "/api/bootstrap" && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      const pendingSessions = [...new Set(this.runtime.runs.list()
+        .filter(run => !run.terminal && this.runtime.pendingAuthorizations(run.runId).length > 0)
+        .map(run => run.sessionId))];
       return json(200, { ...this.runtime.resourceSnapshot(), token: this.token,
+        ...(pendingSessions.length ? { pendingSessions } : {}),
         port: Number(url.port || this.config.port), initialSessionId: this.runtime.newSessionId() } satisfies HttpResponses["bootstrap"]);
     }
     if (url.pathname === "/api/resources/reload" && req.method === "POST") {

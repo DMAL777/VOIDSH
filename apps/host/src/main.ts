@@ -106,6 +106,7 @@ const connection: ModelConnectionSpec = {
   baseUrl: process.env.VSH_MODEL_BASE_URL ?? `http://127.0.0.1:${mockPort}/v1`,
   modelId: process.env.VSH_MODEL_ID ?? "mock/stream",
   credentialRef,
+  ...(process.env.VSH_CONTEXT_WINDOW !== undefined ? { contextWindow: Number(process.env.VSH_CONTEXT_WINDOW) } : {}),
   connectTimeoutMs: Number(process.env.VSH_CONNECT_TIMEOUT_MS ?? 5000),
   streamIdleTimeoutMs: Number(process.env.VSH_STREAM_IDLE_MS ?? 20000),
 };

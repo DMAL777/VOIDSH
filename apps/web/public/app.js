@@ -70,6 +70,11 @@ function updatePendingBadge() {
   const pending = cards.filter((card) => !card.classList.contains("settled")).length;
   pendingBadgeEl.textContent = pending > 0 ? String(pending) : "";
   pendingBadgeEl.hidden = pending === 0;
+  if (session && !switching) {
+    if (pending) pendingSessions.add(session);
+    else pendingSessions.delete(session);
+    renderSessionList();
+  }
   const heading = document.getElementById("authHeading");
   if (heading) heading.textContent = pending ? `待授权 · ${pending}` : "审批记录";
 }
@@ -215,6 +220,46 @@ function el(tag, className, text) {
   return node;
 }
 
+// 仅在助手消息结束时排版。只创建固定标签，不解析 HTML、链接或远程图片。
+function formatReply(node, text) {
+  if (!text || text.length > 100000 || !/```|\*\*|`|\|/.test(text)) return;
+  const lines = text.split(/\r?\n/);
+  if (lines.length > 1500) return;
+  const pieces = [];
+  const cells = line => line.trim().replace(/^\||\|$/g, "").split("|").map(s => s.trim());
+  function inline(parent, line) {
+    for (const part of line.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g)) {
+      if (!part) continue;
+      if (part.startsWith("**") && part.endsWith("**") && part.length > 4) parent.append(el("strong", "", part.slice(2,-2)));
+      else if (part.startsWith("`") && part.endsWith("`") && part.length > 2) parent.append(el("code", "", part.slice(1,-1)));
+      else parent.append(el("span", "", part));
+    }
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^```[^`]*$/.test(line)) {
+      let end = i + 1;
+      while (end < lines.length && lines[end].trim() !== "```") end++;
+      if (end === lines.length) { pieces.push(el("span", "", lines.slice(i).join("\n"))); break; }
+      pieces.push(el("pre", "reply-code", lines.slice(i+1,end).join("\n")));
+      i = end;
+    } else if (line.includes("|") && lines[i+1]?.includes("|") && cells(lines[i+1]).every(s => /^:?-{3,}:?$/.test(s)) && cells(line).length === cells(lines[i+1]).length) {
+      const wrap = el("div", "reply-table"), table = el("table");
+      const row = (source, tag) => {
+        const tr = el("tr");
+        for (const value of cells(source)) { const cell = el(tag); inline(cell, value); tr.append(cell); }
+        table.append(tr);
+      };
+      row(line, "th"); i++;
+      while (lines[i+1]?.includes("|") && !lines[i+1].startsWith("```")) row(lines[++i], "td");
+      wrap.append(table); pieces.push(wrap);
+    } else {
+      const span = el("span"); inline(span, line + (i+1 < lines.length ? "\n" : "")); pieces.push(span);
+    }
+  }
+  node.replaceChildren(...pieces);
+}
+
 function clearHint() {
   thread.querySelector(".hint")?.remove();
 }
@@ -273,12 +318,25 @@ function render(event) {
       let thinking = node.querySelector(".thinking");
       if (!thinking) {
         thinking = el("div", "thinking", "");
-        node.append(thinking);
+        const details = el("details", "reasoning");
+        details.append(el("summary", "", "思考过程"), thinking);
+        node.append(details);
       }
       thinking.textContent += e.delta;
       break;
     }
-    case "message_end":
+    case "message_end": {
+      const message = blocks.get(`m:${e.messageId}`);
+      const reply = message?.querySelector(".body");
+      if (e.stopReason === "toolUse" && reply && !reply.textContent.trim() && !message.querySelector(".thinking")) {
+        message.remove();
+        blocks.delete(`m:${e.messageId}`);
+        break;
+      }
+      if (reply && !reply.dataset.formatted && e.stopReason !== "aborted") {
+        formatReply(reply, reply.textContent);
+        reply.dataset.formatted = "1";
+      }
       if (e.stopReason === "aborted") statusLine.textContent = "已停止";
       // P093：正常 stop 但正文纯空白只剩空气泡——给已存在的助手节点附独立提示；
       // 不为缺失节点建气泡、不改正文/思考/状态，节点打标记防重复结束重复提示。
@@ -291,6 +349,7 @@ function render(event) {
         }
       }
       break;
+    }
     case "tool_requested": {
       const node = toolNode(e.callId);
       node.querySelector(".who").textContent = `工具调用：${e.tool}`;
@@ -406,9 +465,10 @@ function renderAuthorization(request, previewText) {
     actions.append(button);
   }
   card.append(actions);
-  authList.append(card);
+  if (authList.prepend) authList.prepend(card);
+  else authList.append(card);
   revealAuthorizations();
-  card.scrollIntoView?.({ block: "nearest" });
+  if (rightPanelEl) rightPanelEl.scrollTop = 0;
   // 预览只在请求 pending 期间可取；决定/过期后宿主返回 null。只用 textContent 展示，绝不注入 HTML。
   // 迟到应答先复查：卡片已被同 id 新卡替换或已定案（settled）就直接丢弃，不让预览复活一张已决定的卡。
   const isCurrent = () => authList.querySelector(`[data-request="${request.id}"]`) === card && !card.classList.contains("settled");
@@ -740,6 +800,11 @@ function historyMessageEl(m) {
   const roundNote = m.runStatus === "failed" ? "\n（本轮失败，未纳入后续上下文）"
     : m.runStatus === "cancelled" ? "\n（本轮已取消，未纳入后续上下文）" : "";
   div.textContent = `${m.role === "assistant" ? "助手" : "我"}：${messageText(m)}${m.stopReason === "length" ? "\n（回复被截断：模型输出达到长度上限）" : ""}${roundNote}`;
+  if (m.role === "assistant" && !roundNote && m.stopReason !== "length" && /[`|]|\*\*/.test(messageText(m))) {
+    const body = el("div", "body", messageText(m));
+    formatReply(body, body.textContent);
+    div.replaceChildren(el("div", "who", "助手"), body);
+  }
   return div;
 }
 /** P092：批量渲染前先按 runId 收集「有非空白文本的助手回复」；succeeded 且无有效回复的
@@ -806,6 +871,8 @@ async function openSession(id) {
     for (const run of data.runs ?? []) {
       for (const request of run.pending ?? []) renderAuthorization(request, (data.previews ?? {})[request.id]);
     }
+    if ((data.runs ?? []).some(run => run.pending?.length)) pendingSessions.add(id);
+    else pendingSessions.delete(id);
     // 快照里有未完成任务：收养其身份与游标，从末位续传（与刷新恢复同形），不重新提交。
     // 全部终态就保持空闲，可继续发送。
     const active = (data.runs ?? []).filter((run) => !["succeeded", "failed", "cancelled"].includes(run.status)).pop();
@@ -873,6 +940,7 @@ async function refreshSessions() {
 }
 /** 会话栏渲染：搜索框按子串过滤（不区分大小写），当前会话高亮。 */
 let sessionIds = [];
+const pendingSessions = new Set();
 // 标题仅在当前页面内存中生成，不把对话正文写入浏览器存储。
 const titles = new Map(), sessionDates = new Map();
 function rememberTitle(id, text) {
@@ -899,7 +967,7 @@ function renderSessionList() {
     if (keyword && !`${name} ${id}`.toLowerCase().includes(keyword)) continue;
     const b = document.createElement("button");
     b.type = "button";
-    b.textContent = name;
+    b.textContent = pendingSessions.has(id) ? `待审批 · ${name}` : name;
     b.title = `${name} · ${id}`;
     if (id === session) b.classList.add("active");
     b.addEventListener("click", () => { void openSession(id); });
@@ -941,7 +1009,7 @@ document.querySelector(".audit summary")?.addEventListener("click", async () => 
 });
 
 async function boot() {
-  let body;
+  let body, remembered = false;
   try {
     body = await api("/api/bootstrap");
     if (!body?.token || !body.initialSessionId) throw new Error("初始化失败");
@@ -950,8 +1018,10 @@ async function boot() {
     session = body.initialSessionId;
     try {
       const stored = localStorage.getItem(SESSION_KEY);
-      if (stored && /^web-[a-z0-9]+-[a-z0-9]+$/i.test(stored)) session = stored;
-      else localStorage.setItem(SESSION_KEY, session);
+      if (stored && /^web-[a-z0-9]+-[a-z0-9]+$/i.test(stored)) {
+        session = stored;
+        remembered = true;
+      }
     } catch { /* 无本地存储时使用宿主分配的临时身份 */ }
   } catch (error) {
     connLine.textContent = "会话失效";
@@ -974,6 +1044,7 @@ async function boot() {
   }
   connSelect.addEventListener("change", describeConnection);
   describeConnection();
+  for (const id of body.pendingSessions ?? []) pendingSessions.add(id);
   renderSessionList();
 
   // 刷新恢复：按 localStorage 里的 runId + seq 向宿主续传事件，不重新提交任务。
@@ -982,6 +1053,12 @@ async function boot() {
     stored = JSON.parse(localStorage.getItem(STORE_KEY) ?? "null");
   } catch {}
   if (!stored?.runId) {
+    // 同一宿主仍存活时，干净浏览器可恢复唯一待审任务；有歧义时不擅自选择。
+    const target = pendingSessions.has(session) ? session
+      : !remembered && pendingSessions.size === 1 ? [...pendingSessions][0] : null;
+    if (target) return openSession(target);
+    if (pendingSessions.size) statusLine.textContent = "其他会话有待审批任务，请从会话列表选择";
+    else try { localStorage.setItem(SESSION_KEY, session); } catch {}
     // 空闲启动：自动恢复上次会话的完整对话（不能只显示末轮）；空会话不无端切换。
     void restoreConversation();
     return;

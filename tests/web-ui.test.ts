@@ -1483,6 +1483,15 @@ test('实时空正文：正常结束才提示，思考与工具消息不混作�
       assert.equal(thread.querySelectorAll('.empty-reply').length,1);assert.match(ui.threadText(),/实际结果/);assert.doesNotMatch(ui.threadText(),/未收到回复正文/);
       const empty=thread.children.at(-2)!;assert.equal(empty.querySelector('.body')!.textContent,' \t　');
       assert.equal(empty.querySelector('.thinking')!.textContent,'思考内容');
+      assert.equal(empty.querySelector('.reasoning')!.tag,'details');
+      send('md','message_start');
+      send('md','text_delta',{delta:"**净额**\n|项|金额|\n|---|---|\n|A|68|\n```html\n<img src=x>\n```"});
+      send('md','message_end',{stopReason:'stop'});
+      const md=thread.children.at(-1)!;
+      assert.equal(md.querySelector('strong')!.textContent,'净额');
+      assert.equal(md.querySelectorAll('td').length,2);
+      assert.equal(md.querySelector('.reply-code')!.textContent,'<img src=x>');
+      assert.equal(md.querySelectorAll('img').length,0);
       assert.match(thread.querySelector('.empty-reply')!.textContent,/未收到回复正文.*核实工具结果/);
     }finally{for(const s of ui.sources)s.close();}
   }finally{await h.stop();}
@@ -2022,7 +2031,7 @@ test("手动打开待审会话：一次快照恢复审批并从末位续传，�
     const reads: string[] = [];
     let cursor = 0;
     const route = `/api/sessions/${session}/snapshot`;
-    const ui = await loadPage(h, page, new Map(), {
+    const ui = await loadPage(h, page, new Map([["vsh.session", "web-other-existing"]]), {
       async intercept(to, _, next) {
         reads.push(to);
         const reply = await next();
@@ -2030,6 +2039,7 @@ test("手动打开待审会话：一次快照恢复审批并从末位续传，�
         return reply;
       },
     });
+    // 已有其他会话选择时，不应自动切走。
     ui.byId.get("sessions")!.children[0]!.dispatch("click");
     await ui.settle();
     assert.ok(cursor > 0);
@@ -2076,5 +2086,21 @@ test("三栏控制：过滤会话、面板开合、主题持久化和授权资�
     node("reloadResources").dispatch("click");
     await ui.settle();
     assert.deepEqual(ui.posts.map(post => [post.path, post.status]), [["/api/resources/reload", 200]]);
+  } finally { await h.stop(); }
+});
+
+test("无缓存浏览器自动恢复唯一待审，既不重发也不替用户决定", async () => {
+  const h = await startHttpHost({modelId:"mock/tool"});
+  try {
+    const page = await h.loadPage();
+    const id = await h.runtime.startRun("请写入测试文件", "web-cold-test");
+    const request = await waitForPending(h, page, id);
+    const ui = await loadPage(h, page, new Map());
+    try {
+      await ui.settle();
+      assert.equal(ui.authCards(request).length, 1);
+      assert.equal(submitAttempts(ui), 0);
+      assert.equal(h.runtime.status(id), "awaiting_authorization");
+    } finally { closeStreams(ui); }
   } finally { await h.stop(); }
 });

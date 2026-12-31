@@ -162,6 +162,9 @@ export class ModelGateway {
 
   /** 注册连接。重复注册同一 ID 时，端点元组（协议/host/port/路径前缀）任何一项变化都需要显式撤批。 */
   addConnection(spec: ModelConnectionSpec): GatewayConnection {
+    if (spec.contextWindow !== undefined && (!Number.isSafeInteger(spec.contextWindow) || spec.contextWindow <= 4096)) {
+      throw new RangeError("上下文窗口必须是大于输出预算 4096 的安全整数");
+    }
     const connection = parseConnection(spec);
     const existing = this.connections.get(spec.id);
     if (existing) {
@@ -197,7 +200,7 @@ export class ModelGateway {
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       reasoning: false,
-      contextWindow: 32_768,
+      contextWindow: connection.spec.contextWindow ?? 32_768,
       maxTokens: 4_096,
       compat: {
         // 自托管 OpenAI 兼容服务默认不支持 Anthropic 风格的缓存控制等扩展。

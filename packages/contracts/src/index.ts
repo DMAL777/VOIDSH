@@ -142,6 +142,8 @@ export interface ModelConnectionSpec {
   credentialRef: string;
   connectTimeoutMs: number;
   streamIdleTimeoutMs: number;
+  /** 连接声明的模型窗口，不是实测余量。 */
+  contextWindow?: number;
 }
 
 export interface ToolDescriptor {
@@ -172,6 +174,8 @@ export interface BootstrapResponse extends ResourceSnapshot {
   token: string;
   port: number;
   initialSessionId: SessionId;
+  /** 仅列待审会话标识，不携带预览、正文或决定。 */
+  pendingSessions?: SessionId[];
 }
 export interface StartRunRequest { prompt: string; session?: SessionId; connection?: string }
 export interface DecisionRequest { decision: Extract<AuthorizationDecision, "approved" | "denied"> }
