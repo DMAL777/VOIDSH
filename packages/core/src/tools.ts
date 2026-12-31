@@ -1,5 +1,6 @@
 /** 通用工具调度：绑定目标与参数快照；可选拦截器负责外部决策与释放。 */
 import type { CallId, Capability, RunId, ToolDescriptor, VshErrorCode } from "@voidsh/contracts";
+import { ReversibleRegistry } from "./registrations.ts";
 import type { RunRegistry } from "./run-registry.ts";
 
 export interface ToolExecutionContext {
@@ -61,7 +62,7 @@ export class ToolDispatcher<T = unknown> {
   // 保留本次调用的实际目标；参数摘要仍绑定模型提交的原始参数。
   private readonly targets = new Map<RunId, Map<CallId, { original: string; target: string }>>();
   private readonly cleanups = new Set<(runId: RunId) => void>();
-  private readonly tools = new Map<string, RegisteredTool<T>>();
+  private readonly tools = new ReversibleRegistry<RegisteredTool<T>>();
 
   private readonly runs: RunRegistry;
   constructor(runs: RunRegistry, interceptor?: ToolInterceptor<T>) {
@@ -115,12 +116,22 @@ export class ToolDispatcher<T = unknown> {
     for (const cleanup of this.cleanups) cleanup(runId);
   }
 
-  register(tool: RegisteredTool<T>): void {
-    this.tools.set(tool.name, tool);
+  register(tool: RegisteredTool<T>): () => void {
+    return this.tools.register(tool.name, tool);
+  }
+
+  /** 复制有效实现和清理钩子，调用目标缓存始终按运行独立。 */
+  fork(extra: Iterable<RegisteredTool<T>>, allowed?: ReadonlySet<string>) {
+    const copy = new ToolDispatcher<T>(this.runs, this.interceptor);
+    for (const fn of this.cleanups) copy.onRelease(fn);
+    for (const tool of [...this.tools.snapshot().values(), ...extra]) {
+      if (!allowed || allowed.has(tool.name)) copy.register(tool);
+    }
+    return copy;
   }
 
   descriptors(): ToolDescriptor[] {
-    return [...this.tools.values()].map(({ name, description, parameters, capability }) => ({
+    return [...this.tools.snapshot().values()].map(({ name, description, parameters, capability }) => ({
       name,
       description,
       parameters,
@@ -134,7 +145,7 @@ export class ToolDispatcher<T = unknown> {
   }
 
   has(name: string): boolean {
-    return this.tools.has(name);
+    return this.tools.get(name) !== undefined;
   }
 
   prepareRequest(runId: RunId, callId: CallId, name: string, args: Record<string, unknown>) {
