@@ -73,9 +73,6 @@ importers:
       '@voidsh/contracts':
         specifier: workspace:*
         version: link:../contracts
-      '@voidsh/policy':
-        specifier: workspace:*
-        version: link:../policy
 
   packages/engine-pi:
     dependencies:

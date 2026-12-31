@@ -83,7 +83,8 @@ test("R-DIR：依赖矩阵外的内部包", () => {
   assert.equal(v.length, 1);
   assert.equal(v[0]?.rule, "R-DIR");
   assert.equal(analyze("packages/core", "src/a.ts", `import { H } from "@voidsh/host";\n`)[0]?.rule, "R-DIR");
-  assert.deepEqual(analyze("packages/core", "src/a.ts", `import { A } from "@voidsh/contracts";\nimport { B } from "@voidsh/policy";\n`), []);
+  assert.deepEqual(analyze("packages/core", "src/a.ts", `import { A } from "@voidsh/contracts";\n`), []);
+  assert.equal(analyze("packages/core", "src/a.ts", `import { B } from "@voidsh/policy";`)[0]?.rule, "R-DIR");
 });
 
 test("R-REL：跨包相对导入", () => {

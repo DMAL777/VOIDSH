@@ -22,6 +22,7 @@ export interface HostHttpConfig {
 
 const STATIC: Record<string, string> = {
   "/": "index.html",
+  "/builtin-policy.js": "builtin-policy.js",
   "/app.js": "app.js",
   "/styles.css": "styles.css",
 };

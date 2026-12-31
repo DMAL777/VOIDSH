@@ -51,13 +51,14 @@ export interface PublishResult {
     | "VSH_E_FORGED_TERMINAL";
 }
 
-type ApprovalSink = (session: SessionId, event: Extract<VshEvent, { type: "authorization_required" | "authorization_decided" }>) => void;
+type EventSink = (session: SessionId, event: VshEvent) => void;
+
 
 export class RunRegistry {
-  private readonly onApproval: ApprovalSink | undefined;
+  private readonly onEvent: EventSink | undefined;
 
-  constructor(onApproval?: ApprovalSink) {
-    this.onApproval = onApproval;
+  constructor(onEvent?: EventSink) {
+    this.onEvent = onEvent;
   }
 
   private readonly runs = new Map<RunId, RunRecord>();
@@ -233,10 +234,8 @@ export class RunRegistry {
     record.seq += 1;
     const sequenced: SequencedEvent = { seq: record.seq, at: new Date().toISOString(), event };
     record.events.push(sequenced);
-    // 先记审批，再派发：订阅回调可同步取消并产生决定。
-    if (event.type === "authorization_required" || event.type === "authorization_decided") {
-      this.onApproval?.(record.sessionId, event);
-    }
+    // 订阅者可能同步取消运行，先通知持久化观察者。
+    this.onEvent?.(record.sessionId, event);
     // 入账即派发：实时推送与续传读的是同一个对象、同一个序号。
     this.dispatch(record.runId, [sequenced]);
     return { accepted: true, seq: record.seq, sequenced };

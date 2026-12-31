@@ -31,7 +31,7 @@ interface Host {
   stop(): Promise<void>;
 }
 
-async function startHost(): Promise<Host> {
+async function startHost(overrides: Partial<import("../apps/host/src/runtime.ts").RuntimeConfig> = {}): Promise<Host> {
   const server = createMockServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
@@ -56,6 +56,7 @@ async function startHost(): Promise<Host> {
       extraConnections: scenarios,
       fileRoots: [scratch],
       backupDir: path.join(scratch, ".vsh-backup"),
+      ...overrides,
     });
   });
   if (!runtime) throw new Error("运行时服务未注册");
@@ -498,4 +499,38 @@ test("取消时没有已发布未结的申请，就不许凭空补 authorization
   } finally {
     await h.stop();
   }
+});
+
+
+test("无策略组合：不挂载依赖审批的文件工具，独立工具可走完整 Pi 调用", async () => {
+  let invoked = 0;
+  const h = await startHost({ policy: false, services: {
+    files() { throw new Error("不应构造文件插件"); },
+  }, tools(dispatcher) {
+    dispatcher.register({ name: "file.write.new", description: "纯内存测试", capability: "file.write.new",
+      parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } },
+      async execute() { invoked++; return { ok: true, content: "完成" }; } });
+  } });
+  try {
+    const r = h.runtime;
+    assert.deepEqual(r.resourceSnapshot().tools, ["file.write.new"]);
+    const id = await r.startRun("模拟写入", "bare", "local-mock-tool");
+    assert.equal(await waitTerminal(r, id), "succeeded");
+    assert.ok(invoked > 0);
+    assert.equal(r.since(id, 0).some(x => x.event.type.startsWith("authorization_")), false);
+    assert.equal(r.decide("unknown", "approved"), false);
+  } finally { await h.stop(); }
+});
+
+test("服务替换仅影响本实例，禁用文件工具不影响对话", async () => {
+  let transformed = false;
+  const h = await startHost({ files: false, services: {
+    context: async messages => { transformed = true; return messages; },
+  } });
+  try {
+    assert.deepEqual(h.runtime.resourceSnapshot().tools, []);
+    const id = await h.runtime.startRun("合成对话", "no-files");
+    assert.equal(await waitTerminal(h.runtime, id), "succeeded");
+    assert.equal(transformed, true);
+  } finally { await h.stop(); }
 });

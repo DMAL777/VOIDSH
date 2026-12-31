@@ -2,7 +2,7 @@
  * @voidsh/engine-pi —— 把 Pi 的 agent loop 接进内部契约。
  *
  * 依赖边界（规划 §2 职责表）：本包只做「事件映射 + 生命周期」，
- * - 不接管权限决策：授权申请与判定由宿主注入的端口完成（见 requestAuthorization / prepareAuthorization）；
+ * - 工具执行前委托宿主钩子；引擎不理解审批协议；
  * - 不自行连接模型：streamFn 由 apps/model-gateway 注入，本包拿不到凭据也不发起网络请求；
  * - 不重复执行工具：工具执行只在宿主 ToolDispatcher 内发生一次。
  *
@@ -12,10 +12,7 @@ import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentMessage, AgentTool, AgentToolResult, StreamFn } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type {
-  AuthorizationDecision,
-  AuthorizationRequest,
   CallId,
-  RequestId,
   RunId,
   RunStatus,
   StopReason,
@@ -65,13 +62,7 @@ export interface EnginePorts {
   model: Model<"openai-completions">;
   /** 工具清单来自宿主注册表，引擎只声明给模型，不实现工具。 */
   toolDescriptors(): ToolDescriptor[];
-  /** 生成待授权请求；返回 null 表示该能力免人工批准（只读）。 */
-  // P055：允许返回 Promise——宿主要在发布 authorization_required 之前预取批准版本快照（先预取再发事件）。
-  // 同步旧端口（直接给值/null）依旧兼容：调用点一律 await。
-  prepareAuthorization(runId: RunId, callId: CallId, tool: string, args: Record<string, unknown>): AuthorizationRequest | Promise<AuthorizationRequest | null> | null;
-  /** 等待用户决定。宿主实现里挂 UI，取消时以 denied 结束而不是抛错。 */
-  // 第三参数 args 仅供宿主挂一份「只存在于内存」的审批预览（不进事件/日志/快照）；引擎不得据此改变控制流。
-  requestAuthorization(request: AuthorizationRequest, signal: AbortSignal, args: Record<string, unknown>): Promise<AuthorizationDecision>;
+  beforeToolCall(runId: RunId, callId: CallId, tool: string, args: Record<string, unknown>, signal: AbortSignal): Promise<{ block: true; reason: string } | undefined>;
   /** 唯一执行点：内部已二次校验授权（防参数漂移）。 */
   runTool(
     runId: RunId,
@@ -80,10 +71,7 @@ export interface EnginePorts {
     args: Record<string, unknown>,
     signal: AbortSignal,
   ): Promise<{ ok: boolean; content: string; summary?: string; errorCode?: VshErrorCode }>;
-  /** 状态迁移：引擎只在「待授权 / 运行」之间切换，终态由宿主判定。 */
-  status(status: Extract<RunStatus, "running" | "awaiting_authorization">): void;
-  /** 把用户的决定交回宿主记账：authorization_decided 只能由宿主的 ToolDispatcher 发布。 */
-  settleAuthorization(runId: RunId, requestId: RequestId, decision: AuthorizationDecision): void;
+  status(status: "running"): void;
   /**
    * 网关最近一次给出的具体失败码。Pi 把上游错误折叠成 stopReason:"error"，
    * 光看它只能报「流中断」；拒发、鉴权失败、重定向这些区别必须保留到运行终态。
@@ -259,27 +247,9 @@ export class PiEngine {
         const reason = this.ports.validateRawArgs(tool, context.toolCall.arguments);
         if (reason) return { block: true, reason };
         const args = (context.args ?? {}) as Record<string, unknown>;
-        // 策略事件（tool_requested / authorization_required / authorization_decided）由宿主的
-        // ToolDispatcher 唯一发布，这里只做「要不要放行」的控制流，避免同一调用出现双份叙述。
-        const request = await this.ports.prepareAuthorization(runId, callId, tool, args);
-        // 预取是异步的：run 可能在途中被取消。await 之后必须复查——取消就 block，不放行
-        // （null 在钩子里意味着「无需授权」继续走 execute，不能靠写入入口的 cancelled() 兜底）。
+        const result = await this.ports.beforeToolCall(runId, callId, tool, args, hookSignal ?? signal);
         if (signal.aborted) return { block: true, reason: "运行已取消" };
-        if (!request) return undefined;
-
-        this.ports.status("awaiting_authorization");
-        const decision = await this.ports.requestAuthorization(request, hookSignal ?? signal, args);
-        this.ports.status("running");
-        // 决定必须回写宿主：否则用户拒绝在事件流里不可见，审计缺一环。
-        // 回写的是真实请求 id —— 用 callId 拼的假 id 会让审计指向另一条（甚至不存在的）请求。
-        this.ports.settleAuthorization(runId, request.id, decision);
-        if (decision !== "approved") {
-          // 阻塞而不是终止：让模型知道被拒，可以继续别的路径或结束。
-          return { block: true, reason: decision === "denied"
-            ? "本次审批被拒绝，操作未执行。本轮停止该操作；用户后续明确要求重试时，须重新申请审批。"
-            : `本次审批未通过（${decision}），操作未执行。` };
-        }
-        return undefined;
+        return result;
       },
     });
     this.agent = agent;

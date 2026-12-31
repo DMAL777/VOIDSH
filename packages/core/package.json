@@ -5,5 +5,5 @@
   "type": "module",
   "main": "./src/index.ts",
   "exports": { ".": "./src/index.ts" },
-  "dependencies": { "@voidsh/contracts": "workspace:*", "@voidsh/policy": "workspace:*" }
+  "dependencies": { "@voidsh/contracts": "workspace:*" }
 }

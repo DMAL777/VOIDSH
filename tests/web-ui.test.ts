@@ -521,7 +521,7 @@ async function loadPage(
     URL,
     console,
   };
-  const script = readFileSync(path.join(rootDir, "apps", "web", "public", "app.js"), "utf8");
+  const script = ["builtin-policy.js", "app.js"].map(file => readFileSync(path.join(rootDir, "apps", "web", "public", file), "utf8")).join("\n");
   runInNewContext(script, sandbox, { filename: "apps/web/public/app.js" });
   await new Promise((resolve) => setTimeout(resolve, 80));
 

@@ -13,7 +13,7 @@ import { VshRuntime } from "../../apps/host/src/runtime.ts";
 import { checkSynthetic, syntheticWriteCases } from "./fixtures.ts";
 import type { ModelConnectionSpec } from "@voidsh/contracts";
 import { RunRegistry, ToolDispatcher } from "@voidsh/core";
-import { AuthorizationBroker } from "@voidsh/policy";
+import { AuthorizationBroker, createBuiltinPolicy } from "@voidsh/policy";
 
 // cordis 只装在 apps/host 下（与 runtime-lifecycle.test.ts 同款解析办法）。
 const rootDir = join(import.meta.dirname, "..", "..");
@@ -129,7 +129,7 @@ test("定位→分页→外部换版拒绝：真实 Dispatcher 全链", async (t
   await writeFile(join(root, "big.ts"), big.repeat(1100) + "TARGETMARK\r\n" + "y".repeat(30) + "\n");
   const tools = new FileTools({ roots: [root], backupDir: join(root, "..", "backup"), requireApprovalSnapshots: true }, () => {});
   const runs = new RunRegistry();
-  const dispatcher = new ToolDispatcher(runs, new AuthorizationBroker({ ttlMs: 60000 }));
+  const dispatcher = new ToolDispatcher(runs, createBuiltinPolicy(runs, new AuthorizationBroker({ ttlMs: 60000 })).interceptor);
   for (const descriptor of tools.descriptors()) {
     dispatcher.register({ ...descriptor, resolveTarget: tools.resolveTarget, execute: (args, ctx2) => tools.execute(descriptor.name, args, ctx2) });
   }

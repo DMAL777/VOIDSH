@@ -1,9 +1,5 @@
-/**
- * 工具调度：Pi 只提出工具请求，由宿主独占授权与执行（规划 §2 执行与持久化约束）。
- * 具体工具实现通过注入的 executor 委托，core 本身不触碰文件系统或网络。
- */
-import type { AuthorizationRequest, AuthorizationDecision, CallId, Capability, RequestId, RunId, ToolDescriptor, VshErrorCode } from "@voidsh/contracts";
-import { ApprovalService, AuthorizationBroker, normalizeTarget } from "@voidsh/policy";
+/** 通用工具调度：绑定目标与参数快照；可选拦截器负责外部决策与释放。 */
+import type { CallId, Capability, RunId, ToolDescriptor, VshErrorCode } from "@voidsh/contracts";
 import type { RunRegistry } from "./run-registry.ts";
 
 export interface ToolExecutionContext {
@@ -11,7 +7,7 @@ export interface ToolExecutionContext {
   callId: CallId;
   signal: AbortSignal;
   target?: string;
-  approvedTarget?: string;
+  externalTarget?: string;
 }
 
 export type ToolExecutor = (
@@ -19,18 +15,18 @@ export type ToolExecutor = (
   ctx: ToolExecutionContext,
 ) => Promise<{ ok: boolean; content: string; summary?: string; errorCode?: VshErrorCode }>;
 
-/** 从参数里取规范化目标；工具实现必须复用同一口径，否则授权摘要会漂移。 */
+/** 从参数里取规范化目标；工具实现必须复用同一口径，否则调用摘要会漂移。 */
 export type TargetResolver = (args: Record<string, unknown>) => string;
 
-export interface RegisteredTool extends ToolDescriptor {
+export interface RegisteredTool<T = unknown> extends ToolDescriptor {
   validate?: (args: Record<string, unknown>) => string | undefined;
   execute: ToolExecutor;
-  /** 需要用户批准的工具登记解析器，用于生成待授权请求。 */
+  /** 目标解析器和异步实际目标绑定。 */
   resolveTarget?: TargetResolver;
   prepareTarget?: (target: string) => Promise<string>;
   isExternal?: (target: string) => boolean;
-  beforeApproval?: (ctx: ToolExecutionContext, args: Record<string, unknown>) => Promise<void>;
-  preview?: (request: AuthorizationRequest, args: Record<string, unknown>) => string;
+  beforeIntercept?: (ctx: ToolExecutionContext, args: Record<string, unknown>) => Promise<void>;
+  preview?: (request: T, args: Record<string, unknown>) => string;
 }
 
 export interface DispatchResult {
@@ -41,31 +37,50 @@ export interface DispatchResult {
   denied?: Capability | VshErrorCode;
 }
 
-export class ToolDispatcher {
-  readonly approval: ApprovalService;
+export interface ToolInvocation {
+  runId: RunId;
+  callId: CallId;
+  operation: string;
+  capability: Capability;
+  normalizedTarget: string;
+  external: boolean;
+}
+
+export interface ToolInterceptor<T> {
+  normalizeTarget(raw: string): string;
+  needsPreparation(action: ToolInvocation): boolean;
+  request(action: ToolInvocation, args: Record<string, unknown>): T | null;
+  check(action: ToolInvocation, args: Record<string, unknown>):
+    | { kind: "allow" }
+    | { kind: "deny"; code: VshErrorCode; reason: string };
+  releaseRun(runId: RunId): void;
+}
+
+export class ToolDispatcher<T = unknown> {
+  private readonly interceptor: ToolInterceptor<T> | undefined;
   // 保留本次调用的实际目标；参数摘要仍绑定模型提交的原始参数。
   private readonly targets = new Map<RunId, Map<CallId, { original: string; target: string }>>();
   private readonly cleanups = new Set<(runId: RunId) => void>();
-  private readonly tools = new Map<string, RegisteredTool>();
+  private readonly tools = new Map<string, RegisteredTool<T>>();
 
   private readonly runs: RunRegistry;
-  constructor(runs: RunRegistry, auth: AuthorizationBroker, ttlMs = 120_000, approval?: ApprovalService) {
+  constructor(runs: RunRegistry, interceptor?: ToolInterceptor<T>) {
     this.runs = runs;
-    this.approval = approval ?? new ApprovalService(runs, auth, ttlMs);
+    this.interceptor = interceptor;
   }
 
   onRelease(cleanup: (runId: RunId) => void): void {
     this.cleanups.add(cleanup);
   }
 
-  private action(runId: RunId, callId: CallId, tool: RegisteredTool, args: Record<string, unknown>) {
+  private action(runId: RunId, callId: CallId, tool: RegisteredTool<T>, args: Record<string, unknown>) {
     const original = tool.resolveTarget?.(args) ?? "";
     const bound = this.targets.get(runId)?.get(callId);
     if (tool.prepareTarget && bound?.original !== original) return null;
     const target = tool.prepareTarget ? bound!.target : original;
     const external = tool.isExternal?.(target) ?? false;
     return { runId, callId, operation: tool.name, capability: tool.capability, external,
-      normalizedTarget: tool.prepareTarget || external ? target : normalizeTarget(target) };
+      normalizedTarget: tool.prepareTarget || external || !this.interceptor ? target : this.interceptor.normalizeTarget(target) };
   }
 
   async prepareCall(runId: RunId, callId: CallId, name: string, args: Record<string, unknown>, signal: AbortSignal) {
@@ -83,25 +98,24 @@ export class ToolDispatcher {
     }
     const action = this.action(runId, callId, tool, args);
     if (!action) return null;
-    if (tool.beforeApproval && this.approval.evaluate(action) === "ask") {
-      await tool.beforeApproval({ runId, callId, signal, target: action.normalizedTarget }, args);
+    if (tool.beforeIntercept && this.interceptor?.needsPreparation(action)) {
+      await tool.beforeIntercept({ runId, callId, signal, target: action.normalizedTarget }, args);
     }
     if (signal.aborted) return null;
-    return this.prepareAuthorization(runId, callId, name, args);
+    return this.prepareRequest(runId, callId, name, args);
   }
 
-  waitForAuthorization(request: AuthorizationRequest, runId: RunId, signal: AbortSignal, args: Record<string, unknown>) {
-    return this.approval.waitForAuthorization(request, runId, signal,
-      () => this.tools.get(request.operation)?.preview?.(request, args) ?? request.normalizedTarget);
+  preview(name: string, request: T, args: Record<string, unknown>) {
+    return this.tools.get(name)?.preview?.(request, args);
   }
 
   releaseRun(runId: RunId): void {
     this.targets.delete(runId);
-    this.approval.releaseRun(runId);
+    this.interceptor?.releaseRun(runId);
     for (const cleanup of this.cleanups) cleanup(runId);
   }
 
-  register(tool: RegisteredTool): void {
+  register(tool: RegisteredTool<T>): void {
     this.tools.set(tool.name, tool);
   }
 
@@ -114,7 +128,7 @@ export class ToolDispatcher {
     }));
   }
 
-  /** 审批前查模型原始参数，防止 schema 强转掩盖非法输入。 */
+  /** 检查模型原始参数，防止 schema 强转掩盖非法输入。 */
   validateRawArgs(tool: string, rawArgs: Record<string, unknown>): string | undefined {
     return this.tools.get(tool)?.validate?.(rawArgs);
   }
@@ -123,14 +137,14 @@ export class ToolDispatcher {
     return this.tools.has(name);
   }
 
-  prepareAuthorization(runId: RunId, callId: CallId, name: string, args: Record<string, unknown>) {
+  prepareRequest(runId: RunId, callId: CallId, name: string, args: Record<string, unknown>) {
     const tool = this.tools.get(name);
     if (!tool) return null;
-    // 调用意图与授权申请只在宿主这一处发布，引擎不得重复（规划 §2：授权与执行由宿主独占）。
+    // 调用意图与拦截请求只在宿主这一处发布，引擎不得重复（规划 §2：拦截与执行由宿主独占）。
     this.runs.publish(runId, { type: "tool_requested", runId, callId, tool: name, argsSummary: summarize(args) });
     if (tool.validate?.(args)) return null;
     const action = this.action(runId, callId, tool, args);
-    return action && this.approval.request(action, args);
+    return action && this.interceptor ? this.interceptor.request(action, args) : null;
   }
 
   async execute(
@@ -157,17 +171,14 @@ export class ToolDispatcher {
       this.runs.publish(runId, { type: "tool_finished", runId, callId, ok: false, summary: reason });
       return { callId, ok: false, content: reason, errorCode: "VSH_E_FS_OUT_OF_ROOTS" };
     }
-    const outcome = this.approval.authorize(action, snapshot);
-    if (outcome.kind === "deny") {
-      const code: VshErrorCode =
-        outcome.decision === "mismatch"
-          ? "VSH_E_POLICY_ARG_MISMATCH"
-          : outcome.decision === "expired"
-            ? "VSH_E_POLICY_EXPIRED"
-            : "VSH_E_POLICY_DENIED";
-      // 重放、过期、失配一律以【工具失败】呈现：它们不是用户的新决定，不发 authorization_decided
-      // （决定事件只有 settle() 一个发布点）。从未申请过的调用更没有可引用的请求，造 id 会让审计指向不存在的条目。
-      const reason = denySummary(outcome.decision);
+    // 安装了拦截器就必须显式放行；插件异常或错误返回值不能等同于未安装。
+    let outcome: ReturnType<ToolInterceptor<T>["check"]> | undefined;
+    try {
+      outcome = this.interceptor ? this.interceptor.check(action, snapshot) : { kind: "allow" };
+    } catch { /* 统一失败，不向调用方回显插件异常。 */ }
+    if (outcome?.kind !== "allow") {
+      const { code, reason } = outcome?.kind === "deny" ? outcome
+        : { code: "VSH_E_TOOL_FAILED" as const, reason: "工具拦截器异常" };
       this.runs.publish(runId, { type: "tool_finished", runId, callId, ok: false, summary: reason });
       this.runs.publish(runId, { type: "notice", runId, level: "warn", code });
       return { callId, ok: false, content: reason, errorCode: code, denied: code };
@@ -178,7 +189,7 @@ export class ToolDispatcher {
     }
 
     try {
-      const result = await tool.execute(snapshot, { runId, callId, signal, target: action.normalizedTarget, ...(action.external ? { approvedTarget: action.normalizedTarget } : {}) });
+      const result = await tool.execute(snapshot, { runId, callId, signal, target: action.normalizedTarget, ...(this.interceptor && action.external ? { externalTarget: action.normalizedTarget } : {}) });
       this.runs.publish(runId, {
         type: "tool_finished",
         runId,
@@ -219,13 +230,6 @@ function clonePlain(value: unknown): unknown {
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) out[key] = clonePlain(item);
   return out;
-}
-
-/** 拒绝原因的对外措辞：区分失配、过期与未授权/重放，便于把失败种类回传给模型。 */
-function denySummary(decision: AuthorizationDecision | undefined): string {
-  if (decision === "mismatch") return "参数与批准时不一致";
-  if (decision === "expired") return "授权已过期";
-  return "未获授权";
 }
 
 /** 事件只记录正文类参数长度。 */

@@ -30,7 +30,7 @@ import path from "node:path";
  */
 export const AREA_CONFIG = {
   "packages/contracts": { external: [], node: [], deps: [], note: "内部契约层，零外部依赖，零出站" },
-  "packages/core": { external: [], node: [], deps: ["contracts", "policy"], note: "core 只依赖 contracts 与 policy（状态机与授权判定，实物核对），零出站" },
+  "packages/core": { external: [], node: [], deps: ["contracts"], note: "core 只依赖 contracts，不引用内置实现，零出站" },
   "packages/policy": { external: [], node: ["node:crypto"], deps: ["contracts"], note: "策略判定不依赖任何上游实现，零出站；node:crypto 仅用于参数摘要" },
   "packages/engine-pi": { external: ["@earendil-works/pi-agent-core", "@earendil-works/pi-ai"], node: [], deps: ["contracts"], note: "引擎适配层，只准碰 Pi，零出站（出网一律经 model-gateway）" },
   "apps/model-gateway": { external: ["@earendil-works/pi-agent-core", "@earendil-works/pi-ai", "@earendil-works/pi-ai/api/openai-completions"], node: ["node:http"], deps: ["contracts"], note: "模型出口独占层；默认导入整模块是出口层的实物形态（index.ts:7），出站经注入的 streamFn" },

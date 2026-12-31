@@ -13,7 +13,9 @@ import type {
   RunId,
 } from "@voidsh/contracts";
 
-export { ApprovalService } from "./approval.ts";
+import { ApprovalService } from "./approval.ts";
+import type { Action } from "./approval.ts";
+export { ApprovalService };
 export type { ApprovalRule, ApprovalMode, Action } from "./approval.ts";
 
 export interface Grant {
@@ -268,3 +270,38 @@ export class AuthorizationBroker {
 }
 
 export { FileGuardError, FilePolicy, pathSkipKind } from "./paths.ts";
+
+type ToolArgs = Record<string, unknown>;
+interface PreviewPort {
+  preview(name: string, request: AuthorizationRequest, args: ToolArgs): string | undefined;
+}
+
+/** 宿主显式装配；多个工作目录的调度器可共享一个策略实例。 */
+export function createBuiltinPolicy(
+  runs: ConstructorParameters<typeof ApprovalService>[0],
+  auth = new AuthorizationBroker(),
+  ttlMs = 120_000,
+  approval = new ApprovalService(runs, auth, ttlMs),
+) {
+  return {
+    auth,
+    approval,
+    interceptor: {
+      normalizeTarget,
+      needsPreparation: (action: Action) => approval.evaluate(action) === "ask",
+      request: (action: Action, args: ToolArgs) => approval.request(action, args),
+      check(action: Action, args: ToolArgs) {
+        const result = approval.authorize(action, args);
+        if (result.kind === "allow") return { kind: "allow" } as const;
+        if (result.decision === "mismatch") return { kind: "deny", code: "VSH_E_POLICY_ARG_MISMATCH", reason: "参数与批准时不一致" } as const;
+        if (result.decision === "expired") return { kind: "deny", code: "VSH_E_POLICY_EXPIRED", reason: "授权已过期" } as const;
+        return { kind: "deny", code: "VSH_E_POLICY_DENIED", reason: "未获授权" } as const;
+      },
+      releaseRun: (runId: RunId) => approval.releaseRun(runId),
+    },
+    waitForAuthorization(request: AuthorizationRequest, runId: RunId, signal: AbortSignal, args: ToolArgs, dispatcher: PreviewPort) {
+      return approval.waitForAuthorization(request, runId, signal,
+        () => dispatcher.preview(request.operation, request, args) ?? request.normalizedTarget);
+    },
+  };
+}

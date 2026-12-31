@@ -7,14 +7,14 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { readFileSync, realpathSync } from "node:fs";
 import { RunRegistry, ToolDispatcher } from "@voidsh/core";
-import { AuthorizationBroker } from "@voidsh/policy";
+import { createBuiltinPolicy } from "@voidsh/policy";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { FileTools } from "../apps/host/src/file-tools.ts";
 import type { FileChangeNotice } from "../apps/host/src/file-tools.ts";
 
-const SOURCE_FILE = fileURLToPath(new URL("../apps/host/src/file-tools.ts", import.meta.url));
+const SOURCE_FILE = fileURLToPath(new URL("../apps/host/src/builtins/services/file-tools.ts", import.meta.url));
 const source = readFileSync(SOURCE_FILE, "utf8");
 
 /** 取某个 case 分支的源码文本，用于「实现是否真的按预期口径写」的形状断言。 */
@@ -66,14 +66,15 @@ for (const name of ["file.read", "file.write.new"]) {
       const args = { path: `alias/${leaf}`, ...(reading ? {} : { content: "created" }) };
       const runs = new RunRegistry();
       runs.create("run", "session");
-      const dispatcher = new ToolDispatcher(runs, new AuthorizationBroker());
+      const policy = createBuiltinPolicy(runs);
+      const dispatcher = new ToolDispatcher(runs, policy.interceptor);
       k.files.register(dispatcher);
       const signal = new AbortController().signal;
       const req = await dispatcher.prepareCall("run", "call", name, args, signal);
       assert.ok(req);
       assert.equal(req.normalizedTarget, target);
-      const wait = dispatcher.waitForAuthorization(req, "run", signal, args);
-      assert.ok(dispatcher.approval.decide(req.id, "approved"));
+      const wait = policy.waitForAuthorization(req, "run", signal, args, dispatcher);
+      assert.ok(policy.approval.decide(req.id, "approved"));
       assert.equal(await wait, "approved");
       await rename(alias, path.join(k.scratch, "moved"));
       const result = await dispatcher.execute("run", "call", name, args, signal);
