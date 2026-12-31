@@ -56,6 +56,7 @@ export type VshErrorCode =
   | "VSH_E_FS_OUT_OF_ROOTS"
   | "VSH_E_FS_EXISTS"
   | "VSH_E_FS_VERSION_CONFLICT"
+  | "VSH_E_SESSION_NOT_FOUND"
   | "VSH_E_RUN_NOT_FOUND"
   | "VSH_E_LATE_WRITE_REJECTED"
   | "VSH_E_STORAGE_WRITE_FAILED"
@@ -148,4 +149,68 @@ export interface ToolDescriptor {
   description: string;
   parameters: Record<string, unknown>;
   capability: Capability;
+}
+
+export interface EgressRecord {
+  connectionId: string;
+  host: string;
+  port: string;
+  path: string;
+  method: string;
+  outcome: "allowed" | "refused" | "proxy-blocked" | "redirect-refused" | "unreachable" | "timeout" | "cancelled";
+  at: string;
+}
+
+export type ConnectionSummary = Pick<ModelConnectionSpec, "id" | "baseUrl" | "modelId" | "credentialRef">;
+export interface ResourceSnapshot {
+  connections: ConnectionSummary[];
+  tools: string[];
+  revision: number;
+  readOnlyDemo: boolean;
+}
+export interface BootstrapResponse extends ResourceSnapshot {
+  token: string;
+  port: number;
+  initialSessionId: SessionId;
+}
+export interface StartRunRequest { prompt: string; session?: SessionId; connection?: string }
+export interface DecisionRequest { decision: Extract<AuthorizationDecision, "approved" | "denied"> }
+export interface RunResponse {
+  runId: RunId;
+  status: RunStatus | null;
+  events: SequencedEvent[];
+  pending: AuthorizationRequest[];
+  reply: string | null;
+}
+export type HistoryMessage = ChatMessage & { runStatus?: RunStatus };
+export interface SessionSnapshot {
+  session: SessionMetadata;
+  messages: HistoryMessage[];
+  approvals: ApprovalRecord[];
+  runs: Array<{
+    runId: RunId;
+    status: RunStatus;
+    lastSeq: Seq;
+    events: SequencedEvent[];
+    pending: AuthorizationRequest[];
+  }>;
+  /** 仅限本次 no-store 响应，不得落盘或写入事件。 */
+  previews: Record<RequestId, string | null>;
+}
+export interface HttpResponses {
+  bootstrap: BootstrapResponse;
+  session: { connections: ConnectionSummary[] };
+  connections: { connections: ConnectionSummary[] };
+  reload: ResourceSnapshot;
+  egress: { egress: readonly EgressRecord[] };
+  createSession: { session: SessionMetadata };
+  sessions: { sessions: SessionId[]; metadata: SessionMetadata[] };
+  history: { sessionId: SessionId; messages: HistoryMessage[] };
+  snapshot: SessionSnapshot;
+  startRun: { runId: RunId };
+  run: RunResponse;
+  cancel: { cancelled: boolean };
+  preview: { preview: string | null };
+  decide: { decided: boolean };
+  error: { error: string; detail?: string };
 }

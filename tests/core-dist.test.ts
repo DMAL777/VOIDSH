@@ -287,10 +287,11 @@ test("产物内的真实宿主能启动并伺服自己的界面，加载来源�
     assert.equal(res.status, 200, "宿主首页没应答");
     const html = await res.text();
     const ownHtml = readFileSync(path.join(built.outDir, "apps", "web", "public", "index.html"), "utf8");
-    // 宿主会把页面里的 __VSH_TOKEN__ 占位换成当场生成的会话令牌，比对时按同一个口径替换。
-    const servedToken = /<meta name="vsh-token" content="([^"]*)"/.exec(html)?.[1] ?? "";
-    assert.ok(servedToken && servedToken !== "__VSH_TOKEN__", "宿主没注入会话令牌");
-    assert.equal(html.trim(), ownHtml.replace("__VSH_TOKEN__", servedToken).replace("__VSH_DEMO_READONLY__", process.env.VSH_DEMO_READONLY === "1" ? "1" : "").trim(), "伺服的界面不是产物里那份 index.html");
+    assert.equal(html, ownHtml, "宿主原样提供静态首页");
+    assert.doesNotMatch(html, /__VSH_|vsh-token/);
+    const cookie = res.headers.get("set-cookie")!.split(";")[0]!;
+    const init = await fetch(`http://127.0.0.1:${port}/api/bootstrap`, { headers: { cookie } });
+    assert.equal((await init.json() as { token: string }).token, cookie.split("=")[1]);
     const loaded = readFileSync(traceFile, "utf8").trim().split("\n");
     const outHref = pathToFileURL(built.outDir).href;
     const outside = loaded.filter((url) => url.startsWith("file://") && !url.startsWith(outHref));

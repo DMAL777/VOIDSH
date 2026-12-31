@@ -1,9 +1,9 @@
 /**
  * VoidSH 最薄浏览器界面（M0：输入、流式输出、停止）。
  * 零外部资源：不加载远程脚本、字体、分析（规划 §2 职责表对 apps/web 的硬约束）。
- * 会话令牌来自首页注入的 meta，写请求带 X-VSH-Token 头做双提交校验。
+ * 会话令牌来自同源 bootstrap，写请求带 X-VSH-Token 头做双提交校验。
  */
-const token = document.querySelector('meta[name="vsh-token"]')?.getAttribute("content") ?? "";
+let token = "";
 
 const thread = document.getElementById("thread");
 const authBox = document.getElementById("authorizations");
@@ -17,7 +17,7 @@ const connSelect = document.getElementById("connSelect");
 const egressBox = document.getElementById("egress");
 
 // S04（task-31）：只读演示模式——中文入口提示读取文件；模拟故障连接已由宿主侧排除。
-if (document.querySelector('meta[name="vsh-demo-readonly"]')?.getAttribute("content") === "1") {
+function showReadOnlyDemo() {
   const inputEl = document.getElementById("input");
   if (inputEl) inputEl.placeholder = "读取文件（只读演示）";
   // 只读演示：把写入授权说明替换为只读说明（原模式保留原文案）。
@@ -50,17 +50,7 @@ let terminalSeen = false;
 // 会话身份：随机唯一（新会话不串话）；只存会话 ID（禁存原文），页面刷新恢复身份，
 // 不回退 web 串首会话。Node 页面替身无 localStorage/按钮时安全降级。
 const SESSION_KEY = "vsh.session";
-function newSessionId() {
-  return `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-}
-let session = newSessionId();
-try {
-  const stored = localStorage.getItem(SESSION_KEY);
-  if (stored && /^web-[a-z0-9]+-[a-z0-9]+$/i.test(stored)) session = stored;
-  else localStorage.setItem(SESSION_KEY, session);
-} catch {
-  /* 替身环境无 localStorage：用内存里的随机身份，不串话 */
-}
+let session = "";
 const STORE_KEY = "vsh.run";
 const EOL = String.fromCharCode(10);
 
@@ -505,6 +495,7 @@ function restoreSubmitDraft() {
 }
 
 async function submit() {
+  if (!token || !session) return;
   // 启动恢复、提交在途、运行中统一挡住重复提交；输入保留，让用户看清还没发出去。
   if (busy) {
     statusLine.textContent = runId ? "上一次任务还在运行" : "正在提交，请稍候";
@@ -577,11 +568,19 @@ async function submit() {
 sendBtn.addEventListener("click", () => void submit());
 // 中文「新会话」：重置本页身份——随机唯一编号（只存 ID，禁存原文）、清空 thread、恢复状态。
 // busy 期间不重置：停止与失败收尾照常走完。Node 页面替身缺按钮时安全跳过（?.）。
-document.getElementById("newSession")?.addEventListener("click", () => {
+document.getElementById("newSession")?.addEventListener("click", async () => {
   if (busy) { statusLine.textContent = "请先停止当前任务，再新建会话"; return; }
   if (switching) { statusLine.textContent = "正在切换会话，请稍候"; return; }
   conversationVersion += 1; // P077：新建即作废旧的启动恢复
-  session = newSessionId();
+  switching = true;
+  try {
+    const result = await api("/api/sessions", { method: "POST", body: "{}" });
+    if (!result?.session?.id) throw new Error("未取得会话编号");
+    session = result.session.id;
+  } catch (error) {
+    statusLine.textContent = `新建失败：${describeError(error)}`;
+    return;
+  } finally { switching = false; }
   try { localStorage.setItem(SESSION_KEY, session); } catch {}
   runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
   thread.replaceChildren();
@@ -725,7 +724,16 @@ document.querySelector(".audit summary")?.addEventListener("click", async () => 
 async function boot() {
   let body;
   try {
-    body = await api("/api/session");
+    body = await api("/api/bootstrap");
+    if (!body?.token || !body.initialSessionId) throw new Error("初始化失败");
+    token = body.token;
+    if (body.readOnlyDemo) showReadOnlyDemo();
+    session = body.initialSessionId;
+    try {
+      const stored = localStorage.getItem(SESSION_KEY);
+      if (stored && /^web-[a-z0-9]+-[a-z0-9]+$/i.test(stored)) session = stored;
+      else localStorage.setItem(SESSION_KEY, session);
+    } catch { /* 无本地存储时使用宿主分配的临时身份 */ }
   } catch (error) {
     connLine.textContent = "会话失效";
     statusLine.textContent = `未连接：${describeError(error)}`;

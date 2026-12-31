@@ -41,7 +41,7 @@ interface HttpHost {
       body?: string;
     },
   ): Promise<HttpReply>;
-  /** 加载首页，返回浏览器应保存的 Cookie 与页面 meta 里的令牌。 */
+  /** 加载首页，返回浏览器应保存的 Cookie 与初始化接口里的令牌。 */
   loadPage(): Promise<{ cookie: string; token: string }>;
   /** 只调 server.close()，不拆任何客户端连接；返回能否在 ms 内退出。 */
   closeWithin(ms: number): Promise<boolean>;
@@ -161,9 +161,10 @@ async function startHttpHost(
     const page = await call("/");
     assert.equal(page.status, 200, `首页应能加载，实际 ${page.status}`);
     const cookie = (page.setCookie[0] ?? "").split(";")[0] ?? "";
-    const token = /name="vsh-token" content="([^"]+)"/.exec(page.body)?.[1] ?? "";
+    const bootstrap = await call("/api/bootstrap", { cookie });
+    const token = JSON.parse(bootstrap.body).token;
     assert.ok(cookie.startsWith("vsh_session="), `首页要下发会话 Cookie，实际 ${JSON.stringify(page.setCookie)}`);
-    assert.ok(token, "首页要把令牌注入 meta[name=vsh-token]");
+    assert.ok(token, "同源初始化应返回令牌");
     return { cookie, token };
   };
 
@@ -323,7 +324,7 @@ async function lastSeqOf(h: HttpHost, cookie: string, runId: string): Promise<nu
   return seqs.length ? Math.max(...seqs) : 0;
 }
 
-test("首页是唯一初始化入口：下发一次会话 Cookie 并注入页面令牌", async () => {
+test("首页是唯一初始化入口：下发一次会话 Cookie 但不注入页面令牌", async () => {
   const h = await startHttpHost();
   try {
     const page = await h.call("/");
@@ -331,7 +332,7 @@ test("首页是唯一初始化入口：下发一次会话 Cookie 并注入页面
     assert.equal(page.setCookie.length, 1, "首页下发一枚会话 Cookie");
     assert.match(page.setCookie[0]!, /SameSite=Strict/);
     assert.match(page.setCookie[0]!, /HttpOnly/);
-    assert.match(page.body, /name="vsh-token" content="[^"]+"/, "令牌只通过首页 meta 交给页面脚本");
+    assert.doesNotMatch(page.body, /vsh-token|__VSH_/);
     // 首页带 CSP，页面不能加载本机以外的资源（apps/host/src/http.ts:153）。
     assert.match(page.body, /<meta name="viewport"/);
   } finally {
@@ -340,7 +341,7 @@ test("首页是唯一初始化入口：下发一次会话 Cookie 并注入页面
 });
 
 // D1 缺陷一：无 Cookie 的 GET /api/session 既返回连接清单，又把服务端令牌换掉，
-// 于是已经加载的页面（Cookie 与 meta 令牌都来自上一次首页）当场失效。
+// 于是已经加载的页面（Cookie 与初始化令牌都来自上一次首页）当场失效。
 test("未授权的 GET /api/session：401、不下发 Cookie、不泄露连接清单", async () => {
   const h = await startHttpHost();
   try {
@@ -1026,4 +1027,64 @@ test("补发途中同步进入终态：补发不丢事件、流自然收尾、�
   } finally {
     await h.stop();
   }
+});
+
+
+test("1B：静态配置、创建与资源重载遵守同源和双提交边界", async () => {
+  const h = await startHttpHost();
+  try {
+    const { cookie, token } = await h.loadPage();
+    assert.equal((await h.call("/api/bootstrap")).status, 401);
+    assert.equal((await h.call("/api/bootstrap", { cookie, origin: "https://example.org" })).status, 403);
+    const init = JSON.parse((await h.call("/api/bootstrap", { cookie })).body);
+    assert.equal(init.port, h.port);
+    assert.ok(init.initialSessionId);
+    assert.ok(init.tools.length);
+    for (const path of ["/api/sessions", "/api/resources/reload"]) {
+      assert.equal((await h.call(path, { method: "POST", cookie })).status, 401);
+    }
+    const write = { method: "POST", cookie, header: token, body: JSON.stringify({ id: "injected", connections: [] }) };
+    const reload = JSON.parse((await h.call("/api/resources/reload", write)).body);
+    assert.equal(reload.revision, init.revision + 1);
+    assert.deepEqual(reload.connections, init.connections);
+    assert.deepEqual(reload.tools, init.tools);
+    const created = await h.call("/api/sessions", write);
+    assert.equal(created.status, 201);
+    const { session } = JSON.parse(created.body);
+    assert.notEqual(session.id, "injected");
+    assert.deepEqual(JSON.parse((await h.call("/api/sessions", { cookie })).body).metadata, [session]);
+    assert.equal((await h.call("/api/sessions/missing/snapshot", { cookie })).status, 404);
+    assert.deepEqual(JSON.parse((await h.call(`/api/sessions/${session.id}/snapshot`, { cookie })).body),
+      { session, messages: [], runs: [], approvals: [], previews: {} });
+  } finally { await h.stop(); }
+});
+
+test("1B：快照隔离会话、携带待审预览，按游标续传至取消后移除预览", async () => {
+  const h = await startHttpHost({ modelId: "mock/tool" });
+  try {
+    const { cookie } = await h.loadPage();
+    const id = await h.runtime.startRun("待审请求", "one");
+    await h.runtime.startRun("其他会话", "two");
+    const route = "/api/sessions/one/snapshot";
+    assert.equal((await h.call(route)).status, 401);
+    for (let i = 0; i < 150 && !h.runtime.pendingAuthorizations(id).length; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const state = JSON.parse((await h.call(route, { cookie })).body);
+    assert.equal(state.runs.length, 1);
+    const [run] = state.runs;
+    assert.equal(run.runId, id);
+    assert.equal(run.lastSeq, run.events.at(-1).seq);
+    assert.equal(state.messages[0].runStatus, run.status);
+    const request = run.pending[0].id;
+    assert.equal(state.approvals[0].request.id, request);
+    assert.equal(state.previews[request], h.runtime.authorizationPreview(request));
+    assert.ok(h.runtime.cancel(id));
+    const stream = await openStream(h, `/api/runs/${id}/events?since=${run.lastSeq}`, { cookie });
+    assert.equal(stream.events[0]!.id, run.lastSeq + 1);
+    const final = JSON.parse((await h.call(route, { cookie })).body);
+    assert.deepEqual(final.previews, {});
+    assert.equal(final.approvals[0].decision, "denied");
+    assert.equal(final.runs[0].status, "cancelled");
+  } finally { await h.stop(); }
 });

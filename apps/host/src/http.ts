@@ -2,8 +2,8 @@
  * 本地回环 HTTP 边界（规划 §2 WebUI 边界）：
  * - 只绑 127.0.0.1；
  * - 校验 Host 与 Origin：不是本机同源就拒（VSH_E_HOST_ORIGIN_REJECTED），挡掉任意网页跨源调用；
- * - 随机会话令牌：首次访问首页下发 HttpOnly Cookie，并在页面里注入 meta；
- *   所有 /api 请求要求 X-VSH-Token 与 Cookie 一致（双提交），已登录浏览器不构成隔离边界；
+ * - 随机会话令牌：首次访问首页下发 HttpOnly Cookie，同源 bootstrap 接口返回写令牌；
+ *   所有写请求要求 X-VSH-Token 与 Cookie 一致（双提交），已登录浏览器不构成隔离边界；
  * - 事件流按 runId + since 续传，刷新页面不会重复提交任务；
  * - 静态资源只映射白名单文件名，不做通用目录服务。
  */
@@ -11,6 +11,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
+import type { HttpResponses, StartRunRequest, DecisionRequest, SequencedEvent as Sequenced } from "@voidsh/contracts";
 import type { VshRuntime } from "./runtime.ts";
 
 export interface HostHttpConfig {
@@ -42,7 +43,7 @@ export class HostHttp {
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
-    const json = (status: number, body: unknown) => {
+    const json = (status: number, body: HttpResponses[keyof HttpResponses]) => {
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(body));
     };
@@ -63,6 +64,25 @@ export class HostHttp {
       }
     }
 
+    if (url.pathname === "/api/bootstrap" && req.method === "GET") {
+      if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      return json(200, { ...this.runtime.resourceSnapshot(), token: this.token,
+        port: Number(url.port || this.config.port), initialSessionId: this.runtime.newSessionId() } satisfies HttpResponses["bootstrap"]);
+    }
+    if (url.pathname === "/api/resources/reload" && req.method === "POST") {
+      if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      return json(200, this.runtime.reloadResources());
+    }
+    if (url.pathname === "/api/sessions" && req.method === "POST") {
+      if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      return json(201, { session: await this.runtime.createSession() });
+    }
+    const snapshot = /^\/api\/sessions\/([^/]+)\/snapshot$/.exec(url.pathname);
+    if (snapshot && req.method === "GET") {
+      if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      const state = await this.runtime.sessionSnapshot(decodeURIComponent(snapshot[1]!));
+      return state ? json(200, state) : json(404, { error: "VSH_E_SESSION_NOT_FOUND" });
+    }
     if (url.pathname === "/api/session" && req.method === "GET") {
       // 会话初始化只由首页完成：这条只读接口不创建、不轮换令牌，未授权一律拒（M0-D1）。
       // 非 GET 不匹配这条，落到末尾按未知路由处理：既不续期也拿不到清单（D1 退修一）。
@@ -79,7 +99,7 @@ export class HostHttp {
     }
     if (url.pathname === "/api/runs" && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
-      const body = await readJson(req);
+      const body: Partial<StartRunRequest> = await readJson(req);
       // P076：仅 trim 判空；提交、显示与 startRun 一律用原文（tab/末尾空格/空行是代码草稿的一部分）。
       const prompt = typeof body.prompt === "string" ? body.prompt : "";
       if (!prompt.trim()) return json(400, { error: "VSH_E_TOOL_FAILED", detail: "缺少 prompt" });
@@ -96,18 +116,14 @@ export class HostHttp {
     // S03（task-30）：会话清单与单会话消息；只读、沿用既有 token 校验。
     if (url.pathname === "/api/sessions" && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
-      return json(200, { sessions: await this.runtime.sessionList() });
+      const metadata = await this.runtime.sessions.listSessions();
+      return json(200, { sessions: metadata.map(s => s.id), metadata });
     }
     const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
     if (sessionMatch && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const sessionId = decodeURIComponent(sessionMatch[1]!);
-      // P079：仅响应映射——每条消息带 runId 且运行注册表状态可知时附 runStatus 标量，
-      // 让页面就地区分失败/取消的孤立轮。不改存储、发模内容与权限。
-      const messages = (await this.runtime.history(sessionId)).map((m) => {
-        const st = m.runId !== undefined ? this.runtime.status(m.runId) : undefined;
-        return st === undefined ? m : { ...m, runStatus: st };
-      });
+      const messages = await this.runtime.historyWithStatus(sessionId);
       return json(200, { sessionId, messages });
     }
     const runMatch = /^\/api\/runs\/([^/]+)$/.exec(url.pathname);
@@ -130,7 +146,7 @@ export class HostHttp {
     const authMatch = /^\/api\/authorizations\/([^/]+)$/.exec(url.pathname);
     if (authMatch && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
-      const body = await readJson(req);
+      const body: Partial<DecisionRequest> = await readJson(req);
       const decision = body.decision === "approved" ? "approved" : "denied";
       return json(200, { decided: this.runtime.decide(decodeURIComponent(authMatch[1]!), decision) });
     }
@@ -144,7 +160,7 @@ export class HostHttp {
     }
 
     const file = STATIC[url.pathname];
-    if (file && req.method === "GET") return this.static(res, file, url);
+    if (file && req.method === "GET") return this.static(res, file);
 
     return json(404, { error: "VSH_E_RUN_NOT_FOUND", detail: "未知路由" });
   }
@@ -169,27 +185,22 @@ export class HostHttp {
     return parseCookies(req.headers.cookie ?? "").get(TOKEN_COOKIE);
   }
 
-  private session(_req: IncomingMessage, res: ServerResponse, _url: URL, json: (s: number, b: unknown) => void): void {
+  private session(_req: IncomingMessage, res: ServerResponse, _url: URL, json: (s: number, b: HttpResponses["session"]) => void): void {
     // 只续期同一枚令牌，绝不新建：新建会把已经加载好的页面当场打回 401（D1 缺陷一）。
     res.setHeader("set-cookie", `${TOKEN_COOKIE}=${this.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800`);
-    // 不把令牌回显进 JSON：页面里的令牌只来自首页注入的 meta，避免多一条可读出口。
+    // 不把令牌回显进 JSON：令牌只从受保护的 bootstrap 获取，避免多一条可读出口。
     json(200, { connections: this.runtime.connections() });
   }
 
-  private async static(res: ServerResponse, file: string, url: URL): Promise<void> {
+  private async static(res: ServerResponse, file: string): Promise<void> {
     const body = await readFile(path.join(this.config.webRoot, file));
     const type = file.endsWith(".html") ? "text/html; charset=utf-8" : file.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
     if (file === "index.html") {
-      // 令牌只从首页下发一次：页面把 meta 里的令牌回填到写请求头。
+      // 静态页面只设置 HttpOnly Cookie，正文不包含令牌。
       // 静态资源（app.js、styles.css）不再设 Cookie，少一处令牌出口（D1 缺陷二）。
       res.setHeader("set-cookie", `${TOKEN_COOKIE}=${this.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800`);
-      const html = body
-        .toString("utf8")
-        .replace("__VSH_TOKEN__", this.token)
-        .replace("__VSH_PORT__", String(url.port || this.config.port))
-        .replace("__VSH_DEMO_READONLY__", process.env.VSH_DEMO_READONLY === "1" ? "1" : "");
       res.writeHead(200, { "content-type": type, "cache-control": "no-store", "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'" });
-      res.end(html);
+      res.end(body);
       return;
     }
     res.writeHead(200, { "content-type": type, "cache-control": "no-store" });
@@ -345,7 +356,7 @@ function bracketed(name: string): string {
 }
 
 /** 带 seq 的事件条目：与运行时叙述同一类型，不在这里另造形状。 */
-type Sequenced = ReturnType<VshRuntime["since"]>[number];
+
 
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled"]);
 

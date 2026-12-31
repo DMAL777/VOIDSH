@@ -97,9 +97,10 @@ async function startHttpHost(options: { modelId?: string } = {}): Promise<HttpHo
     const page = await call("/");
     assert.equal(page.status, 200, `首页应能加载，实际 ${page.status}`);
     const cookie = (page.setCookie[0] ?? "").split(";")[0] ?? "";
-    const token = /name="vsh-token" content="([^"]+)"/.exec(page.body)?.[1] ?? "";
+    const bootstrap = await call("/api/bootstrap", { cookie });
+    const token = JSON.parse(bootstrap.body).token;
     assert.ok(cookie.startsWith("vsh_session="), `首页要下发会话 Cookie，实际 ${JSON.stringify(page.setCookie)}`);
-    assert.ok(token, "首页要把令牌注入 meta[name=vsh-token]");
+    assert.ok(token, "同源初始化应返回令牌");
     return { cookie, token };
   };
 
@@ -491,6 +492,9 @@ async function loadPage(
     };
     // 拦截对读写一视同仁：恢复失败/空快照这类回归要能扣住快照 GET。
     const reply = controls.intercept ? await controls.intercept(to, options.body, call) : await call();
+    if (to === "/api/bootstrap" && reply.status === 200) {
+      reply.body = JSON.stringify({ ...JSON.parse(reply.body), token: session.token });
+    }
     if (isWrite) posts.push({ path: to, body: options.body ?? "", status: reply.status, response: reply.body });
     return {
       ok: reply.status >= 200 && reply.status < 300,
@@ -654,7 +658,7 @@ test("决定请求失败：要明确报错并能重试，不能装作已决定",
     const page = await h.loadPage();
     const runId = await startAwaitingRun(h, page);
     const requestId = await waitForPending(h, page, runId);
-    // Cookie 有效（读接口过），但页面 meta 里的令牌是旧的：写接口双提交必然 401（apps/host/src/http.ts:128-134）
+    // Cookie 有效（读接口过），但初始化接口里的令牌是旧的：写接口双提交必然 401（apps/host/src/http.ts:128-134）
     const ui = await loadPage(h, { cookie: page.cookie, token: "stale-token" }, storedRun(runId));
     const card = ui.authCards(requestId)[0]!;
     card.querySelectorAll("button")[0]!.dispatch("click");
@@ -1085,7 +1089,7 @@ for(const action of ['idle','new','submit','switch-back','switch-fail','blank'])
     const id='web-test-old';
     const ui=await loadPage(h,await h.loadPage(),new Map([['vsh.session',id]]),{
       async intercept(to,_,next){
-        if(to==='/api/sessions')return {status:200,body:JSON.stringify({sessions:[id]})};
+        if(to==='/api/sessions' && _ === undefined)return {status:200,body:JSON.stringify({sessions:[id]})};
         if(to==='/api/sessions/'+id)return ++reads===1?pending:action==='switch-fail'?{status:503,body:'{}'}:response('较新快照');
         if(to==='/api/runs')return {status:503,body:'{}'};
         return next();
@@ -1098,6 +1102,7 @@ for(const action of ['idle','new','submit','switch-back','switch-fail','blank'])
     if(action.startsWith('switch-'))ui.byId.get('sessions')!.children[0]!.dispatch('click');
     await ui.settle(100);
     if(action.startsWith('switch-'))assert.equal(reads,2);
+    if(action==='new')assert.match(ui.statusText(),/新会话 web-.+ 已就绪/);
     if(action==='submit')assert.match(ui.statusText(),/发送失败/);
     if(action==='switch-fail')assert.match(ui.statusText(),/读取失败/);
     release(response('过期代码'));await ui.settle(100);

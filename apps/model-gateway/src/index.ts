@@ -54,15 +54,8 @@ export class GatewayError extends Error {
 }
 
 /** 出口审计：只记连接 ID、目标主机、端口、路径，不记正文与凭据。 */
-export interface EgressRecord {
-  connectionId: string;
-  host: string;
-  port: string;
-  path: string;
-  method: string;
-  outcome: "allowed" | "refused" | "proxy-blocked" | "redirect-refused" | "unreachable" | "timeout" | "cancelled";
-  at: string;
-}
+import type { EgressRecord } from "@voidsh/contracts";
+export type { EgressRecord } from "@voidsh/contracts";
 
 // 外发头的唯一来源：下面这两个可信业务常量，加上本次连接现场解析出的凭据。
 // 网关根本不读 SDK 递来的 headers，所以 SDK 的 X-Stainless-*、User-Agent、
