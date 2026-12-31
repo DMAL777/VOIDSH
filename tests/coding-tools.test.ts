@@ -145,7 +145,7 @@ for(const tool of ['file.list','file.search'])test(`长路径截断保留扫描�
   assert.ok(r.summary?.endsWith(`；已展示 ${rows.length} 条，结果不完整`),r.summary);
 });
 
-for(const tool of ['file.check','file.edit','全文','分页'])for(const phase of ['短读','关闭改写','复核失败'])test(`检查读取一致性：${tool}/${phase}`,async t=>{
+for(const tool of ['file.edit','全文','分页'])for(const phase of ['短读','关闭改写','复核失败'])test(`检查读取一致性：${tool}/${phase}`,async t=>{
   const {root,call,backupDir,changes}=await setup(t);
   const path='changing.json',file=join(root,path),initial='{"jobs":17}  ',changed='{"PRIVATE":';
   const reader=new FileTools({roots:[root],backupDir,requireApprovalSnapshots:true},e=>changes.push(e));
@@ -180,7 +180,6 @@ for(const tool of ['file.check','file.edit','全文','分页'])for(const phase o
     await assert.rejects(readdir(backupDir),{code:'ENOENT'});
   }finally{fs.open=real;fs.lstat=stat;syncBuiltinESMExports();}
   assert.equal(await readFile(file,'utf8'),phase==='关闭改写'?changed:initial);
-  assert.equal((await call('file.check',{path})).ok,phase!=='关闭改写');
   if(reading){
     await writeFile(file,'OTHER');
     assert.equal((await reader.captureApprovalVersion('r','different',{path})).state,'readChanged','失败读取不得清除原摘要');
@@ -189,7 +188,7 @@ for(const tool of ['file.check','file.edit','全文','分页'])for(const phase o
   }
 });
 
-for(const tool of ['file.check','file.edit','全文','分页'])for(const phase of ['open','stat','read','close','verify','verifyOK','readError','statError','openError','readFailThenClose','plainError'])test(`有界读取消：${tool}/${phase}`,async t=>{
+for(const tool of ['file.edit','全文','分页'])for(const phase of ['open','stat','read','close','verify','verifyOK','readError','statError','openError','readFailThenClose','plainError'])test(`有界读取消：${tool}/${phase}`,async t=>{
   const {root,call,changes,backupDir}=await setup(t),path='cancel.json',file=join(root,path),controller=new AbortController();
   const initial='{"jobs":17}';await writeFile(file,initial);
   const open=fs.open,stat=fs.lstat;let closes=0,reads=0,stats=0,verified=0;
@@ -221,7 +220,7 @@ for(const tool of ['file.check','file.edit','全文','分页'])for(const phase o
   assert.equal(await readFile(file,'utf8'),initial);
 });
 
-for(const tool of ['file.write.new','file.write.overwrite','file.edit'])for(const phase of ['open','write','close','publish','closeError','writeAndCloseError','cancelBeforeWriteCloseFails',...(tool==='file.write.new'?['mkdir']:[])])test(`暂存取消：${tool}/${phase}`,async t=>{
+for(const tool of ['file.write.new','file.edit'])for(const phase of ['open','write','close','publish','closeError','writeAndCloseError','cancelBeforeWriteCloseFails',...(tool==='file.write.new'?['mkdir']:[])])test(`暂存取消：${tool}/${phase}`,async t=>{
   const {root,call,backupDir,changes}=await setup(t),controller=new AbortController();
   const path='target.ts',file=join(root,path),fresh=tool==='file.write.new',published=phase==='publish';
   if(!fresh)await writeFile(file,'before');
@@ -289,168 +288,6 @@ for(const throws of [false,true])test(`读取复核时取消优先：${throws?'�
   }finally{fs.open=open;fs.lstat=stat;syncBuiltinESMExports();}
 });
 
-for(const src of ['enum Private { Off, On }','class Private { constructor(public x:number){} }','namespace Private {export const x=0}'])test(`TS 转译支持：${src}`,async t=>{
-  const {root,call,changes}=await setup(t);
-  for(const ext of ['ts','mts','cts']){
-    const path='limited.'+ext,text='\uFEFF// PRIVATE 90:23\r\n'+src;
-    await writeFile(join(root,path),text);const r=await call('file.check',{path});
-    assert.equal(r.ok,true);assert.match(r.content,/语法检查通过/);
-    assert.doesNotMatch(JSON.stringify(r),/PRIVATE|90:23/i);
-    assert.equal(await readFile(join(root,path),'utf8'),text);
-  }
-  assert.equal(changes.length,0);
-});
-
-for(const ext of ['ts','mts','cts'])test(`TS 声明文件：d.${ext}`,async t=>{
-  const {root,call,changes}=await setup(t);
-  for(const text of ['export const PRIVATE: string;','declare const PRIVATE: string;','const PRIVATE = ;']){
-    const path='types.d.'+ext;
-    await writeFile(join(root,path),text);const r=await call('file.check',{path});
-    assert.equal(r.errorCode,'VSH_E_TOOL_FAILED');
-    assert.match(r.content,/声明文件.*无法判定.*不要.*改写/);
-    assert.doesNotMatch(JSON.stringify(r),/PRIVATE|语法错误|检查通过/i);
-    assert.equal(await readFile(join(root,path),'utf8'),text);
-  }
-  const upper='upper.D.'+ext.toUpperCase();
-  assert.match((await call('file.check',{path:upper})).content,/路径不存在/);
-  await writeFile(join(root,upper),'\0PRIVATE');
-  assert.doesNotMatch((await call('file.check',{path:upper})).content,/声明文件|PRIVATE/);
-  await writeFile(join(root,upper),'export const PRIVATE: string;');
-  assert.match((await call('file.check',{path:upper})).content,/声明文件/);
-  const path='types.d.test.'+ext;
-  await writeFile(join(root,path),'export const x: string;');assert.match((await call('file.check',{path})).content,/语法错误/);
-  assert.equal(changes.length,0);
-});
-
-for(const [ext,eol,row,count] of [['ts','\n',100,100],['mts','\r\n',121,240],['cts','\n',2,100],['ts','\n',99,99],['ts','\r',101,101],['ts','\n',1,101]] as const)test(`TS 长文定位：${ext}/${row}/${count}`,async t=>{
-  const {root,call,changes}=await setup(t);const path='source.'+ext;
-  const lines=Array.from({length:count},(_,i)=>`// PRIVATE 中文😀 :7 ${i}`);
-  const broken='const PRIVATE_target = ;';lines[row-1]=broken;
-  const source='\uFEFF'+lines.join(eol)+eol;
-  await writeFile(join(root,path),source);
-  const result=await call('file.check',{path});assert.equal(result.ok,false);
-  const base='TypeScript 语法错误（缺少表达式）';
-  assert.doesNotMatch(JSON.stringify(result),/PRIVATE|ERR_INVALID|SyntaxError|中文/);
-  if(row===1||count<100||eol==='\r'){assert.equal(result.content,base);return;}
-  assert.equal(result.content,`${base}；请用 file.read offset=${row} limit=1 核对报错行`);
-  const page=await call('file.read',{path,offset:Number(/offset=(\d+)/.exec(result.content)![1]),limit:1});
-  assert.ok(page.ok);assert.ok(page.content.endsWith(broken+eol));assert.doesNotMatch(page.content,/中文/);
-  assert.equal(await readFile(join(root,path),'utf8'),source);assert.equal(changes.length,0);
-});
-
-test('TS 长文定位：异常栈和伪造位置降级为固定分类',async t=>{
-  const {root,call}=await setup(t);const mod=(await import('node:module')).default;
-  const real=mod.stripTypeScriptTypes,path='long.ts',src='// PRIVATE\n'.repeat(120)+'const x = ;';
-  await writeFile(join(root,path),src);
-  try{
-    for(const head of [undefined,':121\n// WRONG\nconst x = ;\n          ^\n',':121\n// PRIVATE\nconst y = ;\n          ^\n',':121\n// PRIVATE\nconst x = ;\n          ^^\n',':0121\n// PRIVATE\nconst x = ;\n          ^\n',':9007199254740993\n// PRIVATE\nconst x = ;\n          ^\n']){
-      mod.stripTypeScriptTypes=()=>{
-        const err=Object.assign(new SyntaxError('Expression expected'),{code:'ERR_INVALID_TYPESCRIPT_SYNTAX'});
-        Object.defineProperty(err,'stack',{get(){if(!head)throw Error('PRIVATE');return head;}});throw err;
-      };syncBuiltinESMExports();
-      const result=await call('file.check',{path});assert.equal(result.content,'TypeScript 语法错误（缺少表达式）');
-    }
-  }finally{mod.stripTypeScriptTypes=real;syncBuiltinESMExports();}
-});
-
-for(const [src,hint] of [
-  ['const secret = ;','缺少表达式'],["const secret = 'PRIVATE",'字符串未闭合'],['/* PRIVATE','块注释未闭合'],
-  ['const secret = `PRIVATE','模板字符串未闭合'],['const secret = /PRIVATE','正则表达式未闭合'],['const x=1 const y=2','缺少分号'],
-  ['const =1',''],['if (secret) {',''],['type Private = ;',''],
-] as const)test(`TS 安全分类：${hint||src}`,async t=>{
-  const {root,call,changes}=await setup(t);
-  for(const ext of ['ts','mts','cts']){
-    const path='code.'+ext,text='// PRIVATE 90:23\r\n'+src;
-    await writeFile(join(root,path),text);const r=await call('file.check',{path});
-    assert.equal(r.errorCode,'VSH_E_TOOL_FAILED');assert.equal(r.content,'TypeScript 语法错误'+(hint?`（${hint}）`:''));
-    assert.doesNotMatch(JSON.stringify(r),/PRIVATE|secret|90:23|Unexpected token|ERR_INVALID_TYPESCRIPT_SYNTAX/i);
-    assert.equal(await readFile(join(root,path),'utf8'),text);
-  }
-  assert.equal(changes.length,0);
-});
-
-test('定位：语法诊断不得把 JSON 正文中的数字对当成位置',async t=>{
-  const {root,call}=await setup(t);
-  const path='unsafe.json';
-  for(const text of ['x 12345:6789 abc','x 1:2 abc','x 3:9 at position 0 (line 1 column 1)']){
-    await writeFile(join(root,path),text);
-    const result=await call('file.check',{path});
-    assert.equal(result.ok,false);assert.equal(result.content,'JSON 语法错误');
-  }
-});
-
-for(const [kind,bad,col] of [
-  ['字符串未闭合','"abc',5],['控制字符','"a\tb"',3],['非法转义','"\\q"',3],
-  ['Unicode 转义','"\\u00Z1"',6],['小数不完整','123.',5],['指数不完整','2e+',4],
-] as const)test(`JSON 值定位：${kind}`,async t=>{
-  const {root,call}=await setup(t);
-  const path='value.json',prefix='"😀PRIVATE 123:456": ';
-  for(const eol of ['\n','\r','\r\n']){
-    await writeFile(join(root,path),'\ufeff{'+eol+prefix+bad);
-    const result=await call('file.check',{path});
-    assert.equal(result.ok,false);assert.equal(result.content,`JSON 语法错误（位置 2:${prefix.length+col}）`);
-  }
-});
-
-for(const eol of ['\n','\r','\r\n'])test(`JSON 末尾复读：${JSON.stringify(eol)}`,async t=>{
-  const {root,call}=await setup(t),path='tail.json';
-  for(const tail of ['"PRIVATE":','"PRIVATE": 17','"PRIVATE": [1']){
-    await writeFile(join(root,path),'\ufeff{'+eol+tail+eol);
-    const r=await call('file.check',{path});assert.equal(r.ok,false);assert.doesNotMatch(r.content,/PRIVATE/);
-    assert.match(r.content,/位置 3:1/);assert.equal((await call('file.read',{path,offset:3,limit:1})).ok,false);
-    const hint=/file\.read offset=(\d+) limit=(\d+)/.exec(r.content);assert.ok(hint,r.content);assert.deepEqual(hint.slice(1),['2','1']);
-    const page=await call('file.read',{path,offset:Number(hint[1]),limit:Number(hint[2])});assert.ok(page.ok);assert.ok(page.content.endsWith(tail+eol));
-  }
-});
-
-for(const [kind,start,left,right] of [['对象','{','"PRIVATE": 1','"next": 2}'],['数组','[','"PRIVATE"','2]']] as const)test(`JSON 分隔诊断：${kind}跨空行按提示回读并修复`,async t=>{
-  const {root,call}=await setup(t),path='separator.json';
-  for(const eol of ['\r','\n','\r\n']){
-    const text='\ufeff'+start+eol+left+eol+' \t'+eol.repeat(250)+'  '+right;
-    await writeFile(join(root,path),text);
-    const r=await call('file.check',{path});assert.equal(r.errorCode,'VSH_E_TOOL_FAILED');assert.doesNotMatch(r.content,/PRIVATE|next/);
-    const hints=[...r.content.matchAll(/file\.read offset=(\d+) limit=(\d+)/g)];
-    assert.deepEqual(hints.map(m=>m.slice(1)),[['2','1'],['253','1']]);
-    const pages=[];for(const m of hints){const p=await call('file.read',{path,offset:Number(m[1]),limit:Number(m[2])});assert.ok(p.ok);pages.push(p.content.slice(p.content.indexOf('\n')+1));}
-    assert.deepEqual(pages,[left+eol,'  '+right]);
-    assert.ok((await call('file.edit',{path,oldText:pages[0],newText:left+','+eol})).ok);
-    assert.equal(await readFile(join(root,path),'utf8'),text.replace(left,left+','));assert.ok((await call('file.check',{path})).ok);
-  }
-});
-
-test('JSON 分隔诊断：闭合符不匹配不武断建议补逗号，非分隔类不附提示',async t=>{
-  const {root,call}=await setup(t),path='mixed.json';
-  await writeFile(join(root,path),'[{\r\n"PRIVATE": 1\r}\n\t\r\n }');
-  assert.equal((await call('file.check',{path})).content,'JSON 语法错误（位置 5:2）；请用 file.read offset=3 limit=1 和 file.read offset=5 limit=1 核对分隔符或闭合符');
-  for(const source of ['[1 2]','{"PRIVATE"\n 2}','[1\n','[1,\nPRIVATE]']){
-    await writeFile(join(root,path),source);const r=await call('file.check',{path});assert.equal(r.ok,false);assert.doesNotMatch(r.content,/分隔符|PRIVATE/);
-  }
-});
-
-test('JSON 末尾复读：空文件、混合换行与非末尾错误',async t=>{
-  const {root,call}=await setup(t),path='empty.json';
-  for(const [text,expected] of [['','1:1）；文件为空，无可读行'],['\ufeff','1:1）；文件为空，无可读行'],['{\r\n\n\r','4:1）；已到文件末尾，请用 file.read offset=3 limit=1 核对末行'],['{\n"x": 1\n"y":2}\n','3:1）；请用 file.read offset=2 limit=1 和 file.read offset=3 limit=1 核对分隔符或闭合符'],['{"x":','1:6）']] as const){
-    await writeFile(join(root,path),text);const r=await call('file.check',{path});
-    assert.equal(r.errorCode,'VSH_E_TOOL_FAILED');assert.equal(r.content,'JSON 语法错误（位置 '+expected);
-  }
-});
-
-test('定位：JSON 坐标按 UTF16 计列、BOM 不计、三种换行一致',async t=>{
-  const {root,call}=await setup(t);
-  const path='broken.json';
-  for(const eol of ['\n','\r','\r\n']){
-    for(const [text,pos] of [
-      [`\ufeff{${eol}  "甲": 1${eol}  "乙":2}`,'3:3'],
-      [`{${eol}"😀":1 "x":2}`,'2:8'],
-      [`{${eol}"a":${eol}`,'3:1'],
-    ] as const){
-      await writeFile(join(root,path),text);
-      const result=await call('file.check',{path});
-      assert.equal(result.ok,false);assert.equal(result.content,`JSON 语法错误（位置 ${pos}）`+(pos==='3:1'?'；已到文件末尾，请用 file.read offset=2 limit=1 核对末行':pos==='3:3'?'；请用 file.read offset=2 limit=1 和 file.read offset=3 limit=1 核对分隔符或闭合符':''));
-    }
-  }
-});
-
 test('编码：非法字节即使在页外也拒读，不把损坏文件混入搜索',async t=>{
   const {root,call}=await setup(t);
   const path='bad.ts';
@@ -492,7 +329,6 @@ test('编码：非法路径不能误选合法替换字符文件',async t=>{
   await writeFile(file,'ORIGINAL');
   const read=await call('file.read',{path});
   assert.equal(read.ok,false);assert.doesNotMatch(read.content,/ORIGINAL/);
-  assert.equal((await call('file.write.overwrite',{path,content:'OTHER'})).ok,false);
   assert.equal(changes.length,0);assert.equal(await readFile(file,'utf8'),'ORIGINAL');
   assert.ok((await call('file.read',{path:'�.ts'})).ok);
 });
@@ -507,9 +343,9 @@ test('编码：失败的损坏文件读取不能让后续覆盖取得新基准',
   await writeFile(file,bytes);
   const bad=await tools.execute('file.read',{path},{runId,callId:'b'});
   assert.equal(bad.ok,false);
-  const args={path,content:'changed'};
+  const args={path,oldText:'1',newText:'2'};
   await tools.captureApprovalVersion(runId,'c',args);
-  assert.equal((await tools.execute('file.write.overwrite',args,{runId,callId:'c'})).errorCode,'VSH_E_FS_VERSION_CONFLICT');
+  assert.equal((await tools.execute('file.edit',args,{runId,callId:'c'})).errorCode,'VSH_E_FS_VERSION_CONFLICT');
   assert.deepEqual(await readFile(file),bytes);
 });
 
@@ -522,8 +358,8 @@ test('编码：编辑不能吞掉第二个 BOM 或改变合法替换字符',asyn
 });
 
 for(const [name,fields] of [
-  ['file.write.new',{content:'x\0y'}],['file.write.overwrite',{content:'\0'}],
-  ['file.write.new',{content:'x\ud800'}],['file.write.overwrite',{content:'\udc00'}],
+  ['file.write.new',{content:'x\0y'}],
+  ['file.write.new',{content:'x\ud800'}],
   ['file.edit',{oldText:'\ud83d',newText:'x'}],['file.edit',{oldText:'😀',newText:'\udc00'}]
 ] as const)test(`编码：${name} 拒绝非法文本参数 ${JSON.stringify(fields)}`,async t=>{
   const {root,call,changes}=await setup(t);
@@ -620,7 +456,7 @@ test('分页跨版本：单参数与整文基准、恢复原字节和运行清�
   await writeFile(file,'甲\n丙');tools.discardApprovalVersions('A');assert.ok((await read({offset:2})).content.endsWith('丙'));
 });
 
-for(const op of ['file.edit','file.write.overwrite'])test(`分页跨版本：${op}续页不能洗掉先前读基准`,async t=>{
+for(const op of ['file.edit'])test(`分页跨版本：${op}续页不能洗掉先前读基准`,async t=>{
   const {root,backupDir}=await setup(t),path='state.ts',file=join(root,path),ctx={runId:'A',callId:'read'};
   const changes:FileChangeNotice[]=[];
   const tools=new FileTools({roots:[root],backupDir,requireApprovalSnapshots:true},e=>changes.push(e));
@@ -632,12 +468,12 @@ for(const op of ['file.edit','file.write.overwrite'])test(`分页跨版本：${o
     const r=await page(offset);assert.equal(r.errorCode,'VSH_E_FS_VERSION_CONFLICT');
     assert.match(r.content,/不带 offset.*limit.*重新读取/);assert.doesNotMatch(r.content,/let x|bb|[a-f0-9]{64}/);
   }
-  const args=op==='file.edit'?{path,oldText:'x=1',newText:'x=2'}:{path,content:before.replace('1','2')};
+  const args={path,oldText:'x=1',newText:'x=2'};
   assert.equal((await tools.captureApprovalVersion('A','bad',args)).state,'readChanged');
   assert.equal((await tools.execute(op,args,{...ctx,callId:'bad'})).errorCode,'VSH_E_FS_VERSION_CONFLICT');
   assert.equal(changes.length,0);assert.equal(await readFile(file,'utf8'),after);await assert.rejects(readdir(backupDir),{code:'ENOENT'});
   assert.equal((await tools.execute('file.read',{path},ctx)).content,after);assert.ok((await page(2)).ok);
-  const fresh=op==='file.edit'?args:{path,content:after.replace('1','2')};
+  const fresh=args;
   assert.equal((await tools.captureApprovalVersion('A','good',fresh)).state,'captured');
   assert.ok((await tools.execute(op,fresh,{...ctx,callId:'good'})).ok);assert.ok((await page(2)).content.includes('x=2'));
   assert.equal(await readFile(file,'utf8'),after.replace('1','2'));assert.equal(changes.length,1);
@@ -675,7 +511,7 @@ test('审批：快照句柄关闭瞬间外部改写，不能重新采信新版�
   assert.ok((await tools.execute('file.read',{path},{...ctx,callId:'read'})).ok);
   const real=fs.open;
   let reads=0;
-  const args={path,content:'let x=3'};
+  const args={path,oldText:'1',newText:'2'};
   try{
     fs.open=async (...params:Parameters<typeof fs.open>)=>{
       const handle=await real(...params);
@@ -688,7 +524,7 @@ test('审批：快照句柄关闭瞬间外部改写，不能重新采信新版�
     syncBuiltinESMExports();
     await tools.captureApprovalVersion(ctx.runId,ctx.callId,args);
   } finally {fs.open=real;syncBuiltinESMExports();}
-  const res=await tools.execute('file.write.overwrite',args,ctx);
+  const res=await tools.execute('file.edit',args,ctx);
   assert.equal(res.errorCode,'VSH_E_FS_VERSION_CONFLICT');
   assert.equal(reads,1);assert.equal(await readFile(target,'utf8'),'let x=2');
 });
@@ -738,11 +574,11 @@ test('审批：读取额度按运行隔离，超额不淘汰首项，清理后�
   }
   assert.ok((await read('B',128)).ok);assert.ok((await read('A',1)).ok);
   await writeFile(join(root,'0.ts'),'EXTERNAL');
-  const args={path:'0.ts',content:'overwrite'};
+  const args={path:'0.ts',oldText:'1',newText:'2'};
   const bad=await tools.execute('file.read',{path:'0.ts',offset:20},{runId:'A',callId:'bad'});
   assert.equal(bad.ok,false);
   await tools.captureApprovalVersion('A','edit',args);
-  const conflict=await tools.execute('file.write.overwrite',args,{runId:'A',callId:'edit'});
+  const conflict=await tools.execute('file.edit',args,{runId:'A',callId:'edit'});
   assert.equal(conflict.errorCode,'VSH_E_FS_VERSION_CONFLICT');
   assert.equal(await readFile(join(root,'0.ts'),'utf8'),'EXTERNAL');
   tools.discardApprovalVersions('A');assert.ok((await read('A',128)).ok);
@@ -751,11 +587,11 @@ test('审批：读取额度按运行隔离，超额不淘汰首项，清理后�
 test('审批：超过缓存容量后最旧的批准失效，不能退回裸覆盖',async t=>{
   const {root,backupDir}=await setup(t);
   const tools=new FileTools({roots:[root],backupDir,requireApprovalSnapshots:true},()=>assert.fail('不应写入'));
-  const args={path:'a.ts',content:'new'};
+  const args={path:'a.ts',oldText:'1',newText:'2'};
   await writeFile(join(root,'a.ts'),'old');
   for(let i=0;i<65;i++) await tools.captureApprovalVersion('run',String(i),args);
   assert.equal(tools.peekApprovalVersion('run','0'),undefined);
-  const res=await tools.execute('file.write.overwrite',args,{runId:'run',callId:'0',signal:new AbortController().signal});
+  const res=await tools.execute('file.edit',args,{runId:'run',callId:'0',signal:new AbortController().signal});
   assert.equal(res.errorCode,'VSH_E_FS_VERSION_CONFLICT');
   assert.equal(await readFile(join(root,'a.ts'),'utf8'),'old');
 });
@@ -763,7 +599,7 @@ test('审批：超过缓存容量后最旧的批准失效，不能退回裸覆�
 test('审批：模拟同尺寸同时间戳的文件漂移，不能只比元数据',async t=>{
   const {root,tools,changes,call}=await setup(t);
   const path='config.json', target=join(root,path);
-  const args={path,content:'{"jobs":18}'};
+  const args={path,oldText:'1',newText:'2'};
   await writeFile(target,'{"jobs":17}');
   const real=fs.lstat;
   const stats=await real(target);
@@ -779,7 +615,7 @@ test('审批：模拟同尺寸同时间戳的文件漂移，不能只比元数�
     syncBuiltinESMExports();
     await tools.captureApprovalVersion('run','call',args);
     await writeFile(target,'{"jobs":21}');
-    const result=await call('file.write.overwrite',args);
+    const result=await call('file.edit',args);
     assert.equal(result.ok,false);
     assert.equal(result.errorCode,'VSH_E_FS_VERSION_CONFLICT');
     assert.equal(changes.length,0);
@@ -847,72 +683,7 @@ test('扫描：二进制占读预算，配置的备份子树不参与搜索',asy
   assert.equal(result.hits.length,0);
 });
 
-for(const [path,original,external] of [
-  ['entry.ts','// entry\r\nexport const n=17;','// entry\r\nexport const n=18;'],
-  ['entry.json','{\n"PRIVATE":17}','{\n"PRIVATE":1,}'],
-  ['entry.cts','// entry\nconst n=1;','\uFEFF// entry\nconst n=1;'],
-  ['entry.mts','\uFEFF// entry\nconst n=1;','// entry\nconst n=1;'],
-] as const)test(`检查版本：${path} 页外或 BOM 变化必须重读`,async t=>{
-  const {root,backupDir,changes}=await setup(t);const file=join(root,path);
-  const tools=new FileTools({roots:[root],backupDir,requireApprovalSnapshots:true},e=>changes.push(e));
-  const call=(name:string,args:Record<string,unknown>)=>tools.execute(name,args,{runId:'run',callId:'check',signal:new AbortController().signal});
-  await writeFile(file,original);
-  assert.ok((await call('file.read',{path,offset:1,limit:1})).ok);
-  assert.ok((await call('file.check',{path})).ok);
-  await writeFile(file,external);
-  for(let i=0;i<2;i++){
-    const r=await call('file.check',{path});assert.equal(r.errorCode,'VSH_E_FS_VERSION_CONFLICT');
-    assert.match(r.content,/全文/);assert.doesNotMatch(JSON.stringify(r),/PRIVATE|语法错误|语法有效|语法检查通过/);
-  }
-  assert.equal((await tools.captureApprovalVersion('run','stale',{path})).state,'readChanged');
-  const other=await tools.execute('file.check',{path},{runId:'other',callId:'check',signal:new AbortController().signal});
-  assert.equal(other.ok,path!=='entry.json');assert.notEqual(other.errorCode,'VSH_E_FS_VERSION_CONFLICT');
-  assert.ok((await call('file.read',{path})).ok);
-  const current=await call('file.check',{path});assert.equal(current.ok,path!=='entry.json');
-  if(!current.ok)assert.match(current.content,/JSON 语法错误/);
-  assert.equal(await readFile(file,'utf8'),external);assert.equal(changes.length,0);
-});
-
-for(const [path,source] of [['cfg.json','{\r\n"n":1\r\n"keep":true}'],['code.ts','// pad\n'.repeat(110)+'const n = ;'],['ok.ts','export const n=1;']] as const)test(`检查首读：${path} 检查与按行读取间换版`,async t=>{
-  const {root,backupDir}=await setup(t);const file=join(root,path);
-  const tools=new FileTools({roots:[root],backupDir,requireApprovalSnapshots:true},()=>assert.fail('只读'));
-  const call=(name:string,args:Record<string,unknown>)=>tools.execute(name,args,{runId:'r',callId:'check',signal:new AbortController().signal});
-  await writeFile(file,'\uFEFF'+source);
-  const check=await call('file.check',{path});assert.equal(check.ok,path==='ok.ts');
-  const offset=check.ok?1:Number(check.content.match(/offset=(\d+)/)?.[1]);assert.ok(offset>0);
-  await writeFile(file,'\uFEFF'+source.replace(/n/g,'PRIVATE'));
-  for(const r of [await call('file.read',{path,offset,limit:1}),await call('file.check',{path})]){
-    assert.equal(r.errorCode,'VSH_E_FS_VERSION_CONFLICT');assert.doesNotMatch(JSON.stringify(r),/PRIVATE/);
-  }
-  assert.equal((await tools.captureApprovalVersion('r','before',{path})).state,'readChanged');
-  assert.ok((await call('file.read',{path})).ok);
-  assert.equal((await tools.captureApprovalVersion('r','after',{path})).state,'captured');
-});
-
-test('检查首读：与读取共享额度，故障或拒绝不占位，终态释放',async t=>{
-  const {root,backupDir}=await setup(t);
-  const tools=new FileTools({roots:[root],backupDir,requireApprovalSnapshots:true},()=>assert.fail('只读'));
-  const call=(path:string,name='file.check')=>tools.execute(name,{path},{runId:'q',callId:path,signal:new AbortController().signal});
-  await writeFile(join(root,'types.d.ts'),'declare const x: string;');assert.equal((await call('types.d.ts')).ok,false);
-  const real=JSON.parse;await writeFile(join(root,'fault.json'),'[1248]');
-  try{
-    JSON.parse=(s,r)=>{if(s==='[1248]')throw new RangeError('PRIVATE');return real(s,r)};
-    assert.match((await call('fault.json')).content,/无法判定/);
-  }finally{JSON.parse=real;}
-  for(let i=0;i<127;i++){
-    const path=`${i}.json`;await writeFile(join(root,path),'{}');assert.ok((await call(path,'file.read')).ok);
-  }
-  const extra=['a.json','b.json','c.json'];
-  for(const p of extra)await writeFile(join(root,p),'{');
-  const rs=await Promise.all(extra.map(p=>call(p)));
-  const winner=rs.findIndex(r=>r.content.includes('JSON 语法错误'));assert.ok(winner>=0);
-  assert.equal(rs.filter(r=>!r.ok&&r.content.includes('128')&&!r.content.includes('语法')).length,2);
-  assert.match((await call('fault.json','file.read')).content,/128/);
-  assert.ok((await call('0.json')).ok);assert.ok((await call(extra[winner]!,'file.read')).ok);
-  tools.discardApprovalVersions('q');assert.ok((await call('fault.json')).ok);
-});
-
-for(const name of ['file.write.new','file.write.overwrite','file.edit'])test(`提交回执：${name} 通知同步抛错不能把落盘报告为失败`,async t=>{
+for(const name of ['file.write.new','file.edit'])test(`提交回执：${name} 通知同步抛错不能把落盘报告为失败`,async t=>{
   const {root,backupDir,changes}=await setup(t),path='notify.json',file=join(root,path);
   const tools=new FileTools({roots:[root],backupDir,requireApprovalSnapshots:true},e=>{changes.push(e);throw Error('PRIVATE');});
   const call=(tool:string,args:Record<string,unknown>)=>tools.execute(tool,args,{runId:'r',callId:'write',signal:new AbortController().signal});
@@ -928,7 +699,6 @@ for(const name of ['file.write.new','file.write.overwrite','file.edit'])test(`�
   for(const text of [result.content,result.summary??'']){
     assert.match(text,/notify\.json/);assert.match(text,/已提交.*通知.*勿重复写入/);
   }
-  assert.ok((await call('file.check',{path})).ok);
   if(name==='file.write.new')assert.equal((await call(name,args)).errorCode,'VSH_E_FS_EXISTS');
   assert.equal(changes.length,1);
 });
@@ -966,50 +736,7 @@ test('创建清理：发布冲突时清理同步抛错不掩盖目标已存在',
   assert.equal(await readFile(target,'utf8'),'[1]');assert.equal(changes.length,0);
 });
 
-test('检查：不把 JavaScript 当作 TypeScript 语法通过',async t=>{
-  const {root,call}=await setup(t);
-  for(const path of ['entry.cjs','entry.CJS','entry.js','entry.mjs']){
-    await writeFile(join(root,path),'void 1;');const r=await call('file.check',{path});
-    assert.equal(r.ok,false);assert.match(r.content,/只支持/);
-  }
-});
-
-test('检查：JSON 检查器非语法故障不诱导改写',async t=>{
-  const {root,call}=await setup(t);const real=JSON.parse,body='{"valid":124}';
-  await writeFile(join(root,'entry.json'),body);
-  try{
-    JSON.parse=(text,reviver)=>{if(text===body)throw new RangeError('PRIVATE_FAULT');return real(text,reviver)};
-    const r=await call('file.check',{path:'entry.json'});
-    assert.equal(r.ok,false);assert.match(r.content,/无法判定语法.*不要据此改写/);assert.doesNotMatch(JSON.stringify(r),/PRIVATE|语法错误/);
-  }finally{JSON.parse=real;}
-});
-
-test('检查：TypeScript 检查器非语法故障不诱导改写',async t=>{
-  const {root,call}=await setup(t);const mod=(await import('node:module')).default;
-  const real=mod.stripTypeScriptTypes;await writeFile(join(root,'entry.ts'),'export const valid=1;');
-  try{
-    mod.stripTypeScriptTypes=()=>{throw new RangeError('PRIVATE_FAULT')};syncBuiltinESMExports();
-    const r=await call('file.check',{path:'entry.ts'});
-    assert.equal(r.ok,false);assert.match(r.content,/无法判定语法/);assert.doesNotMatch(JSON.stringify(r),/PRIVATE|语法错误/);
-  }finally{mod.stripTypeScriptTypes=real;syncBuiltinESMExports();}
-});
-
-test('检查：不加载模块、不执行项目、类型错误不等于语法错误，坏 JSON 不泄露正文到事件',async t=>{
-  const {root,call,changes}=await setup(t);
-  for(const [path,body,valid] of [
-    ['a.ts',`import 'no-such-module'; throw new Error('not executed');`,true],
-    ['a.mts','export const a: number = true;',true],['a.cts','const a = ;',false],
-    ['a.js','const a: number = 1;',false],['a.json','{"a":1}',true],['a.json','MARKER_SECRET',false],['a.json','X"MARKER"',false],
-  ] as const){
-    await writeFile(join(root,path),body);
-    const result=await call('file.check',{path});
-    assert.equal(result.ok,valid,result.content); assert.doesNotMatch(result.summary??'',/MARKER/);
-    if(valid) assert.match(result.content,/语法/);
-  }
-  assert.equal(changes.length,0);
-});
-
-for(const op of ['file.write.new','file.write.overwrite','file.edit'])for(const extra of [1,0])test(`写后可读：${op}/超出${extra}`,async t=>{
+for(const op of ['file.write.new','file.edit'])for(const extra of [1,0])test(`写后可读：${op}/超出${extra}`,async t=>{
   const {root,call,backupDir,changes}=await setup(t,16);
   const fresh=op==='file.write.new',path=fresh?'new/f.ts':'f.ts',file=join(root,path);
   const original='\uFEFF/PRIVATE\r\nx',value='中'+'!'.repeat(extra),content=original.replace('x',value);
@@ -1028,13 +755,13 @@ for(const op of ['file.write.new','file.write.overwrite','file.edit'])for(const 
   }
 });
 
-for(const op of ['file.edit','file.write.overwrite'])test(`写后可读：${op}拒绝后必须重新绑定批准版本`,async t=>{
+for(const op of ['file.edit'])test(`写后可读：${op}拒绝后必须重新绑定批准版本`,async t=>{
   const {root,backupDir,changes}=await setup(t),path='live.ts';
   const tools=new FileTools({roots:[root],backupDir,maxReadBytes:8,requireApprovalSnapshots:true},e=>changes.push(e));
   const ctx={runId:'run',callId:'first',signal:new AbortController().signal};
   await writeFile(join(root,path),'1234567x');
   assert.ok((await tools.execute('file.read',{path},ctx)).ok);
-  const args=(s:string)=>op==='file.edit'?{path,oldText:'x',newText:s}:{path,content:'1234567'+s};
+  const args=(s:string)=>({path,oldText:'x',newText:s});
   await tools.captureApprovalVersion('run','first',args('😀'));
   const rejected=await tools.execute(op,args('😀'),ctx);assert.equal(rejected.ok,false);assert.match(rejected.content,/11.*8.*回读/);
   assert.equal(tools.peekApprovalVersion('run','first'),undefined);
@@ -1118,7 +845,7 @@ test('路径类型：拒绝误读或覆盖同名文件，不执行隐式转换',
   const target=join(root,'42');await writeFile(target,'KEEP');
   let conversions=0;
   for(const args of [{path:42},{path:['42']},{path:{toString(){conversions++;return '42'}}},Object.create({path:'42'})]){
-    for(const name of ['file.read','file.write.overwrite']){
+    for(const name of ['file.read']){
       args.content='BAD';const r=await call(name,args);
       assert.equal(r.ok,false,name);assert.doesNotMatch(r.content,/KEEP|42/);
       assert.equal(await readFile(target,'utf8'),'KEEP');
@@ -1160,10 +887,9 @@ test('路径类型：授权目标与快照均不能接受数字路径',async t=>
   assert.equal((await tools.captureApprovalVersion('r','good',{path:'42'})).state,'captured');
 });
 
-for(const name of ['file.write.new','file.write.overwrite'])test(`正文单次取值：${name}`,async t=>{
+for(const name of ['file.write.new'])test(`正文单次取值：${name}`,async t=>{
   const {root,call,changes}=await setup(t);
   const path='single.ts',file=join(root,path);
-  if(name.endsWith('overwrite'))await writeFile(file,'original');
   let reads=0;
   const r=await call(name,{path,get content(){return ++reads===1?'首值\r\n':'二次读取';}});
   assert.ok(r.ok,r.content);assert.equal(await readFile(file,'utf8'),'首值\r\n');
@@ -1189,17 +915,15 @@ for(const key of ['oldText','newText'])test(`编辑拒绝继承字段：${key}`,
   assert.ok((await call(valid)).ok);assert.equal(await readFile(file,'utf8'),'RESULT');
 });
 
-for(const name of ['file.write.new','file.write.overwrite']){
+for(const name of ['file.write.new']){
   test(`写入正文：${name} 拒绝缺参或非字符串，显式空串仍可用`,async t=>{
     const {root,backupDir,call,changes}=await setup(t);
-    const path='target.ts',file=join(root,path),exists=name.endsWith('overwrite');
-    if(exists)await writeFile(file,'KEEP_ME');
+    const path='target.ts',file=join(root,path);
     const before=await readdir(root);
     for(const extra of [{},{content:null},{content:undefined},{content:false},{content:0},{content:['MARKER']},{content:{body:'MARKER'}}]){
       const result=await call(name,{path,...extra});
       assert.equal(result.ok,false,JSON.stringify(extra));assert.match(result.content,/content/);assert.doesNotMatch(result.content,/MARKER/);
       assert.deepEqual(await readdir(root),before);assert.equal(changes.length,0);
-      if(exists)assert.equal(await readFile(file,'utf8'),'KEEP_ME');
       await assert.rejects(readdir(backupDir),{code:'ENOENT'});
     }
     const inherited=Object.assign(Object.create({content:'INHERITED'}),{path});
@@ -1209,22 +933,6 @@ for(const name of ['file.write.new','file.write.overwrite']){
     assert.equal(await readFile(file,'utf8'),'');assert.equal(changes.length,1);
   });
 }
-
-test('写入正文：覆盖参数失败消费快照，修正后不得复用同一批准',async t=>{
-  const {root,backupDir,changes}=await setup(t);
-  const tools=new FileTools({roots:[root],backupDir,requireApprovalSnapshots:true},e=>changes.push(e));
-  const ctx={runId:'run',callId:'overwrite'},path='target.ts',file=join(root,path);
-  await writeFile(file,'KEEP');
-  const call=(args:Record<string,unknown>)=>tools.execute('file.write.overwrite',args,ctx);
-  const invalid={path,content:null},valid={path,content:'REPLACED'};
-  await tools.captureApprovalVersion(ctx.runId,ctx.callId,invalid);
-  const failed=await call(invalid);assert.equal(failed.errorCode,'VSH_E_TOOL_FAILED');assert.match(failed.content,/content/);
-  assert.equal((await call(valid)).errorCode,'VSH_E_FS_VERSION_CONFLICT');
-  assert.equal(await readFile(file,'utf8'),'KEEP');assert.equal(changes.length,0);
-  await tools.captureApprovalVersion(ctx.runId,ctx.callId,valid);
-  assert.ok((await call(valid)).ok);assert.equal(await readFile(file,'utf8'),'REPLACED');
-  assert.equal(changes.length,1);
-});
 
 test('搜索：希腊词尾和词中 sigma 保持字面命中与原文位置',async t=>{
   const {root,call}=await setup(t,4096);

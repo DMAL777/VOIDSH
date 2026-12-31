@@ -172,7 +172,7 @@ async function startHarness(): Promise<Harness> {
             controller.abort();
           }
         },
-        settleAuthorization: (rid, requestId, decision) => dispatcher.settle(rid, requestId, decision),
+        settleAuthorization: (rid, requestId, decision) => dispatcher.approval.settle(rid, requestId, decision),
         gatewayFailure: () => gatewayCodes.at(-1),
       };
 
@@ -397,10 +397,10 @@ test("一次批准只兑现一次执行；重复申请不产生第二条待授�
     assert.equal(again!.id, first!.id, "同一调用的重复申请复用同一条请求");
     assert.equal(h.runs.since("run-x", 0).filter((e) => e.event.type === "authorization_required").length, 1, "待授权事件不得重复");
 
-    // 与宿主一致的两步：policy 记账（auth.decide 生成批准）+ 决定事件入账（dispatcher.settle）。
+    // 与宿主一致的两步：policy 记账（auth.decide 生成批准）+ 决定事件入账（dispatcher.approval.settle）。
     // 旧版本只调 auth.decide，漏了 settle，于是当时的「第二条决定事件」是重放时系统自己补的假决定。
     h.auth.decide(first!.id, true);
-    h.dispatcher.settle("run-x", first!.id, "approved");
+    h.dispatcher.approval.settle("run-x", first!.id, "approved");
     const ok1 = await h.dispatcher.execute("run-x", "call-9", "file.write.new", args, new AbortController().signal);
     const ok2 = await h.dispatcher.execute("run-x", "call-9", "file.write.new", args, new AbortController().signal);
     assert.equal(ok1.ok, true, "第一次执行按批准放行");
@@ -442,7 +442,7 @@ test("调用排下去之后再改原参数：校验与执行共用批准快照",
     const args = { path: "notes/snap.txt", content: "批准的那份" };
     const request = h.dispatcher.prepareAuthorization("run-snap", "call-late", "file.write.new", args);
     h.auth.decide(request!.id, true);
-    h.dispatcher.settle("run-snap", request!.id, "approved");
+    h.dispatcher.approval.settle("run-snap", request!.id, "approved");
 
     const started = h.dispatcher.execute("run-snap", "call-late", "file.write.new", args, new AbortController().signal);
     args.content = "改掉的那份"; // 调用已经排下去，原对象随后被改
@@ -466,7 +466,7 @@ test("releaseRun 之后不得残留旧记账：重新申请是新请求，也未
     const args = { path: "notes/rel.txt", content: "甲" };
     const first = h.dispatcher.prepareAuthorization("run-rel", "call-1", "file.write.new", args);
     h.auth.decide(first!.id, true);
-    h.dispatcher.settle("run-rel", first!.id, "approved");
+    h.dispatcher.approval.settle("run-rel", first!.id, "approved");
     h.dispatcher.releaseRun("run-rel");
     // 请求 id 按 (run, call) 确定（policy 侧生成），释放不会造出新 id；
     // releaseRun 释放的是 dispatcher 的事件去重记账：释放后同一请求的再次申请不再被旧记账吞掉。
@@ -490,7 +490,7 @@ test("releaseRun 之后不得残留旧记账：重新申请是新请求，也未
 // 完成与销毁两处释放记账；取消不提前释放，但必须撤权、收掉在途等待并防重入。
 test("runtime 授权等待的形状：同号复用、已取消不挂等待、完成与销毁释放记账、取消只作废", () => {
   const source = readFileSync(new URL("../apps/host/src/runtime.ts", import.meta.url), "utf8");
-  const core = readFileSync(new URL("../packages/core/src/tools.ts", import.meta.url), "utf8");
+  const core = readFileSync(new URL("../packages/policy/src/approval.ts", import.meta.url), "utf8");
   const needles = [
     'if (signal.aborted) return Promise.resolve("denied");',
     "const waiting = this.pending.get(request.id);",
@@ -520,7 +520,7 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
   // 取消：去重集合留到 finally，但批准必须作废、在途等待必须收干净、重入必须挡住。
   assert.ok(!cancelBody.includes("this.dispatcher.releaseRun"), "取消不得提前释放事件去重集合");
   for (const needed of [
-    'this.dispatcher.settlePendingFor(runId, "denied");',
+    'this.dispatcher.approval.settlePendingFor(runId, "denied");',
     "this.auth.revokeAll(runId);",
     "this.runs.cancel(runId)",
     "this.canceling.has(runId)",
@@ -538,7 +538,7 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
   }
   assert.ok(disposeBody.includes("this.runs.markUnfinishedInterrupted()"), "dispose 必须把未收尾的 run 标中断");
   assert.ok(
-    disposeBody.includes('this.dispatcher.settleAll("denied")') || disposeBody.includes("settlePendingFor"),
+    disposeBody.includes('this.dispatcher.approval.settleAll("denied")') || disposeBody.includes("settlePendingFor"),
     "dispose 必须收掉在途等待",
   );
   assert.ok(disposeBody.includes("this.runs.clearObservers()"), "dispose 必须清空订阅表");

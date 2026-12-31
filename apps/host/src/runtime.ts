@@ -25,12 +25,13 @@ import type {
 } from "@voidsh/contracts";
 import { RunRegistry, ToolDispatcher } from "@voidsh/core";
 import { LocalStore } from "./session-store.ts";
-import { AuthorizationBroker } from "@voidsh/policy";
+import { AuthorizationBroker, type ApprovalMode, type ApprovalRule } from "@voidsh/policy";
 import { PiEngine } from "@voidsh/engine-pi";
 import type { EnginePorts, RunOutcome } from "@voidsh/engine-pi";
 import { ModelGateway } from "@voidsh/model-gateway";
 import type { EgressRecord } from "@voidsh/model-gateway";
 import { FileTools } from "./file-tools.ts";
+import { transformContext } from "./context.ts";
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -146,7 +147,7 @@ export class VshRuntime extends Service {
     this.gateway.addConnection(config.connection);
     for (const spec of config.extraConnections ?? []) this.gateway.addConnection(spec);
     // requireApprovalSnapshots：宿主侧覆盖类调用必须带着批准版本快照进执行入口，缺失即拒（P055 fail-closed）。
-    const files = new FileTools({ roots: config.fileRoots, backupDir: config.backupDir, requireApprovalSnapshots: true }, (notice) => {
+    const files = new FileTools({ roots: config.fileRoots, protectedDirs: config.storeDir ? [config.storeDir] : [], backupDir: config.backupDir, requireApprovalSnapshots: true }, (notice) => {
       this.publish({ type: "file_change", runId: notice.runId, callId: notice.callId, kind: notice.kind, target: notice.target, bytes: notice.bytes, recoverable: notice.recoverable });
     });
     files.register(this.dispatcher, this.config.readOnlyDemo);
@@ -195,7 +196,7 @@ export class VshRuntime extends Service {
 
   /** 仍在等待用户决定的授权数：等待拆除后应为 0。 */
   authorizationAbortHooks(): number {
-    return this.dispatcher.waitingCount;
+    return this.dispatcher.approval.waitingCount;
   }
 
   /** S03：会话清单与旧运行回复（GET /api/sessions*、/api/runs/:id 的 reply 字段）。 */
@@ -312,14 +313,14 @@ export class VshRuntime extends Service {
       .then((outcome: RunOutcome) => {
         // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
         if (this.status(runId) === "cancelled") return;
-        this.dispatcher.settlePendingFor(runId, "denied");
+        this.dispatcher.approval.settlePendingFor(runId, "denied");
         // 先持久后收口（QA 中检）；持久失败就地降级存储码，绝不让用户看到成功却未存、绝不外抛。
         this.persistAndFinish(runId, session, outcome.status, outcome.reason, outcome.text, outcome.stopReason);
       })
       .catch(() => {
         // 兜底：引擎内部已分类错误，走到这里说明有未预期异常，仍必须给出唯一终态。
         // 引擎拒绝走原码（不是存储故障），journal 写失败不得变成 unhandled rejection。
-        this.dispatcher.settlePendingFor(runId, "denied");
+        this.dispatcher.approval.settlePendingFor(runId, "denied");
         // 已取消不改判：cancel 后引擎拒绝的 run，journal 已记 cancelled，不再覆写。
         if (this.status(runId) === "cancelled") return;
         try {
@@ -350,7 +351,7 @@ export class VshRuntime extends Service {
       // 只剩 authorization_required），再作废这次攒下的批准，最后才封终态。反过来的话，
       // 终态叙述的同步回调会看到 pending 仍在、decide() 仍返回 true，而 since() 里
       // 根本找不到 authorization_decided。已经被批准过的请求不在 pending 里，不会被改记。
-      this.dispatcher.settlePendingFor(runId, "denied");
+      this.dispatcher.approval.settlePendingFor(runId, "denied");
       // 取消之后这次任务攒下的批准全部作废：迟到到达的执行请求不能再兑现。
       // 只作废、不删记录，也不提前清事件去重集合：在途的判定还要靠它去重，都留到 run 的 finally 释放。
       this.auth.revokeAll(runId);
@@ -374,20 +375,28 @@ export class VshRuntime extends Service {
   }
 
   // ---- 授权 ----
+  setApprovalPolicy(sessionId: SessionId, mode: ApprovalMode): void {
+    this.dispatcher.approval.setPolicy(sessionId, mode);
+  }
+
+  registerApprovalRule(rule: ApprovalRule): () => void {
+    return this.dispatcher.approval.register(rule);
+  }
+
 
   /**
    * WebUI 提交决定。只有仍在等待的决定有效：请求不存在、已被决定、或在 policy 侧已过期，
    * 都返回 false，并把等待方按 expired 收口（绝不落到执行）。
    */
   decide(requestId: string, decision: Extract<AuthorizationDecision, "approved" | "denied">): boolean {
-    return this.dispatcher.decide(requestId, decision);
+    return this.dispatcher.approval.decide(requestId, decision);
   }
   /**
    * 按 run 列出待授权请求。HTTP 侧的 pending 属于某个 run 的快照，
    * 跨 run 混在一起会让 WebUI 把 A 的批准点到 B 头上。
    */
   pendingAuthorizations(runId: RunId): AuthorizationRequest[] {
-    return this.dispatcher.pendingAuthorizations(runId);
+    return this.dispatcher.approval.pendingAuthorizations(runId);
   }
 
   /**
@@ -395,7 +404,7 @@ export class VshRuntime extends Service {
    * 内容取自引擎随申请递来的 args，仅随 GET 预览响应返回，绝不写入事件、日志或快照。
    */
   authorizationPreview(requestId: string): string | null {
-    return this.dispatcher.authorizationPreview(requestId);
+    return this.dispatcher.approval.authorizationPreview(requestId);
   }
 
   dispose(): void {
@@ -408,7 +417,7 @@ export class VshRuntime extends Service {
     // decide() 仍返回 true，而叙述里根本没有 authorization_decided。
     for (const record of this.runs.list()) {
       if (record.terminal) continue;
-      this.dispatcher.settlePendingFor(record.runId, "denied");
+      this.dispatcher.approval.settlePendingFor(record.runId, "denied");
       this.auth.revokeAll(record.runId);
     }
     // 未收尾的 run 必须先标中断：close 会在占位后派发 abort，在途的模型流与工具这才被拆掉，
@@ -425,7 +434,7 @@ export class VshRuntime extends Service {
     }
     this.active.clear();
     // 兜底：所属 run 已终态却还挂着的等待（边角情况）一并按拒绝拆掉，不留 120s 定时器在进程里。
-    this.dispatcher.settleAll("denied");
+    this.dispatcher.approval.settleAll("denied");
     // 订阅表也在此刻清空：宿主退出后不该再有能回调的监听。
     this.runs.clearObservers();
   }
@@ -473,6 +482,7 @@ export class VshRuntime extends Service {
         gatewayFailure = code;
       }),
       model: this.gateway.buildModel(connectionId),
+      transformContext,
       validateRawArgs: (tool, raw) => this.dispatcher.validateRawArgs(tool, raw),
       toolDescriptors: () => this.dispatcher.descriptors(),
       prepareAuthorization: (r, id, tool, args) => this.dispatcher.prepareCall(r, id, tool, args, signal),
@@ -481,7 +491,7 @@ export class VshRuntime extends Service {
       status: (status) => this.changeStatus(runId, status),
       // 引擎递来的就是 policy 生成的真实请求 id（engine-pi 回写 request.id），这里原样入账，绝不拼造。
       settleAuthorization: (r, requestId, decision) => {
-        this.dispatcher.settle(r, requestId, decision);
+        this.dispatcher.approval.settle(r, requestId, decision);
       },
     };
   }

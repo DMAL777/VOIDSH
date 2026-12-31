@@ -13,6 +13,9 @@ import type {
   RunId,
 } from "@voidsh/contracts";
 
+export { ApprovalService } from "./approval.ts";
+export type { ApprovalRule, ApprovalMode, Action } from "./approval.ts";
+
 export interface Grant {
   request: AuthorizationRequest;
   decidedAt: string;
@@ -80,6 +83,10 @@ export class AuthorizationBroker {
   /** (runId, callId) → 该次调用的请求 id。跨 run 的同名 callId 因此互不影响。 */
   private readonly slots = new Map<string, RequestId>();
   private requestSeq = 0;
+
+  hasSlot(runId: RunId, callId: CallId): boolean {
+    return this.slots.has(slotKey(runId, callId));
+  }
 
   constructor(options: BrokerOptions = {}) {
     this.ttlMs = options.ttlMs ?? 120_000;
@@ -259,3 +266,5 @@ export class AuthorizationBroker {
     return n;
   }
 }
+
+export { FileGuardError, FilePolicy } from "./paths.ts";

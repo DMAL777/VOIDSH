@@ -1,13 +1,7 @@
 /**
  * 受限文件服务（apps/host 侧：规划 §2 规定 core 不直接调 fs，文件系统能力只在这里落地）。
  *
- * 权限模型：
- * - 只暴露白名单根；根之外一律 VSH_E_FS_OUT_OF_ROOTS；
- * - 不跟随 symlink 出根：对已存在的最近祖先做 realpath，再对目标本身 lstat；
- * - file.read 免人工批准；两个写能力必须逐次批准（由 ToolDispatcher 与 policy 完成）；
- * - 凭据类文件名无论是否在根内都拒绝读写（纵深防御，规划要求不读凭据）。判定按【路径段】做，
- *   段名先剥掉 Windows 的流别名（name:$DATA）与尾随的点/空格，再做大小写归一；
- *   把 .ssh、.npmrc 之类当目录用时，里面的文件同样拒。
+ * 工作区内默认免批读取；外部目标仅在本次批准后访问，不扩展全局根。
  *
  * 写入语义（B2 加固，逐条对应工单）：
  * - file.read：先 open + 句柄 stat 判类型与大小，再【有界读】（只读上限 +1 字节）。
@@ -15,7 +9,7 @@
  * - file.write.new：内容先落到独占暂存名（"wx"），再用 link(temp, abs) 发布。link 在目标已存在时
  *   必然 EEXIST，因此「不覆盖」由内核保证，不给先查再写留窗口；取消或失败只清【自己建的】暂存，
  *   绝不 unlink 目标路径。文件系统不支持硬链接时按失败收口，不回落到会覆盖的 rename。
- * - file.write.overwrite：只作用于【已存在】的文件（目标不存在 → VSH_E_FS_VERSION_CONFLICT，
+ * - file.edit：只作用于【已存在】的文件（目标不存在 → VSH_E_FS_VERSION_CONFLICT，
  *   不会退化成新建）。替换前先做可恢复副本：副本用 copyFile + COPYFILE_EXCL（不把原文件整读进内存，
  *   副本名独占唯一，撞名换名）；副本写失败就不提交替换。提交前【重新按路径 lstat】，与起点比对
  *   dev / ino / mtimeMs / ctimeMs / size，任一项变了就拒（VSH_E_FS_VERSION_CONFLICT）：
@@ -30,11 +24,11 @@
  * 压到一次系统调用之间，而不是数学上的不可能。
  */
 import { constants, copyFile, link, lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
-import { stripTypeScriptTypes } from "node:module";
 import type { Stats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import type { ToolDispatcher } from "@voidsh/core";
+import { FileGuardError, FilePolicy } from "@voidsh/policy";
 import type { AuthorizationRequest, CallId, RunId, ToolDescriptor, VshErrorCode } from "@voidsh/contracts";
 import { DirectorySourceError, ScanCancelled, isUtf8Bytes, pathSkipKind, scanList, scanSearch, splitLinesKeepEndings, withinDir } from "./file-scan.ts";
 import type { SkipCounts } from "./file-scan.ts";
@@ -42,6 +36,7 @@ import type { SkipCounts } from "./file-scan.ts";
 export interface FileToolConfig {
   /** 允许访问的目录绝对路径。M0 默认只有 workspace 内的一个 scratch 目录。 */
   roots: string[];
+  protectedDirs?: string[];
   /** 覆盖写之前的可恢复副本目录（在 roots 之外，避免被自己读到）。 */
   backupDir: string;
   /** 单次读取上限，防止把整篇正文塞进事件与上下文。 */
@@ -53,21 +48,6 @@ export interface FileToolConfig {
   requireApprovalSnapshots?: boolean;
 }
 
-/** 段名本身就是凭据（文件或目录都算）：.env、.env.local、.npmrc、.ssh/ 一类。 */
-const CREDENTIAL_NAMES: readonly RegExp[] = [
-  /^\.env([.-].*)?$/,
-  /^\.npmrc$/,
-  /^\.gitconfig$/,
-  /^\.fishtalk$/,
-  /^\.ssh$/,
-  /^\.aws$/,
-];
-
-/** 段名以凭据类后缀结尾：*.pem、*.p12、*.key。 */
-const CREDENTIAL_SUFFIXES: readonly RegExp[] = [/\.(?:pem|p12|key)$/];
-
-/** 段名里含独立凭据词（前边界是段首或下划线，后边界是分隔标点或段尾），避免误伤 keynote 这类词。 */
-const CREDENTIAL_WORDS: readonly RegExp[] = [/(?:^|_)(?:api[_-]?key|access[_-]?token|password|secret)(?:[._ -]|$)/];
 
 export interface FileChangeNotice {
   runId: RunId;
@@ -118,27 +98,37 @@ const DIGEST_RESERVED = "\u0000reserved";
 export class FileTools {
   register(dispatcher: ToolDispatcher, readOnly = false): void {
     dispatcher.onRelease((id) => this.discardApprovalVersions(id));
-    for (const descriptor of this.descriptors()) {
+    for (const descriptor of this.definitions()) {
       const name = descriptor.name;
       if (readOnly && name !== "file.read") continue;
-      const overwrite = name === "file.edit" || name === "file.write.overwrite";
+      const editing = name === "file.edit";
       dispatcher.register({
         ...descriptor,
         resolveTarget: this.resolveTarget,
+        isExternal: target => !this.policy.root(target),
+        validate: args => {
+          const reason = descriptor.validate(args);
+          if (reason) return reason;
+          try { this.resolveTarget(args); }
+          catch (error) { return error instanceof FileGuardError ? error.message : "请提供有效的本机路径"; }
+          return undefined;
+        },
         execute: (args, ctx) => this.execute(name, args, ctx),
-        ...(overwrite ? { beforeApproval: async ({ runId, callId, signal }, args) => {
-          await this.captureApprovalVersion(runId, callId, args);
+        ...(editing ? { beforeApproval: async ({ runId, callId, signal }, args) => {
+          if (this.policy.root(this.resolveTarget(args))) await this.captureApprovalVersion(runId, callId, args);
           if (signal.aborted) this.discardApprovalVersions(runId);
         } } : {}),
         preview: (request, args) => {
-          const version = overwrite ? this.peekApprovalVersion(request.runId, request.callId) : undefined;
-          return buildAuthorizationPreview(request, args, version && approvalVersionSummary(version));
+          const version = editing ? this.peekApprovalVersion(request.runId, request.callId) : undefined;
+          const preview = buildAuthorizationPreview(request, args, version && approvalVersionSummary(version));
+          return this.policy.root(this.resolveTarget(args)) ? preview : `【工作区外 · 仅本次】结果可能发送给当前模型。\n${preview}`;
         },
       });
     }
   }
 
   private readonly roots: string[];
+  private readonly policy: FilePolicy;
   private readonly maxReadBytes: number;
 
   private readonly config: FileToolConfig;
@@ -150,6 +140,7 @@ export class FileTools {
     this.config = config;
     this.onFileChange = onFileChange;
     this.roots = config.roots.map((root) => path.resolve(root));
+    this.policy = new FilePolicy(this.roots, [config.backupDir, ...config.protectedDirs ?? []].map(dir => path.resolve(dir)));
     this.maxReadBytes = config.maxReadBytes ?? 64 * 1024;
     this.requireApprovalSnapshots = config.requireApprovalSnapshots ?? false;
   }
@@ -179,7 +170,7 @@ export class FileTools {
    * 不可读记录原因，供预览展示与执行拒绝。同一 (runId, callId) 的重复抓取复用第一次快照
    * （与 dispatcher 对重复申请复用首条请求的语义一致）。条目达上限淘汰最旧：被拒/过期调用不会堆积。
    */
-  async captureApprovalVersion(runId: RunId, callId: CallId, args: Record<string, unknown>): Promise<ApprovalVersion> {
+  async captureApprovalVersion(runId: RunId, callId: CallId, args: Record<string, unknown>, approvedTarget?: string): Promise<ApprovalVersion> {
     const key = `${runId}\u0000${callId}`;
     const cached = this.approvalVersions.get(key);
     if (cached !== undefined) return cached;
@@ -192,7 +183,7 @@ export class FileTools {
       if (typeof rawPath !== "string") {
         return this.storeApprovalVersion(key, { state: "unreadable", reason: "path 缺失或非字符串" });
       }
-      const abs = await this.guarded(rawPath);
+      const abs = await this.guarded(rawPath, approvedTarget);
       // P061：本 run 是否记录过该目标的成功读取摘要——记录过则在下面用本次快照自己算出的
       // digest 与之比对（不另开一次读取，避免两次打开之间的漂移窗口）；未读过沿用现有规则。
       const recorded = this.readDigests.get(runId)?.get(abs);
@@ -429,23 +420,42 @@ export class FileTools {
     }
   }
 
-  descriptors(): ToolDescriptor[] {
-    const pathParam = { type: "string", description: "目标路径（相对路径按允许根解析，'.' 为根）" };
-    const contentParam = { type: "string", description: "文本内容" };
-    const offsetParam = { type: "integer", description: "起始行号（1 起始，含该行；缺省为 1）" };
-    const limitParam = { type: "integer", description: "最多读取的行数（正整数；缺省读到文件结尾）" };
-    const queryParam = { type: "string", description: "要查找的字面文本（大小写不敏感，按行匹配，仅单行；缺失/非字符串/空/NUL/孤立代理项拒绝）" };
-    const schema = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false });
+  private definitions() {
+    const path = { type: "string", description: "工作区相对路径或本机绝对路径" };
+    const text = { type: "string" };
+    const line = { type: "integer", minimum: 1 };
+    const define = (name: string, capability: ToolDescriptor["capability"], description: string,
+      required: Record<string, { type: string }>, optional: Record<string, { type: string }> = {}) => {
+      const properties = { path, ...required, ...optional };
+      const keys = ["path", ...Object.keys(required)];
+      return {
+        name, capability, description,
+        parameters: { type: "object", properties, required: keys, additionalProperties: false },
+        validate(args: Record<string, unknown>) {
+          for (const key of keys) {
+            if (!Object.hasOwn(args, key) || typeof args[key] !== "string") return key + " 必填且必须是字符串";
+          }
+          for (const [key, value] of Object.entries(args)) {
+            if (!Object.hasOwn(properties, key)) return name + " 不接受参数 " + key;
+            const spec = optional[key];
+            if (spec?.type === "integer" && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)) return key + " 必须是正安全整数（从 1 开始）";
+            if (spec?.type === "boolean" && typeof value !== "boolean") return key + " 必须是布尔值";
+          }
+          return undefined;
+        },
+      };
+    };
     return [
-      { name: "file.read", description: "读取允许根内的文本文件（可选 offset/limit 按行取页，页内保留原文与换行；不带参数返回全文；分页期间文件被外部改动会报版本冲突，须不带分页参数重读全文后再操作）", parameters: schema({ path: pathParam, content: contentParam, offset: offsetParam, limit: limitParam }, ["path"]), capability: "file.read" },
-      { name: "file.write.new", description: "创建新文本文件，目标已存在则失败；最终文件须在回读上限内", parameters: schema({ path: pathParam, content: contentParam }, ["path", "content"]), capability: "file.write.new" },
-      { name: "file.write.overwrite", description: "覆盖已有文本文件，覆盖前保留可恢复副本；最终文件须在回读上限内", parameters: schema({ path: pathParam, content: contentParam }, ["path", "content"]), capability: "file.write.overwrite" },
-      { name: "file.list", description: "单层列出允许根内目录（相对路径；隐藏项、node_modules、符号链接、备份与凭据类默认跳过）", parameters: schema({ path: pathParam }, ["path"]), capability: "file.read" },
-      { name: "file.search", description: "在允许根内按字面文本搜索（大小写不敏感，相对路径:行号:片段）：path 为目录时递归，为单个普通文件时只搜该文件；query 仅支持单行（含 CR/LF 拒绝，跨行内容先搜一行再用 file.read offset/limit 核实）；限深度与扫描量，跳过规则同 file.list；结果不完整时不能断言项目无匹配；超出深度时用 file.list 定位子目录，再缩小 path 重搜；locate=true 为显式单文件按需定位（path 必须是单个普通文件，超过默认跳过限额的大文件也可定位）：只返回匹配行号、必要截断提示与 file.read 分页参数，不回显行内容，不递归扩大扫描", parameters: schema({ path: pathParam, query: queryParam, locate: { type: "boolean", description: "显式单文件按需定位模式：只回匹配行号与分页参数，不回显内容，不放宽默认限额" } }, ["path", "query"]), capability: "file.read" },
-      // file.edit 不暴露 content：新内容只能由 oldText→newText 的字面替换产生，杜绝借编辑口注入任意正文。
-      { name: "file.edit", description: "对已有文本文件做精确字面替换（oldText 必须在文件中恰好出现一次，替换按原文逐字进行、保留原始换行与缩进；命中多处时按提示用 file.read offset/limit 重读并扩展上下文至唯一，再次编辑需重新批准，不得改用覆盖绕过；文件带文件头 BOM 时 oldText/newText 不要带 BOM，oldText 以 BOM 开头且与文件开头相同会被拒绝并要求用 file.read offset=1 核实；覆盖前保留可恢复副本；最终文件须在回读上限内）", parameters: schema({ path: pathParam, oldText: { type: "string", description: "要被替换的原文（字面、大小写敏感；须在文件中恰好出现一次，逐字保留原始换行与缩进；命中多处时按提示重读并扩展上下文至唯一，不得改用覆盖绕过）" }, newText: { type: "string", description: "替换后的新文（允许为空串＝删除）" } }, ["path", "oldText", "newText"]), capability: "file.write.overwrite" },
-      { name: "file.check", description: "语法检查（支持 .ts/.mts/.cts 走 TypeScript 剥离解析、.json 走 JSON.parse，tsconfig/jsconfig 类文件另附「严格 JSON 不代表配置有效」说明；排除 TypeScript 声明文件 .d.ts/.d.mts/.d.cts；同 run 内文件自上读取后变化会报版本冲突，须重读全文后再检查；检查通过或出语法诊断时记录读取基线，与分页读取共享每 run 额度，满则拒绝；只验语法、不执行代码、不查类型；JSON 末尾错误如附 file.read offset/limit，按提示重读实际末行；分隔符/闭合符错误跨行时附前后两行的 file.read 核对指引，修改后复查；长文件 Expression expected 语法错误附经校验的单行核对提示）", parameters: schema({ path: pathParam }, ["path"]), capability: "file.read" },
+      define("file.read", "file.read", "读取文本文件。可用 offset 指定起始行（从 1 开始），limit 指定行数。", {}, { offset: line, limit: line }),
+      define("file.list", "file.read", "列出目录下一层的文件和子目录，工作区根目录用 .。", {}),
+      define("file.search", "file.read", "在文件或目录中搜索单行文本 query，忽略大小写。单文件可用 locate 只定位行号。", { query: text }, { locate: { type: "boolean" } }),
+      define("file.edit", "file.write.overwrite", "把唯一匹配的原文 oldText 替换成 newText，保留原文换行和缩进。空串表示删除。", { oldText: text, newText: text }),
+      define("file.write.new", "file.write.new", "用 content 新建文本文件，不覆盖已有文件。", { content: text }),
     ];
+  }
+
+  descriptors(): ToolDescriptor[] {
+    return this.definitions().map(({ validate, ...descriptor }) => descriptor);
   }
 
   /** 授权摘要用的目标解析器：与执行时同一口径，否则参数摘要会漂移。 */
@@ -468,7 +478,7 @@ export class FileTools {
     name: string,
     args: Record<string, unknown>,
     // signal 由 ToolDispatcher 透传（core/tools.ts 已经带上），取消必须在提交之前起效。
-    ctx: { runId: RunId; callId: CallId; signal?: AbortSignal },
+    ctx: { runId: RunId; callId: CallId; signal?: AbortSignal; approvedTarget?: string },
   ): Promise<{ ok: boolean; content: string; summary?: string; errorCode?: VshErrorCode }> {
     const fail = (code: VshErrorCode, message: string) => ({ ok: false as const, content: message, summary: message, errorCode: code });
     const cancelled = () => ctx.signal?.aborted === true;
@@ -478,7 +488,7 @@ export class FileTools {
     if (this.requireApprovalSnapshots && !this.digestEpochs.has(ctx.runId)) {
       this.digestEpochs.set(ctx.runId, {});
     }
-    // task-15：第一个 await 前把代次保存到局部常量——read/check/locate/写预占全部分支沿用这份入口
+    // task-15：第一个 await 前把代次保存到局部常量——read/locate/写预占全部分支沿用这份入口
     // 快照，不在各分支重新捕获；终态清理不重建表、不触碰新代次。
     const runEpoch = this.requireApprovalSnapshots ? this.digestEpochs.get(ctx.runId) : undefined;
     // P069：path 一次取入局部（await 前取值，此后只复用 rawPath）、必须是自有字符串——
@@ -492,7 +502,11 @@ export class FileTools {
       const rp: unknown = Object.hasOwn(args, "path") ? args.path : undefined;
       if (typeof rp !== "string") throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "path 缺失或非字符串");
       rawPath = rp;
-      abs = await this.guarded(rp);
+      abs = await this.guarded(rp, ctx.approvedTarget);
+      if (ctx.approvedTarget && name === "file.edit" && !cancelled()) {
+        await this.captureApprovalVersion(ctx.runId, ctx.callId, args, ctx.approvedTarget);
+        if (cancelled()) this.discardApprovalVersions(ctx.runId);
+      }
     } catch (error) {
       // P059：只有 FileGuardError 的文案是自有固定中文；其他任何错误一律固定兜底，
       // 不透传原生 message（可能含绝对路径）。错误码语义不变。
@@ -679,7 +693,7 @@ export class FileTools {
                 // 文本当成功返回全文/分页；现按版本冲突拒绝，固定安全提示重读。
                 outcome = { kind: "fail", code: "VSH_E_FS_VERSION_CONFLICT", message: "文件在读取期间长度发生变动，请重新读取后再试" };
               } else {
-                // P062：全段 NUL（二进制）与非法 UTF-8 都在读取处明确拒绝——search/edit/check 同一口径，
+                // P062：全段 NUL（二进制）与非法 UTF-8 都在读取处明确拒绝——search/edit 同一口径，
                 // NUL 检查在分页切片之前，页外含 NUL 同样拒绝；绝不静默替换成 U+FFFD。
                 const bytes = buffer.subarray(0, total);
                 if (bytes.includes(0)) {
@@ -872,12 +886,8 @@ export class FileTools {
             if (!bound) this.releaseDigestSlot(ctx.runId, abs, ctx.callId, slot.epoch);
           }
         }
-        // edit 与 overwrite 共享同一条完整写入路径：edit 先把 oldText→newText 的唯一
-        // 字面替换算成 content，再落入同一个 before→备份→暂存→提交前复核→rename 流程。
-        // 禁止递归 execute（那会在两次 execute 之间再开一个外部修改窗口）。
-        case "file.edit":
-        case "file.write.overwrite": {
-          const isEdit = name === "file.edit";
+        // 唯一替换后备份原文件，提交前复核版本。
+        case "file.edit": {
           if (cancelled()) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消，未覆盖");
           // 起点身份取【路径】的 lstat，不取句柄的 stat：句柄锁的是旧 inode，
           // 目标在暂存期间被换成另一个文件（或就地改写）时，旧句柄看不出来。
@@ -886,12 +896,12 @@ export class FileTools {
             before = await lstat(abs);
           } catch (error) {
             if (isErrno(error, "ENOENT")) {
-              return fail("VSH_E_FS_VERSION_CONFLICT", isEdit ? "目标不存在：file.edit 只作用于已存在的文件，新建请用 file.write.new" : "覆盖写只作用于已存在的文件：目标不存在，请改用新建");
+              return fail("VSH_E_FS_VERSION_CONFLICT", "目标不存在：file.edit 只作用于已存在的文件，新建请用 file.write.new");
             }
             throw error;
           }
           if (!before.isFile()) {
-            return fail("VSH_E_TOOL_FAILED", `目标不是普通文件（目录或设备），拒绝${isEdit ? "编辑" : "覆盖"}`);
+            return fail("VSH_E_TOOL_FAILED", `目标不是普通文件（目录或设备），拒绝编辑`);
           }
           // P055：批准版本绑定校验——原复核链入口。批准后目标被外部改动（哪怕 oldText 仍唯一命中）
           // 立即拒绝，绝不静默覆盖。requireApprovalSnapshots=true（宿主）时快照缺失即拒（fail-closed）；
@@ -923,7 +933,7 @@ export class FileTools {
             }
           }
           let content: string;
-          if (isEdit) {
+          {
             // content 明确拒绝：新内容只能来自 oldText→newText 的字面替换，杜绝借编辑口注入任意正文。
             if (Object.hasOwn(args, "content")) return fail("VSH_E_TOOL_FAILED", "file.edit 不接受 content 参数：新内容只能来自 oldText→newText 替换");
             // P080：只取自有字段且各读一次——原直访会让原型链继承的 oldText/newText
@@ -1008,21 +1018,7 @@ export class FileTools {
               return fail("VSH_E_TOOL_FAILED", `oldText 命中多处（含重叠），未做修改：前两处位于第 ${l1}、${l2} 行；请扩展上下文使其唯一，按命中分别读取：file.read offset=${l1} limit=${endOf1 - l1 + 1}，file.read offset=${l2} limit=${endOf2 - l2 + 1}（重试需重新批准）`);
             }
             content = `${read.hasBom ? "\uFEFF" : ""}${read.text.replace(oldText as string, () => newText as string)}`;
-          } else {
-            // P068：覆盖写同样要求 content 显式在场且为字符串（与新建同口径，不强转）——
-            // 缺失/继承/非字符串不得当空串清空目标。校验位于建备份之前，失败零写副作用；
-            // 版本快照消费与权限顺序保持原状。
-            // P080：自有字段仅读一次入局部（与新建同口径）——校验与落盘共用同一值。
-            const rawContent = Object.hasOwn(args, "content") ? args.content : undefined;
-            if (typeof rawContent !== "string") {
-              return fail("VSH_E_TOOL_FAILED", "content 必填且必须是字符串（显式空串合法）：缺失、继承或非字符串一律拒绝");
-            }
-            content = rawContent;
-            // P062：覆盖写的 content 同样拒绝 NUL 与孤立代理项（edit 分支的 oldText/newText 已在参数校验处拒绝）。
-            if (content.includes("\u0000")) return fail("VSH_E_TOOL_FAILED", "content 不得含 NUL 字符");
-            if (hasLoneSurrogate(content)) {
-              return fail("VSH_E_TOOL_FAILED", "content 含孤立代理项（未配对的字符或 emoji 半体），拒绝写入：不做静默替换、不拆半");
-            }
+
           }
           // P108：最终内容（含 BOM 与换行）UTF-8 字节超回读上限即拒、恰满放行——置于建备份前，拒绝零副作用；审批快照/取消/原校验优先级不变。
           const finalBytes = Buffer.byteLength(content);
@@ -1084,7 +1080,7 @@ export class FileTools {
             return this.notifyAfterCommit(
               { runId: ctx.runId, callId: ctx.callId, kind: "replaced", target: abs, bytes: Buffer.byteLength(content), recoverable: true },
               `已写入 ${abs}`,
-              `${isEdit ? "编辑" : "覆盖"} ${path.basename(abs)}（副本已保留）`,
+              `编辑 ${path.basename(abs)}（副本已保留）`,
             );
           } finally {
             // task-4：提交前全部失败出口（含 createBackup 抛错/同步异常）统一释放预占；
@@ -1106,7 +1102,7 @@ export class FileTools {
           if (gate !== null) return fail(gate.errorCode, gate.message);
           let res;
           try {
-            res = await scanList(abs, { guard: (entry) => this.guarded(entry), signal: ctx.signal, limits: { maxFileBytes: this.maxReadBytes }, backupDir: this.config.backupDir });
+            res = await scanList(abs, { guard: (entry) => this.guarded(entry, ctx.approvedTarget), signal: ctx.signal, limits: { maxFileBytes: this.maxReadBytes }, backupDir: this.config.backupDir });
           } catch (error) {
             // P105：取消优先；根目录打开/首条前失败 → 固定目录错误（无原文、不假报空）；其余照旧上抛。
             if (cancelled() || error instanceof ScanCancelled) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消");
@@ -1155,7 +1151,7 @@ export class FileTools {
           // 不再用大小写敏感的 roots.find——否则 relRoot 为空会连累祖先检查。
           let rootOf: string;
           try {
-            rootOf = this.matchingRoot(abs);
+            rootOf = this.policy.root(abs) ?? path.dirname(abs);
           } catch {
             return fail("VSH_E_FS_OUT_OF_ROOTS", "路径不在允许根内");
           }
@@ -1326,7 +1322,7 @@ export class FileTools {
           }
           let res;
           try {
-            res = await scanSearch(abs, query, { guard: (entry) => this.guarded(entry), signal: ctx.signal, limits: { maxFileBytes: this.maxReadBytes }, backupDir: this.config.backupDir, single });
+            res = await scanSearch(abs, query, { guard: (entry) => this.guarded(entry, ctx.approvedTarget), signal: ctx.signal, limits: { maxFileBytes: this.maxReadBytes }, backupDir: this.config.backupDir, single });
           } catch (error) {
             // P105：取消优先；根目录打开/首条前失败 → 固定目录错误（无原文、不假报空）；其余照旧上抛。
             if (cancelled() || error instanceof ScanCancelled) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消");
@@ -1367,83 +1363,6 @@ export class FileTools {
           const tail = res.dirFailed || res.truncated || partial || clipped.shown < hitLines.length ? `；已展示 ${clipped.shown} 条，结果不完整` : "";
           return { ok: true, content: clipped.content, summary: `搜索 ${path.basename(abs)}（${res.hits.length} 条匹配 / 扫描 ${res.scannedFiles} 个文件）${tail}` };
         }
-        case "file.check": {
-          if (cancelled()) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消");
-          const ext = path.extname(abs).toLowerCase();
-          // 只做这两类纯解析；其余扩展名一律不验——尤其不能把 TS 语法当 JS 验（没有安全的 JS 解析出口，也不引入依赖）。
-          if (ext !== ".ts" && ext !== ".mts" && ext !== ".cts" && ext !== ".json") {
-            return fail("VSH_E_TOOL_FAILED", "file.check 目前只支持 .ts/.mts/.cts（TypeScript 语法剥离）与 .json（JSON.parse）");
-          }
-          let info;
-          try {
-            info = await lstat(abs);
-          } catch {
-            return fail("VSH_E_TOOL_FAILED", "路径不存在");
-          }
-          if (!info.isFile()) return fail("VSH_E_TOOL_FAILED", "目标不是普通文件（目录或设备），拒绝检查");
-          // 有界读取与 file.edit 共用同一方法（句柄身份对比 lstat 快照、上限+1 字节、全段 NUL 拒、BOM 手动剥离）。
-          const epochAtCheck = runEpoch; // task-15：沿用入口代次快照（task-6 F10：检查基线迟到不污染）
-          const read = await this.readTextBounded(abs, info, "检查", cancelled);
-          // P087：调用点 await 之后取消优先于失败映射。
-          if (cancelled()) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消");
-          if (!read.ok) return fail(read.code, read.message);
-          // P112：声明文件（.d.ts/.d.mts/.d.cts）只有类型声明，transform 会当普通源码误判；固定文案拒绝，不进 transform。
-          if (/\.d\.(ts|mts|cts)$/i.test(abs)) {
-            return fail("VSH_E_TOOL_FAILED", "当前检查器不支持 TypeScript 声明文件，无法判定语法是否正确，不要据此改写文件");
-          }
-          // P127：同 run 同 abs 已有读取摘要时，解析前复核原字节（hasBom 补回 BOM + text 重编码）——
-          // 读取后外部换版则旧判定失效；不同报版本冲突，不返正文、不刷新或新增摘要。
-          // 未读过照常直接检查；自身写入后的摘要刷新与原权限不受影响。
-          if (ctx.runId) {
-            const recorded = this.readDigests.get(ctx.runId)?.get(abs);
-            if (recorded !== undefined) {
-              const original = read.hasBom ? `\uFEFF${read.text}` : read.text;
-              if (createHash("sha256").update(Buffer.from(original, "utf8")).digest("hex") !== recorded) {
-                return fail("VSH_E_FS_VERSION_CONFLICT", "文件自上次读取后已变化，请不带 offset 和 limit 重新读取全文后再检查");
-              }
-            }
-          }
-          // P128：检查基线——开启快照且同 run 同 abs 无摘要时，以含 BOM 原字节调用同步 recordReadDigest；
-          // 仅在检查成功或确实 SyntaxError 生成诊断前记录（非 SyntaxError 检查器故障不新增摘要）。
-          // 额度与 read 共享：满则返 false→失败无诊断、不淘汰；已有摘要不覆盖；声明文件/冲突等拒绝不占；
-          // 非快照模式维持现状（recordReadDigest 内部亦短路）。
-          const recordBaseline = (): boolean => {
-            if (!this.requireApprovalSnapshots || !ctx.runId) return true;
-            if (this.readDigests.get(ctx.runId)?.has(abs)) return true;
-            const bytes = Buffer.from(read.hasBom ? `\uFEFF${read.text}` : read.text, "utf8");
-            return this.recordReadDigest(ctx.runId, abs, bytes, epochAtCheck);
-          };
-          if (ext === ".json") {
-            // task-6 G03：tsconfig/jsconfig 类文件允许行注释等扩展——严格 JSON 通过不代表配置有效，
-            // JSON 报错也不代表配置无效；只附固定说明，不放宽普通 JSON 的解析。
-            const configNote = /^(tsconfig|jsconfig).*\.json$/i.test(path.basename(abs))
-              ? "该文件属 tsconfig/jsconfig 类配置，允许行注释等扩展；严格 JSON 结果不代表配置有效，勿据此改写"
-              : "";
-            try {
-              JSON.parse(read.text);
-            } catch (error) {
-              // P124：仅 SyntaxError 走原 syntaxDiag；其他故障（如 RangeError）固定文案，不改写文件。
-              if (!(error instanceof SyntaxError)) return fail("VSH_E_TOOL_FAILED", "JSON 检查器异常，无法判定语法，不要据此改写文件"); // P128：检查器故障不占基线
-              if (!recordBaseline()) return fail("VSH_E_TOOL_FAILED", READ_DIGEST_QUOTA_MESSAGE); // P128：满则失败无诊断
-              const msg = syntaxDiag("JSON 语法错误", error, read.text);
-              return fail("VSH_E_TOOL_FAILED", configNote === "" ? msg : `${msg}；${configNote}`);
-            }
-            if (!recordBaseline()) return fail("VSH_E_TOOL_FAILED", READ_DIGEST_QUOTA_MESSAGE); // P128：成功也建立基线
-            return { ok: true, content: `${path.basename(abs)}：JSON 语法有效。注意：只验语法，不代表结构符合任何约定。${configNote}`, summary: `检查 ${path.basename(abs)}（JSON 语法通过）` };
-          }
-          // transform 模式做纯剥离/转译，不执行被检代码、不解析依赖。
-          try {
-            stripTypeScriptTypes(read.text, { mode: "transform" });
-          } catch (error) {
-            // P124：仅 SyntaxError 走原 syntaxDiag；其他故障（如 RangeError）固定文案，不改写文件。
-            // P125：白名单 Expression expected 且严格校验通过时，追加固定单行核对提示（不回显栈/列号）。
-            if (!(error instanceof SyntaxError)) return fail("VSH_E_TOOL_FAILED", "TypeScript 检查器异常，无法判定语法，不要据此改写文件"); // P128：检查器故障不占基线
-            if (!recordBaseline()) return fail("VSH_E_TOOL_FAILED", READ_DIGEST_QUOTA_MESSAGE); // P128：满则失败无诊断
-            return fail("VSH_E_TOOL_FAILED", syntaxDiag("TypeScript 语法错误", error) + (tsSyntaxLineHint(error, read.text) ?? ""));
-          }
-          if (!recordBaseline()) return fail("VSH_E_TOOL_FAILED", READ_DIGEST_QUOTA_MESSAGE); // P128：成功也建立基线
-          return { ok: true, content: `${path.basename(abs)}：TypeScript 语法检查通过。注意：只验语法（类型剥离解析），不查类型、不解析依赖、不执行代码。`, summary: `检查 ${path.basename(abs)}（TS 语法通过）` };
-        }
         default:
           return fail("VSH_E_TOOL_UNKNOWN", "未注册的文件工具");
       }
@@ -1458,7 +1377,7 @@ export class FileTools {
   }
 
   /**
-   * 有界读文本（file.edit 与 file.check 共用）：调用方先按【路径】lstat 得 before，
+   * 有界读文本（file.edit）：调用方先按【路径】lstat 得 before，
    * 这里开句柄后先比对身份（lstat→open 之间被换掉/改写就拒），再上限+1 字节抓增长；
    * 全段 NUL 即拒二进制；严格 UTF-8 校验（isUtf8Bytes）、非法 UTF-8 拒；BOM 只手动剥第一个，
    * 后续 BOM 用 Buffer.toString 解码原样保留（P062，编辑逐字节保真）。verb 只用于失败文案。
@@ -1580,30 +1499,27 @@ export class FileTools {
 
   private absolute(raw: string): string {
     if (!raw) throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "路径为空");
-    const abs = path.isAbsolute(raw) ? path.normalize(raw) : path.join(this.roots[0]!, path.normalize(raw));
-    assertNoWindowsAlias(abs);
-    this.assertNotCredential(abs);
+    const abs = path.resolve(this.roots[0]!, raw);
+    this.policy.assertSafe(abs);
     return abs;
   }
 
-  private assertNotCredential(abs: string): void {
-    if (abs.split(/[\\/]/).some((segment) => segment !== "" && looksCredential(segment))) {
-      throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "凭据与密钥类路径不可访问");
-    }
-  }
-
-  private async guarded(raw: string): Promise<string> {
+  private async guarded(raw: string, approvedTarget?: string): Promise<string> {
     // P062：路径里的孤立代理项会被文件系统映射成 U+FFFD、可能误选别的文件——入口处先拒。
     // 读取/写入/列表/搜索与审批快照（captureApprovalVersion）都经这里，单点全覆盖。
     if (hasLoneSurrogate(raw)) {
       throw new FileGuardError("VSH_E_TOOL_FAILED", "路径含孤立代理项（未配对的字符或 emoji 半体），拒绝访问：请修正路径");
     }
     const abs = this.absolute(raw);
-    const root = this.matchingRoot(abs);
+    const root = this.policy.scope(abs, approvedTarget);
     // 逐级确认：已存在的最近祖先经 realpath 后仍在根内，且目标本身不是 symlink。
     const anchor = await nearestExisting(abs);
     const resolvedAnchor = await realpath(anchor);
-    const resolvedRoot = await realpath(root);
+    if (approvedTarget) {
+      // 外部目标或扫描子项不能经链接变成另一个路径。新文件只检查已有祖先。
+      if (path.relative(anchor, resolvedAnchor) !== "") throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "外部路径含链接或别名，请使用真实路径重新申请");
+    }
+    const resolvedRoot = approvedTarget ? resolvedAnchor : await realpath(root);
     if (!within(resolvedAnchor, resolvedRoot)) {
       throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "路径经符号链接解析后超出允许根");
     }
@@ -1615,7 +1531,7 @@ export class FileTools {
     }
     const resolved = path.join(resolvedAnchor, path.relative(anchor, abs));
     // 解析后的真实路径再过一遍凭据判定：别名与短名在归一之后才被看见。
-    this.assertNotCredential(resolved);
+    this.policy.assertSafe(resolved);
     return resolved;
   }
 
@@ -1632,7 +1548,7 @@ export class FileTools {
    */
   private async entryGate(raw: string, abs: string, isDirectory: boolean, signal?: AbortSignal | undefined): Promise<{ errorCode: VshErrorCode; message: string } | null> {
     const rawAbs = this.absolute(raw);
-    const rawRoot = this.matchingRoot(rawAbs); // guarded 已过同一路径，这里匹配不到只能 fail closed
+    const rawRoot = this.policy.root(rawAbs) ?? path.dirname(rawAbs);
     const rawRel = path.relative(rawRoot, rawAbs);
     if (rawRel !== "") {
       const segs = rawRel.split(path.sep);
@@ -1660,7 +1576,7 @@ export class FileTools {
     if (isDirectory && rawRel !== "") {
       let rootOf: string;
       try {
-        rootOf = this.matchingRoot(abs);
+        rootOf = this.policy.root(abs) ?? path.dirname(abs);
       } catch {
         return { errorCode: "VSH_E_FS_OUT_OF_ROOTS", message: "路径不在允许根内" };
       }
@@ -1676,44 +1592,6 @@ export class FileTools {
     return null;
   }
 
-  private matchingRoot(abs: string): string {
-    const normalized = normalizeCase(abs);
-    for (const root of this.roots) {
-      if (normalized === normalizeCase(root) || normalized.startsWith(normalizeCase(root) + path.sep)) return root;
-    }
-    throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", `路径不在允许根内（共 ${this.roots.length} 个根）`);
-  }
-}
-
-class FileGuardError extends Error {
-  // 约定：本仓库不用 TS 参数属性（Node 的 --experimental-strip-types 是 strip-only，不支持），见 docs/PROGRESS.md §3 D5。
-  readonly code: VshErrorCode;
-
-  constructor(code: VshErrorCode, message: string) {
-    super(message);
-    this.code = code;
-    this.name = "FileGuardError";
-  }
-}
-
-function looksCredential(segment: string): boolean {
-  const key = segmentKey(segment);
-  return (
-    CREDENTIAL_NAMES.some((pattern) => pattern.test(key)) ||
-    CREDENTIAL_SUFFIXES.some((pattern) => pattern.test(key)) ||
-    CREDENTIAL_WORDS.some((pattern) => pattern.test(key))
-  );
-}
-
-/** Windows 的别名形态在这里先归一：流（name:$DATA）、尾随的点与空格、大小写。 */
-function segmentKey(segment: string): string {
-  const withoutStream = segment.split(":")[0] ?? "";
-  const trimmed = withoutStream.replace(/[ .]+$/g, "");
-  return normalizeCase(trimmed);
-}
-
-function normalizeCase(value: string): string {
-  return process.platform === "win32" ? value.toLowerCase() : value;
 }
 
 function within(candidate: string, root: string): boolean {
@@ -1788,26 +1666,6 @@ async function unlinkOwn(ownPath: string): Promise<boolean> {
   }
 }
 
-/**
- * Windows 会把这三类名字归一成别的文件，所以「a.txt:test」（交替数据流）、
- * 「a.txt.」「a.txt␣」（尾随点/空格）必须在这里就拒，而不是只当凭据别名处理。
- * 盘符段（H:）除外；POSIX 下带冒号的段同样拒，保持跨平台一个口径。
- */
-function assertNoWindowsAlias(abs: string): void {
-  const segments = abs.split(/[\\/]/);
-  for (let i = 0; i < segments.length; i += 1) {
-    const segment = segments[i]!;
-    if (segment === "") continue;
-    if (i === 0 && /^[A-Za-z]:$/.test(segment)) continue;
-    if (segment.includes(":")) {
-      throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", `路径段 ${JSON.stringify(segment)} 含冒号（Windows 交替数据流别名），拒绝`);
-    }
-    if (/[. ]$/.test(segment)) {
-      throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "路径段以点或空格结尾（Windows 会归一成另一个名字），拒绝");
-    }
-  }
-}
-
 function isErrno(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && (error as { code?: string }).code === code;
 }
@@ -1854,35 +1712,6 @@ function summarizeSkips(skipped: SkipCounts): string {
   return parts.length > 0 ? `默认跳过：${parts.join("、")}` : "";
 }
 
-/**
- * 语法失败诊断（P064）：恒为「类别 + 可选位置」，绝不拼任何原生解析器消息——TS/V8 报错常带
- * 源片段回显（含注入文本），旧版「任意抽数字对」会让正文里的伪造坐标（如 `x 12345:6789`）穿透。
- * TS 类别：只出固定类别，不取坐标。
- * JSON 类别：只接受 Node 24 固定模板白名单（前缀精确、锚定全串、无回显），从
- * `at position N (line X column Y)` 提取 N/X/Y，再按剥首 BOM 后源文本的实际 UTF-16 偏移与
- * CR/LF/CRLF 行结束符复算行列——N、X、Y 全部吻合才输出「JSON 语法错误（位置 X:Y）」；
- * `Unexpected end of JSON input` 按 EOF（源文本末尾）计算位置。白名单外、复算不符、无源文本
- * 一律只出类别。不模拟解析器、不引依赖。
- */
-const JSON_POSITIVE_TEMPLATES = [
-  "Expected property name or '}' in JSON",
-  "Expected ':' after property name in JSON",
-  "Expected double-quoted property name in JSON",
-  "Expected ',' or ']' after array element in JSON",
-  "Expected ',' or '}' after property value in JSON",
-  "Unexpected non-whitespace character after JSON",
-  "Unexpected number in JSON",
-  "No number after minus sign in JSON",
-  // P081：Node 24 实测六个无回显固定前缀——机制不变：仅白名单比对 startsWith(`${t} at position `)，
-  // 原生 message 绝不进输出，位置仍由完整锚定复算换算成行列。
-  "Unterminated string in JSON",
-  "Bad control character in string literal in JSON",
-  "Bad escaped character in JSON",
-  "Bad Unicode escape in JSON",
-  "Unterminated fractional number in JSON",
-  "Exponent part is missing a number in JSON",
-] as const;
-
 /** 按 CR/LF/CRLF 行结束符把 UTF-16 偏移换算成 1 基行列（column = offset − 行起始 + 1）。 */
 function jsonEolLineColumn(source: string, offset: number): { line: number; column: number } {
   let line = 1;
@@ -1900,120 +1729,6 @@ function jsonEolLineColumn(source: string, offset: number): { line: number; colu
     }
   }
   return { line, column: offset - lineStart + 1 };
-}
-
-/** P096：Node24 类型剥离的 TS 语法错误无结构化位置——仅「label=TypeScript 语法错误 + Error +
- * code=ERR_INVALID_TYPESCRIPT_SYNTAX + message 全串相同」时映射为固定中文括号；白名单外、
- * 非白名单错误一律只出原 label，绝不回显源码、原始错误或猜测行列。 */
-const TS_SYNTAX_WHITELIST: ReadonlyMap<string, string> = new Map([
-  ["Expression expected", "缺少表达式"],
-  ["Unterminated string constant", "字符串未闭合"],
-  ["Unterminated block comment", "块注释未闭合"],
-  ["Unterminated template", "模板字符串未闭合"],
-  ["Unterminated regexp literal", "正则表达式未闭合"],
-  ["Expected a semicolon", "缺少分号"],
-]);
-
-/** P097：仅已验证的 EOF 类错误补一行读取指引——末字符为 CR/LF 时 X:Y 落在下一空行头
- * （尾换行导致「只可读 N-1 行却报 N:1」），追加 file.read offset=X-1 核对末行；
- * 空源（含剥 BOM 后）注明无可读行。非 EOF、末字符非换行一律保持原前缀，不回显原文。 */
-/** P125：ERR_INVALID_TYPESCRIPT_SYNTAX 且白名单「Expression expected」——Node24 真实 stack 形如
- * `:行号\n前一行\n错误行\n  ^\n`；严格校验（开头 :正十进制行号+LF、数字安全且 ≥2 在文件内、前一行与
- * 当前行与源码对应两行精确一致、当前行非空且紧跟空格+单 ^ 行）通过后返回固定单行核对提示；任何条件
- * 不满足返回 undefined（保持原分类）。源码仅 LF/CRLF——孤 CR 或 U+2028/2029 放弃；不足 100 实际行
- * （短文件）不改；读取栈异常安全降级；绝不回显原文栈或列号。 */
-function tsSyntaxLineHint(error: unknown, source: string): string | undefined {
-  try {
-    if (!(error instanceof Error)) return undefined;
-    const e = error as { code?: unknown; stack?: unknown };
-    if (e.code !== "ERR_INVALID_TYPESCRIPT_SYNTAX" || error.message !== "Expression expected") return undefined;
-    if (typeof e.stack !== "string") return undefined;
-    const stack = e.stack; // P125 退修：单次快照复用，不重复读取栈属性。
-    if (source.includes("\u2028") || source.includes("\u2029")) return undefined;
-    if (source.replace(/\r\n/g, "").includes("\r")) return undefined; // 孤 CR 放弃
-    // P125 退修：行号禁止前导零（:0121 之类伪造形态直接放弃）。
-    const m = /^:([1-9]\d*)\n/.exec(stack);
-    if (m === null) return undefined;
-    const lines = source.split(/\r?\n/);
-    const actual = source.endsWith("\n") ? lines.length - 1 : lines.length;
-    if (actual < 100) return undefined; // 短文件不做定位
-    const n = Number(m[1]);
-    if (!Number.isSafeInteger(n) || n < 2 || n > actual) return undefined;
-    const rest = stack.slice(m[0].length).split("\n", 3); // 退修：限 3 项，够用即止。
-    if (rest.length < 3) return undefined;
-    if (rest[0] !== lines[n - 2] || rest[1] !== lines[n - 1]) return undefined; // 前两行与源码精确一致
-    if (rest[1] === "" || !/^ +\^$/.test(rest[2]!)) return undefined; // 当前行非空且紧跟空格+单 ^ 行
-    return `；请用 file.read offset=${n} limit=1 核对报错行`;
-  } catch {
-    return undefined;
-  }
-}
-
-function jsonEofNote(label: string, x: number, y: number, source: string, isEof: boolean): string {
-  const base = `${label}（位置 ${x}:${y}）`;
-  if (!isEof) return base;
-  if (source === "") return `${base}；文件为空，无可读行`;
-  const last = source.charCodeAt(source.length - 1);
-  if (last === 13 || last === 10) return `${base}；已到文件末尾，请用 file.read offset=${x - 1} limit=1 核对末行`;
-  return base;
-}
-
-/** P118：仅「Expected ',' or ']' after array element」与「Expected ',' or '}' after property value」
- * 两个分隔符模板，坐标已验证且非 EOF 时，从 n 前跳过 JSON 四种空白（空格/Tab/CR/LF）找前非空白
- * 字符；其所在行低于报错行（跨行）才保留原位置前缀并追加固定两行核对指引（X=前值末行，Y=当前
- * 报错行）。不推断一定缺逗号、不回显原文；同行、EOF、其他模板一律保持原前缀。 */
-function jsonDelimiterNote(label: string, template: string, x: number, y: number, n: number, source: string): string {
-  const base = `${label}（位置 ${x}:${y}）`;
-  if (template !== "Expected ',' or ']' after array element in JSON" && template !== "Expected ',' or '}' after property value in JSON") return base;
-  if (n === source.length) return base; // EOF 指引仍由 jsonEofNote 负责
-  let j = n - 1;
-  while (j >= 0) {
-    const c = source.charCodeAt(j);
-    if (c === 32 || c === 9 || c === 13 || c === 10) j -= 1;
-    else break;
-  }
-  if (j < 0) return base; // 前面没有非空白字符
-  const prevLine = jsonEolLineColumn(source, j).line;
-  if (prevLine >= x) return base; // 前值与报错同一行（或更低行，不满足跨行）不追加
-  return `${base}；请用 file.read offset=${prevLine} limit=1 和 file.read offset=${x} limit=1 核对分隔符或闭合符`;
-}
-
-function syntaxDiag(label: string, error: unknown, jsonSource?: string): string {
-  if (jsonSource === undefined) {
-    // TS 及其他类别：只出固定类别（P096 白名单命中时附固定中文括号，仍不含位置）。
-    if (
-      label === "TypeScript 语法错误" &&
-      error instanceof Error &&
-      (error as { code?: unknown }).code === "ERR_INVALID_TYPESCRIPT_SYNTAX"
-    ) {
-      const hint = TS_SYNTAX_WHITELIST.get(error.message);
-      if (hint !== undefined) return `${label}（${hint}）`;
-    }
-    return label;
-  }
-  // 原生 message 只用于白名单比对，绝不进输出。
-  const raw = error instanceof Error ? error.message : "";
-  if (raw === "Unexpected end of JSON input") {
-    const eof = jsonEolLineColumn(jsonSource, jsonSource.length);
-    return jsonEofNote(label, eof.line, eof.column, jsonSource, true);
-  }
-  for (const t of JSON_POSITIVE_TEMPLATES) {
-    const head = `${t} at position `;
-    if (!raw.startsWith(head)) continue;
-    const m = /^(\d+) \(line (\d+) column (\d+)\)$/.exec(raw.slice(head.length)); // 锚定全串
-    if (m === null) continue;
-    const n = Number(m[1]);
-    const x = Number(m[2]);
-    const y = Number(m[3]);
-    if (!Number.isSafeInteger(n) || !Number.isSafeInteger(x) || !Number.isSafeInteger(y)) return label;
-    if (n < 0 || n > jsonSource.length || x < 1 || y < 1) return label;
-    const p = jsonEolLineColumn(jsonSource, n);
-    // 已验证 EOF（n 恰为源末尾）才允许追加 EOF 指引；坐标复算不符仍只出类别。
-    // P118：已验证且非 EOF 时两个分隔符模板再尝试追加跨行核对指引，不满足则保持原前缀。
-    if (p.line !== x || p.column !== y) return label;
-    return n === jsonSource.length ? jsonEofNote(label, x, y, jsonSource, true) : jsonDelimiterNote(label, t, x, y, n, jsonSource);
-  }
-  return label; // 白名单外（含一切回显型消息）：只出类别
 }
 
 /** 输出兜底限量：16KiB 按 UTF-8 字节裁（含尾部提示本身），防止列目录/搜索把上下文撑爆。
@@ -2073,22 +1788,20 @@ function fieldPreview(value: string | undefined): string {
   return clipPreviewField(value);
 }
 
-/** 最小审批预览：edit 展示原文与替换文本，write.new/overwrite 展示拟写内容；明确覆盖语义与截断。 */
+/** 最小审批预览：edit 展示原文与替换文本，write.new 展示拟写内容；明确覆盖语义与截断。 */
 function buildAuthorizationPreview(request: AuthorizationRequest, args: Record<string, unknown>, versionLine?: string): string {
   const target = request.normalizedTarget;
   const withVersion = (base: string): string => (versionLine === undefined ? base : `${base}\n批准版本：${versionLine}`);
   switch (request.operation) {
     // P110 退修：空串语义标注放在首行标题（路径之前），内容区保持空。
+    case "file.search": return `搜索文件或递归搜索目录 ${target}，关键词：` + fieldPreview(previewField(args, "query"));
+    case "file.list": return `列出 ${target} 的下一层文件和目录`;
+    case "file.read": return `读取文本文件 ${target}`;
     case "file.edit": {
       const oldText = previewField(args, "oldText");
       const newText = previewField(args, "newText");
       const mark = newText === "" ? "【将删除匹配原文】" : "";
       return withVersion(`编辑预览${mark} ${target}\n将做唯一字面替换（其余内容不变，覆盖前会保留可恢复副本）：\n--- 原文 ---\n${fieldPreview(oldText)}\n--- 替换后 ---\n${fieldPreview(newText)}`);
-    }
-    case "file.write.overwrite": {
-      const content = previewField(args, "content");
-      const mark = content === "" ? "【将清空整个文件】" : "";
-      return withVersion(`覆盖预览${mark} ${target}\n整个文件将被以下内容替换（覆盖前会保留可恢复副本）：\n${fieldPreview(content)}`);
     }
     case "file.write.new": {
       const content = previewField(args, "content");

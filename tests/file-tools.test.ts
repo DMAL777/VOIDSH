@@ -151,7 +151,7 @@ test("取消：已经取消的调用不得落盘（新建与覆盖都不写）",
     assert.equal(created.ok, false, "已取消的调用仍然写入");
     assert.equal(created.errorCode, "VSH_E_ENGINE_CANCELLED", `取消的错误码不对：${created.errorCode}`);
     assert.equal(await readFile(path.join(k.scratch, "never.txt"), "utf8").catch(() => "missing"), "missing");
-    const over = await k.files.execute("file.write.overwrite", { path: "keep.txt", content: "改掉" }, { ...callId("call-cancel-2"), signal: controller.signal });
+    const over = await k.files.execute("file.edit", { path: "keep.txt", oldText: "原内容", newText: "改掉" }, { ...callId("call-cancel-2"), signal: controller.signal });
     assert.equal(over.ok, false, "已取消的覆盖仍然写入");
     assert.equal(await readFile(path.join(k.scratch, "keep.txt"), "utf8"), "原内容");
     assert.deepEqual(await readdir(k.scratch), ["keep.txt"], `取消后残留：${await readdir(k.scratch)}`);
@@ -175,81 +175,6 @@ test("取消：调用启动之后同步取消，也不能提交写入", async ()
   } finally {
     await dispose(k);
   }
-});
-
-test("覆盖：目标不存在时必须拒，不得退化成新建", async () => {
-  const k = await kit();
-  try {
-    const result = await k.files.execute("file.write.overwrite", { path: "ghost.txt", content: "x" }, callId("call-ghost"));
-    assert.equal(result.ok, false, "不存在的目标被覆盖写创建出来了");
-    await assert.rejects(stat(path.join(k.scratch, "ghost.txt")), "覆盖写悄悄新建了文件");
-    await assert.rejects(readdir(k.backupDir), "为不存在的目标产生了备份");
-    assert.equal(k.notices.length, 0, "失败的覆盖发出了变更通知");
-  } finally {
-    await dispose(k);
-  }
-});
-
-test("覆盖：连续两次覆盖必须留下两份各自独立的副本", async () => {
-  const k = await kit();
-  try {
-    const target = path.join(k.scratch, "note.txt");
-    await writeFile(target, "第一版");
-    const first = await k.files.execute("file.write.overwrite", { path: "note.txt", content: "第二版" }, callId("call-ov-1"));
-    assert.equal(first.ok, true, first.content);
-    const second = await k.files.execute("file.write.overwrite", { path: "note.txt", content: "第三版" }, callId("call-ov-2"));
-    assert.equal(second.ok, true, second.content);
-    const copies = await collectBackups(k.backupDir);
-    assert.equal(copies.length, 2, `副本数量不对：${copies.join(",")}`);
-    const bodies = (await Promise.all(copies.map((f) => readFile(f, "utf8")))).sort();
-    assert.deepEqual(bodies, ["第一版", "第二版"], "副本没有各自独立（同名互相覆盖）");
-    assert.equal(await readFile(target, "utf8"), "第三版");
-  } finally {
-    await dispose(k);
-  }
-});
-
-test("覆盖：备份不得整读进内存，且必须落全量字节", async () => {
-  const k = await kit();
-  try {
-    const target = path.join(k.scratch, "big.txt");
-    await writeFile(target, Buffer.alloc(4 * 1024 * 1024, 0x62));
-    const result = await k.files.execute("file.write.overwrite", { path: "big.txt", content: "小" }, callId("call-bigov"));
-    assert.equal(result.ok, true, result.content);
-    const copies = await collectBackups(k.backupDir);
-    assert.equal(copies.length, 1);
-    assert.equal((await stat(copies[0]!)).size, 4 * 1024 * 1024, "备份字节不完整");
-    const block = caseBlock("file.write.overwrite");
-    assert.doesNotMatch(block, /readFileOrNull\(|readFile\(/, "覆盖分支仍整读原文件");
-    assert.match(source, /copyFile\([^)]*COPYFILE_EXCL/, "备份没有用独占复制（copyFile + COPYFILE_EXCL）");
-    assert.match(source, /createBackup/, "备份逻辑不在覆盖分支可达路径上");
-  } finally {
-    await dispose(k);
-  }
-});
-
-test("覆盖：备份写不进去就绝不提交替换", async () => {
-  const k = await kit();
-  try {
-    const target = path.join(k.scratch, "keep.txt");
-    await writeFile(target, "原内容");
-    // 让备份路径无法建立：在 backups 的位置放一个普通文件占位。
-    await rm(k.backupDir, { recursive: true, force: true });
-    await writeFile(k.backupDir, "占位文件");
-    const result = await k.files.execute("file.write.overwrite", { path: "keep.txt", content: "改掉" }, callId("call-badbackup"));
-    assert.equal(result.ok, false, "备份失败却替换了目标");
-    assert.equal(await readFile(target, "utf8"), "原内容");
-    assert.deepEqual(await readdir(k.scratch), ["keep.txt"], `失败后残留：${await readdir(k.scratch)}`);
-    assert.equal(k.notices.length, 0, "失败的覆盖发出了变更通知");
-  } finally {
-    await dispose(k);
-  }
-});
-
-test("覆盖：提交前要核验源文件没被换过（版本绑定在实现里存在）", () => {
-  const block = caseBlock("file.write.overwrite");
-  assert.match(block, /VSH_E_FS_VERSION_CONFLICT/, "覆盖提交前没有版本冲突分支");
-  assert.match(block, /mtimeMs|birthtimeMs|\.ino\b|size/, "覆盖提交前没有比对源文件元数据");
 });
 
 test("凭据名边界：目录形式的 .npmrc 与 .gitconfig 不得绕开规则", async () => {
@@ -434,7 +359,7 @@ syncBuiltinESMExports();
 
 const mod = await import(process.env.INJ_MODULE);
 const tools = new mod.FileTools({ roots: [scratch], backupDir }, () => undefined);
-const result = await tools.execute(op, { path: "inj.txt", content: "MINE" }, { runId: "run-inj", callId: "call-inj", ...(signal ? { signal } : {}) });
+const result = await tools.execute(op, op === "file.edit" ? { path: "inj.txt", oldText:"ORIG ORIGINAL", newText:"MINE" } : { path: "inj.txt", content: "MINE" }, { runId: "run-inj", callId: "call-inj", ...(signal ? { signal } : {}) });
 
 const backupRunDir = path.join(backupDir, "run-inj");
 console.log(JSON.stringify({
@@ -465,7 +390,7 @@ interface InjectReport {
 }
 
 /** 起注入子进程：mode 决定在实现建暂存的那一刻发生什么。 */
-async function inject(mode: string, op: "file.write.new" | "file.write.overwrite", seedTarget: boolean): Promise<{ base: string; report: InjectReport }> {
+async function inject(mode: string, op: "file.write.new" | "file.edit", seedTarget: boolean): Promise<{ base: string; report: InjectReport }> {
   await mkdir(path.join(process.cwd(), ".tmp"), { recursive: true });
   const base = await mkdtemp(path.join(process.cwd(), ".tmp", `b2-inject-${process.pid}-${injectSeq++}-`));
   const scratch = path.join(base, "scratch");
@@ -483,7 +408,7 @@ async function inject(mode: string, op: "file.write.new" | "file.write.overwrite
 }
 
 test("注入回归：暂存写完之后目标被外部就地改写，必须拒绝提交并保留外部更新", async () => {
-  const { report } = await inject("rewrite", "file.write.overwrite", true);
+  const { report } = await inject("rewrite", "file.edit", true);
   assert.equal(report.fired, 1, "注入没有落在实现的 wx 暂存上");
   assert.equal(report.ok, false, "外部更新被我们的覆盖吞掉了");
   assert.equal(report.code, "VSH_E_FS_VERSION_CONFLICT");
@@ -495,7 +420,7 @@ test("注入回归：暂存写完之后目标被外部就地改写，必须拒�
 });
 
 test("注入回归：同名目标被换成另一个文件（旧句柄 stat 查不出来），必须拒绝提交", async () => {
-  const { report } = await inject("replace", "file.write.overwrite", true);
+  const { report } = await inject("replace", "file.edit", true);
   assert.equal(report.fired, 1);
   assert.equal(report.ok, false, "按旧句柄检查会漏掉换文件的竞争");
   assert.equal(report.code, "VSH_E_FS_VERSION_CONFLICT");
@@ -525,7 +450,7 @@ test("注入回归：文件系统不支持硬链接时，新建要明确失败�
 });
 
 test("注入回归：取消落在暂存之后、提交前那次 lstat 返回之前，不得把已取消的覆盖提交出去", async () => {
-  const { report } = await inject("cancel", "file.write.overwrite", true);
+  const { report } = await inject("cancel", "file.edit", true);
   assert.equal(report.fired, 1, "注入没有落在实现的 wx 暂存上");
   assert.equal(report.aborted, true, "取消没能在目标 lstat 返回之前生效");
   assert.equal(report.ok, false, "已取消的调用仍然提交了");
