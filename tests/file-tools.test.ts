@@ -5,7 +5,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { RunRegistry, ToolDispatcher } from "@voidsh/core";
+import { AuthorizationBroker } from "@voidsh/policy";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -47,6 +49,39 @@ async function kit(options: { maxReadBytes?: number } = {}): Promise<Kit> {
 
 async function dispose(kitValue: Kit): Promise<void> {
   await rm(kitValue.base, { recursive: true, force: true, maxRetries: 4 });
+}
+
+for (const name of ["file.read", "file.write.new"]) {
+  test(`真实路径送审：${name} 经工作区联接访问外部，执行只用批准目标`, async () => {
+    const k = await kit();
+    try {
+      const outside = path.join(k.base, "outside");
+      const alias = path.join(k.scratch, "alias");
+      await mkdir(outside);
+      await symlink(outside, alias, "junction");
+      const reading = name === "file.read";
+      const leaf = reading ? "note.txt" : "missing/sub/new.txt";
+      const target = path.join(realpathSync.native(outside), leaf);
+      if (reading) await writeFile(target, "original");
+      const args = { path: `alias/${leaf}`, ...(reading ? {} : { content: "created" }) };
+      const runs = new RunRegistry();
+      runs.create("run", "session");
+      const dispatcher = new ToolDispatcher(runs, new AuthorizationBroker());
+      k.files.register(dispatcher);
+      const signal = new AbortController().signal;
+      const req = await dispatcher.prepareCall("run", "call", name, args, signal);
+      assert.ok(req);
+      assert.equal(req.normalizedTarget, target);
+      const wait = dispatcher.waitForAuthorization(req, "run", signal, args);
+      assert.ok(dispatcher.approval.decide(req.id, "approved"));
+      assert.equal(await wait, "approved");
+      await rename(alias, path.join(k.scratch, "moved"));
+      const result = await dispatcher.execute("run", "call", name, args, signal);
+      assert.ok(result.ok, result.content);
+      assert.equal(reading ? result.content : await readFile(target, "utf8"), reading ? "original" : "created");
+      dispatcher.releaseRun("run");
+    } finally { await dispose(k); }
+  });
 }
 
 function callId(name: string) {

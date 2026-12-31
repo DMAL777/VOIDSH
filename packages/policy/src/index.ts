@@ -267,4 +267,4 @@ export class AuthorizationBroker {
   }
 }
 
-export { FileGuardError, FilePolicy } from "./paths.ts";
+export { FileGuardError, FilePolicy, pathSkipKind } from "./paths.ts";

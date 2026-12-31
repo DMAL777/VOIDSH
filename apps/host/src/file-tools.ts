@@ -30,7 +30,7 @@ import path from "node:path";
 import type { ToolDispatcher } from "@voidsh/core";
 import { FileGuardError, FilePolicy } from "@voidsh/policy";
 import type { AuthorizationRequest, CallId, RunId, ToolDescriptor, VshErrorCode } from "@voidsh/contracts";
-import { DirectorySourceError, ScanCancelled, isUtf8Bytes, pathSkipKind, scanList, scanSearch, splitLinesKeepEndings, withinDir } from "./file-scan.ts";
+import { DirectorySourceError, ScanCancelled, isUtf8Bytes, scanList, scanSearch, splitLinesKeepEndings } from "./file-scan.ts";
 import type { SkipCounts } from "./file-scan.ts";
 
 export interface FileToolConfig {
@@ -105,6 +105,7 @@ export class FileTools {
       dispatcher.register({
         ...descriptor,
         resolveTarget: this.resolveTarget,
+        prepareTarget: target => this.realTarget(target),
         isExternal: target => !this.policy.root(target),
         validate: args => {
           const reason = descriptor.validate(args);
@@ -113,15 +114,15 @@ export class FileTools {
           catch (error) { return error instanceof FileGuardError ? error.message : "请提供有效的本机路径"; }
           return undefined;
         },
-        execute: (args, ctx) => this.execute(name, args, ctx),
-        ...(editing ? { beforeApproval: async ({ runId, callId, signal }, args) => {
-          if (this.policy.root(this.resolveTarget(args))) await this.captureApprovalVersion(runId, callId, args);
+        execute: (args, ctx) => this.execute(name, { ...args, path: ctx.target }, ctx),
+        ...(editing ? { beforeApproval: async ({ runId, callId, signal, target }, args) => {
+          if (target && this.policy.root(target)) await this.captureApprovalVersion(runId, callId, { path: target });
           if (signal.aborted) this.discardApprovalVersions(runId);
         } } : {}),
         preview: (request, args) => {
           const version = editing ? this.peekApprovalVersion(request.runId, request.callId) : undefined;
           const preview = buildAuthorizationPreview(request, args, version && approvalVersionSummary(version));
-          return this.policy.root(this.resolveTarget(args)) ? preview : `【工作区外 · 仅本次】结果可能发送给当前模型。\n${preview}`;
+          return this.policy.root(request.normalizedTarget) ? preview : `【工作区外 · 仅本次】结果可能发送给当前模型。\n${preview}`;
         },
       });
     }
@@ -496,12 +497,10 @@ export class FileTools {
     // args.path 属性 getter 抛出也走 P059 兜底（固定文案、不透传原生错误）；非法值按
     // FileGuardError 拒绝，保持原路径错误码 VSH_E_FS_OUT_OF_ROOTS（回归 coding-tools.test.ts:281）。
     // 空串仍是 string，既有空路径语义不变。
-    let rawPath = "";
     let abs = "";
     try {
       const rp: unknown = Object.hasOwn(args, "path") ? args.path : undefined;
       if (typeof rp !== "string") throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "path 缺失或非字符串");
-      rawPath = rp;
       abs = await this.guarded(rp, ctx.approvedTarget);
       if (ctx.approvedTarget && name === "file.edit" && !cancelled()) {
         await this.captureApprovalVersion(ctx.runId, ctx.callId, args, ctx.approvedTarget);
@@ -1097,9 +1096,7 @@ export class FileTools {
             return fail("VSH_E_TOOL_FAILED", "路径不存在");
           }
           if (!info.isDirectory()) return fail("VSH_E_TOOL_FAILED", "file.list 只作用于目录");
-          // P066：显式目录入口先过统一守卫（原始路径链接检查 + 跳过分类/备份目录 + realpath 排除项）再枚举。
-          const gate = await this.entryGate(rawPath, abs, true, ctx.signal);
-          if (gate !== null) return fail(gate.errorCode, gate.message);
+          this.policy.assertScan(path.relative(this.policy.root(abs) ?? path.dirname(abs), abs));
           let res;
           try {
             res = await scanList(abs, { guard: (entry) => this.guarded(entry, ctx.approvedTarget), signal: ctx.signal, limits: { maxFileBytes: this.maxReadBytes }, backupDir: this.config.backupDir });
@@ -1147,14 +1144,7 @@ export class FileTools {
             return fail("VSH_E_TOOL_FAILED", "路径不存在");
           }
           // 命中路径按允许根显示（而非搜索起点）：在子目录里搜也能直接看到根相对路径。
-          // P065 退修：复用 matchingRoot（Windows 大小写归一；匹配不到 fail closed），
-          // 不再用大小写敏感的 roots.find——否则 relRoot 为空会连累祖先检查。
-          let rootOf: string;
-          try {
-            rootOf = this.policy.root(abs) ?? path.dirname(abs);
-          } catch {
-            return fail("VSH_E_FS_OUT_OF_ROOTS", "路径不在允许根内");
-          }
+          const rootOf = this.policy.root(abs) ?? path.dirname(abs);
           const relRoot = path.relative(rootOf, abs).split(path.sep).join("/");
           // P065：目录照旧递归；单个普通文件只搜它自己——scanSearch 的 single 分支沿用同一套
           // 守卫（跳过分类/备份目录/符号链接/凭据）、有界读取、逐行匹配、输出预算与取消。
@@ -1162,26 +1152,13 @@ export class FileTools {
           // 不只看文件名。
           const single = info.isFile() ? { abs, rel: relRoot === "" ? path.basename(abs) : relRoot } : undefined;
           if (!single && !info.isDirectory()) return fail("VSH_E_TOOL_FAILED", "file.search 只作用于目录或普通文件");
-          // P066：单文件与目录入口统一过 entryGate——原始路径逐级查链接（含取消）；
-          // 目录再逐段与按 realpath 化 abs 全路径查跳过分类/备份目录（防 Windows 短名别名）；
-          // 单文件的末段分类与备份目录拦截仍由 scanSearch single 分支承担，未扫描语义不变。
-          const gate = await this.entryGate(rawPath, abs, info.isDirectory(), ctx.signal);
-          if (gate !== null) return fail(gate.errorCode, gate.message);
+          if (info.isDirectory()) this.policy.assertScan(relRoot);
           // task-11：显式单文件按需定位模式——不放宽任何默认限额、不递归扩大扫描；沿用大页扫描
           // 硬上限（PAGE_SCAN_MULTIPLE）、run 摘要/代次与配额；只给匹配行号、必要截断提示与分页参数，
           // 不回显行内容；全文 UTF-8 fatal/NUL/取消/换版（扫描中身份复核+摘要绑定）保护。
           if (args.locate === true) {
             if (!info.isFile()) return fail("VSH_E_TOOL_FAILED", "定位模式只支持单个普通文件（path 必须是文件）");
-            // task-12：locate 仅豁免「超大」一项——其余跳过分类（隐藏/备份/dist/node_modules/凭据）
-            // 与备份目录拦截沿用默认策略（scanSearch single 分支同口径 pathSkipKind/withinDir）。
-            const relForSkip = relRoot === "" ? path.basename(abs) : relRoot;
-            const skipKind = pathSkipKind(relForSkip);
-            if (skipKind !== null && skipKind !== "oversized") {
-              return fail("VSH_E_TOOL_FAILED", "目标文件属默认跳过分类，定位模式仅豁免大小限制，拒绝定位");
-            }
-            if (this.config.backupDir !== undefined && withinDir(abs, this.config.backupDir)) {
-              return fail("VSH_E_TOOL_FAILED", "目标位于备份目录，定位模式不豁免，拒绝定位");
-            }
+            this.policy.assertScan(relRoot || path.basename(abs), true);
             // 累计预算：locate 输出同样计入同 run+path 预算（与大页分页同口径，进入扫描前先核）。
             const locateBudget = PAGE_BUDGET_MULTIPLE * this.maxReadBytes;
             const usedBudget = this.requireApprovalSnapshots && ctx.runId ? this.pageBudgets.get(ctx.runId)?.get(abs) ?? 0 : 0;
@@ -1372,6 +1349,7 @@ export class FileTools {
       if (name === "file.read" && cancelled()) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消");
       // P059：只回传 errno 白名单映射出的固定中文安全诊断；原生路径、error.name/message/stack
       // 与白名单外的 code 一律不透传（守卫拒绝有上面的专用分支，不落到这里）。
+      if (error instanceof FileGuardError) return fail(error.code, error.message);
       return fail("VSH_E_TOOL_FAILED", safeDiag(error));
     }
   }
@@ -1511,92 +1489,21 @@ export class FileTools {
       throw new FileGuardError("VSH_E_TOOL_FAILED", "路径含孤立代理项（未配对的字符或 emoji 半体），拒绝访问：请修正路径");
     }
     const abs = this.absolute(raw);
-    const root = this.policy.scope(abs, approvedTarget);
-    // 逐级确认：已存在的最近祖先经 realpath 后仍在根内，且目标本身不是 symlink。
-    const anchor = await nearestExisting(abs);
-    const resolvedAnchor = await realpath(anchor);
-    if (approvedTarget) {
-      // 外部目标或扫描子项不能经链接变成另一个路径。新文件只检查已有祖先。
-      if (path.relative(anchor, resolvedAnchor) !== "") throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "外部路径含链接或别名，请使用真实路径重新申请");
-    }
-    const resolvedRoot = approvedTarget ? resolvedAnchor : await realpath(root);
-    if (!within(resolvedAnchor, resolvedRoot)) {
-      throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "路径经符号链接解析后超出允许根");
-    }
-    try {
-      const info = await lstat(abs);
-      if (info.isSymbolicLink()) throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "不跟随符号链接");
-    } catch (error) {
-      if (error instanceof FileGuardError) throw error;
-    }
-    const resolved = path.join(resolvedAnchor, path.relative(anchor, abs));
-    // 解析后的真实路径再过一遍凭据判定：别名与短名在归一之后才被看见。
-    this.policy.assertSafe(resolved);
+    // 只复核已绑定的路径，绝不改用解析出的另一目标。
+    this.policy.scope(abs, approvedTarget);
+    const resolved = await this.realTarget(abs);
+    this.policy.assertBound(abs, resolved);
+    // 同一文件在 Windows 上可能有不同的大小写写法，版本记录统一使用磁盘上的名称。
     return resolved;
   }
 
-  /**
-   * P066：file.list / file.search 显式入口的统一守卫（原始路径 + realpath 双轨，单文件与目录共用）。
-   * guarded 返回 realpath 化落点：junction 与 Windows 短名段都被解析掉，单看 resolved
-   * 查不出链接祖先、也看不到别名的真实名字。因此：
-   * - 单文件与目录都按【原始路径】在允许根以下逐级 lstat，任一段是链接即拒绝（逐级查取消）；
-   * - 目录段再逐段过 pathSkipKind（Windows 大小写归一）与备份目录判定；
-   *   单文件的末段与分类拦截仍交 scanSearch 的 single 分支（未扫描语义不变）；
-   * - 目录再按 realpath 化 abs 相对允许根的全路径过一遍 pathSkipKind 与备份目录判定
-   *   （短名别名解析后才现出真实名字，raw 段名可能骗过逐段检查）；
-   * - 允许根本身豁免（rel 为空直接放行，'.' 必须能过）；只看段名与链接属性，绝不把路径回传进文案。
-   */
-  private async entryGate(raw: string, abs: string, isDirectory: boolean, signal?: AbortSignal | undefined): Promise<{ errorCode: VshErrorCode; message: string } | null> {
-    const rawAbs = this.absolute(raw);
-    const rawRoot = this.policy.root(rawAbs) ?? path.dirname(rawAbs);
-    const rawRel = path.relative(rawRoot, rawAbs);
-    if (rawRel !== "") {
-      const segs = rawRel.split(path.sep);
-      const limit = isDirectory ? segs.length : segs.length - 1; // 单文件的末段（文件本身）交 scanSearch single 分支
-      let cur = rawRoot;
-      for (let i = 0; i < limit; i++) {
-        const seg = segs[i]!;
-        if (seg === "" || seg === ".") continue;
-        if (signal?.aborted === true) return { errorCode: "VSH_E_ENGINE_CANCELLED", message: "调用已取消" };
-        let st;
-        try {
-          cur = path.join(cur, seg);
-          st = await lstat(cur);
-        } catch {
-          return { errorCode: "VSH_E_TOOL_FAILED", message: "路径不存在" };
-        }
-        if (st.isSymbolicLink()) return { errorCode: "VSH_E_TOOL_FAILED", message: "路径含链接祖先，拒绝访问" };
-        if (!isDirectory) continue; // 文件只查链接祖先，分类与备份目录仍由 scanSearch single 分支判定
-        if (pathSkipKind(seg) !== null) return { errorCode: "VSH_E_TOOL_FAILED", message: "路径含跳过分类目录，拒绝访问" };
-        if (withinDir(cur, this.config.backupDir)) {
-          return { errorCode: "VSH_E_TOOL_FAILED", message: "路径在备份目录内，拒绝访问" };
-        }
-      }
-    }
-    if (isDirectory && rawRel !== "") {
-      let rootOf: string;
-      try {
-        rootOf = this.policy.root(abs) ?? path.dirname(abs);
-      } catch {
-        return { errorCode: "VSH_E_FS_OUT_OF_ROOTS", message: "路径不在允许根内" };
-      }
-      const relResolved = path.relative(rootOf, abs);
-      const inside = relResolved !== "" && relResolved !== ".." && !relResolved.startsWith(`..${path.sep}`) && !path.isAbsolute(relResolved);
-      if (inside) {
-        if (pathSkipKind(relResolved) !== null) return { errorCode: "VSH_E_TOOL_FAILED", message: "路径含跳过分类目录，拒绝访问" };
-        if (withinDir(abs, this.config.backupDir)) {
-          return { errorCode: "VSH_E_TOOL_FAILED", message: "路径在备份目录内，拒绝访问" };
-        }
-      }
-    }
-    return null;
+  private async realTarget(abs: string): Promise<string> {
+    if (hasLoneSurrogate(abs)) throw new FileGuardError("VSH_E_TOOL_FAILED", "路径含孤立代理项");
+    const anchor = await nearestExisting(abs);
+    const resolved = path.join(await realpath(anchor), path.relative(anchor, abs));
+    this.policy.assertSafe(resolved);
+    return resolved;
   }
-
-}
-
-function within(candidate: string, root: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative === "" || (!!relative && !relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
 async function nearestExisting(abs: string): Promise<string> {
@@ -1605,7 +1512,8 @@ async function nearestExisting(abs: string): Promise<string> {
     try {
       await lstat(current);
       return current;
-    } catch {
+    } catch (error) {
+      if (!isErrno(error, "ENOENT")) throw error;
       const parent = path.dirname(current);
       if (parent === current) return current;
       current = parent;

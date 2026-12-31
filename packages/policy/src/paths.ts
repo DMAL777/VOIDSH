@@ -101,11 +101,63 @@ export class FilePolicy {
     }
   }
 
+  assertScan(relative: string, locate = false): void {
+    if (pathSkipKind(relative)) throw new FileGuardError("VSH_E_TOOL_FAILED", locate
+      ? "目标文件属默认跳过分类，定位模式仅豁免大小限制，拒绝定位"
+      : "路径含跳过分类目录，拒绝访问");
+  }
+
+  assertBound(target: string, resolved: string): void {
+    if (normalizeCase(target) !== normalizeCase(resolved)) {
+      throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "路径指向已变化或含未解析链接，请重新申请");
+    }
+  }
+
   scope(abs: string, approvedTarget?: string): string {
     this.assertSafe(abs);
     const root = this.root(abs);
-    if (root) return root;
+    if (!approvedTarget && root) return root;
     if (approvedTarget && inside(abs, approvedTarget)) return approvedTarget;
     throw new FileGuardError("VSH_E_FS_OUT_OF_ROOTS", "工作区外路径需单次批准");
   }
+}
+
+const HIDDEN_RE = /^\./;
+/** 备份形态：~ 结尾、常见备份后缀，以及写入路径的暂存名 name.vsh-new-xxx / name.vsh-tmp-xxx（中段，非前缀）。 */
+const BACKUP_RE = /(?:~$|\.(?:bak|backup|old|orig|rej)$|\.vsh-(?:new|tmp)-[^/\\]*$)/i;
+const SKIP_DIRS = new Set(["node_modules", ".git", "__pycache__", "dist", "build", "coverage", ".cache", ".venv", "venv", "target"]);
+
+/** 条目级过滤：返回跳过类别，null 表示可进入。判定只看名字，绝不回传绝对路径。 */
+export function entrySkipKind(name: string): "hidden" | "nodeModules" | "backup" | null {
+  if (name === "node_modules") return "nodeModules";
+  if (HIDDEN_RE.test(name)) return "hidden";
+  if (BACKUP_RE.test(name)) return "backup";
+  return null;
+}
+
+/** 目录名整体跳过（node_modules、构建产物等）。 */
+function dirSkipKind(name: string): "hidden" | "nodeModules" | "backup" | null {
+  if (SKIP_DIRS.has(name)) return "nodeModules";
+  return null;
+}
+
+/**
+ * P065 路径级准入（single 单文件模式专用）：按允许根相对路径逐段检查 entrySkipKind ?? dirSkipKind，
+ * 任何一段命中即跳过——模型直接点名 `node_modules/x.js`、`dist/a.ts`、`.hidden/b.ts` 时不得因
+ * 跳过目录枚举而放开。Windows 大小写归一（FS 不区分大小写，NODE_MODULES 同样拦截）。
+ * 只看名字段，绝不回传路径；不做根边界裁决（那是 guarded 的职责，且已 realpath 化——
+ * 根内 junction 解析后的落点路径段在这里检查，绕过不了）。
+ */
+export function pathSkipKind(relPath: string): "hidden" | "nodeModules" | "backup" | null {
+  for (const seg of relPath.split(/[\\/]/)) {
+    if (seg === "" || seg === ".") continue;
+    const kind = entrySkipKind(seg) ?? dirSkipKind(seg);
+    if (kind) return kind;
+    if (process.platform === "win32") {
+      const lower = seg.toLowerCase();
+      const kindCi = entrySkipKind(lower) ?? dirSkipKind(lower);
+      if (kindCi) return kindCi;
+    }
+  }
+  return null;
 }

@@ -10,6 +10,7 @@ export interface ToolExecutionContext {
   runId: RunId;
   callId: CallId;
   signal: AbortSignal;
+  target?: string;
   approvedTarget?: string;
 }
 
@@ -26,6 +27,7 @@ export interface RegisteredTool extends ToolDescriptor {
   execute: ToolExecutor;
   /** 需要用户批准的工具登记解析器，用于生成待授权请求。 */
   resolveTarget?: TargetResolver;
+  prepareTarget?: (target: string) => Promise<string>;
   isExternal?: (target: string) => boolean;
   beforeApproval?: (ctx: ToolExecutionContext, args: Record<string, unknown>) => Promise<void>;
   preview?: (request: AuthorizationRequest, args: Record<string, unknown>) => string;
@@ -41,6 +43,8 @@ export interface DispatchResult {
 
 export class ToolDispatcher {
   readonly approval: ApprovalService;
+  // 保留本次调用的实际目标；参数摘要仍绑定模型提交的原始参数。
+  private readonly targets = new Map<RunId, Map<CallId, { original: string; target: string }>>();
   private readonly cleanups = new Set<(runId: RunId) => void>();
   private readonly tools = new Map<string, RegisteredTool>();
 
@@ -55,18 +59,32 @@ export class ToolDispatcher {
   }
 
   private action(runId: RunId, callId: CallId, tool: RegisteredTool, args: Record<string, unknown>) {
-    const target = tool.resolveTarget?.(args) ?? "";
+    const original = tool.resolveTarget?.(args) ?? "";
+    const bound = this.targets.get(runId)?.get(callId);
+    if (tool.prepareTarget && bound?.original !== original) return null;
+    const target = tool.prepareTarget ? bound!.target : original;
     const external = tool.isExternal?.(target) ?? false;
     return { runId, callId, operation: tool.name, capability: tool.capability, external,
-      normalizedTarget: external ? target : normalizeTarget(target) };
+      normalizedTarget: tool.prepareTarget || external ? target : normalizeTarget(target) };
   }
 
   async prepareCall(runId: RunId, callId: CallId, name: string, args: Record<string, unknown>, signal: AbortSignal) {
     const tool = this.tools.get(name);
     if (!tool || signal.aborted || tool.validate?.(args)) return null;
+    if (tool.prepareTarget) {
+      const original = tool.resolveTarget!(args);
+      let target: string;
+      try { target = await tool.prepareTarget(original); }
+      catch { return null; } // 未绑定时 execute 拒绝，不能退回原路径。
+      if (signal.aborted) return null;
+      let calls = this.targets.get(runId);
+      if (!calls) this.targets.set(runId, calls = new Map());
+      if (!calls.has(callId)) calls.set(callId, { original, target });
+    }
     const action = this.action(runId, callId, tool, args);
+    if (!action) return null;
     if (tool.beforeApproval && this.approval.evaluate(action) === "ask") {
-      await tool.beforeApproval({ runId, callId, signal }, args);
+      await tool.beforeApproval({ runId, callId, signal, target: action.normalizedTarget }, args);
     }
     if (signal.aborted) return null;
     return this.prepareAuthorization(runId, callId, name, args);
@@ -78,6 +96,7 @@ export class ToolDispatcher {
   }
 
   releaseRun(runId: RunId): void {
+    this.targets.delete(runId);
     this.approval.releaseRun(runId);
     for (const cleanup of this.cleanups) cleanup(runId);
   }
@@ -110,7 +129,8 @@ export class ToolDispatcher {
     // 调用意图与授权申请只在宿主这一处发布，引擎不得重复（规划 §2：授权与执行由宿主独占）。
     this.runs.publish(runId, { type: "tool_requested", runId, callId, tool: name, argsSummary: summarize(args) });
     if (tool.validate?.(args)) return null;
-    return this.approval.request(this.action(runId, callId, tool, args), args);
+    const action = this.action(runId, callId, tool, args);
+    return action && this.approval.request(action, args);
   }
 
   async execute(
@@ -132,6 +152,11 @@ export class ToolDispatcher {
     const invalid = tool.validate?.(snapshot);
     if (invalid) return { callId, ok: false, content: invalid, errorCode: "VSH_E_TOOL_FAILED" };
     const action = this.action(runId, callId, tool, snapshot);
+    if (!action) {
+      const reason = "无法确认真实路径或目标已变化，请核对路径和访问权限后重新申请";
+      this.runs.publish(runId, { type: "tool_finished", runId, callId, ok: false, summary: reason });
+      return { callId, ok: false, content: reason, errorCode: "VSH_E_FS_OUT_OF_ROOTS" };
+    }
     const outcome = this.approval.authorize(action, snapshot);
     if (outcome.kind === "deny") {
       const code: VshErrorCode =
@@ -153,7 +178,7 @@ export class ToolDispatcher {
     }
 
     try {
-      const result = await tool.execute(snapshot, { runId, callId, signal, ...(action.external ? { approvedTarget: action.normalizedTarget } : {}) });
+      const result = await tool.execute(snapshot, { runId, callId, signal, target: action.normalizedTarget, ...(action.external ? { approvedTarget: action.normalizedTarget } : {}) });
       this.runs.publish(runId, {
         type: "tool_finished",
         runId,
