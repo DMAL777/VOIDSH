@@ -331,7 +331,7 @@ test("流空闲超时：按 streamIdleTimeoutMs 切断并报失败", async () =>
     const started = Date.now();
     const result = await h.run("mock/idle-timeout", { streamIdleTimeoutMs: 400 });
     assert.equal(result.status, "failed");
-    assert.ok(result.reason === "VSH_E_GATEWAY_STREAM_INTERRUPTED" || result.reason === "VSH_E_GATEWAY_TIMEOUT", `实际：${result.reason}`);
+    assert.equal(result.reason, "VSH_E_GATEWAY_TIMEOUT", "空闲超时与上游主动断流必须区分");
     assert.ok(Date.now() - started >= 380, "不得在超时之前提前结束");
     assert.ok(Date.now() - started < 3_000, "也不得挂着不切");
   } finally {

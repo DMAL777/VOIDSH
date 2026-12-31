@@ -41,15 +41,15 @@
     </header>
 
     <section class="thread" id="thread" aria-live="polite" aria-label="对话与工具流">
-      <p class="hint">输入任务后回车发送。需要写入文件的动作会先弹出授权请求，参数被改动会重新申请。</p>
+      <p class="hint"><strong>今天想做什么？</strong>从下方输入任务。需要授权时，请核对目标和内容后再决定。</p>
     </section>
 
     <footer class="composer">
-      <textarea id="input" rows="3" placeholder="例：把一句话写进 notes/mock.txt" autocomplete="off"></textarea>
+      <textarea id="input" rows="2" aria-label="任务输入框" placeholder="输入任务，Enter 发送，Shift + Enter 换行" autocomplete="off"></textarea>
       <div class="conn-row">
         <label for="connSelect">模型连接</label>
         <select id="connSelect"></select>
-        <span class="hint">拒绝后想改主意？请重新发送修改要求，在新申请上点「批准」。</span>
+        <span class="hint">Shift + Enter 换行</span>
         <div class="buttons">
           <button id="send" class="primary" type="button">发送</button>
           <button id="stop" type="button" disabled>停止</button>
@@ -57,7 +57,7 @@
       </div>
     </footer>
 
-    <div class="status" id="status">空闲</div>
+    <div class="status" id="status" role="status">空闲</div>
   </div>
 
   <div class="right-panel" id="rightPanel">
@@ -70,13 +70,13 @@
     </div>
 
     <section class="authorizations" id="authorizations" hidden>
-      <h2>待授权</h2>
+      <h2 id="authHeading">待授权</h2>
       <div id="authList"></div>
     </section>
 
     <details class="audit" open>
-      <summary>出口审计（模型节点的每次请求）</summary>
-      <pre id="egress">（点我刷新）</pre>
+      <summary>模型请求记录</summary>
+      <pre id="egress">展开标题可刷新记录</pre>
     </details>
   </div>
 

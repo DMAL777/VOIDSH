@@ -129,7 +129,7 @@ const handler = async (req, res) => {
   });
 
   const reply = model === "mock/tool"
-    ? "文件写入已确认，工具回路闭合。"
+    ? "工具回路闭合，请以工具卡片显示的执行结果为准。"
     : "这是来自模拟推理节点的流式回复：一、二、三。";
   send(res, chunk(model, { role: "assistant" }));
   for (const piece of reply.match(/.{1,6}/gu) ?? []) {

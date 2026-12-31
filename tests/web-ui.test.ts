@@ -289,7 +289,7 @@ function buildDocument(): Doc {
   const html = readFileSync(path.join(rootDir, "apps", "web", "public", "index.html"), "utf8");
   const byId = new Map<string, Node3>();
   const root = makeNode("body");
-  for (const match of html.matchAll(/<(button|input|textarea|select|div|span|pre|details|section|p)\b[^>]*id="([^"]+)"/g)) {
+  for (const match of html.matchAll(/<(button|input|h2|textarea|select|div|span|pre|details|section|p)\b[^>]*id="([^"]+)"/g)) {
     const node = makeNode(match[1]!);
     const id = match[2]!;
     node.attrs.set("id", id);
@@ -2036,12 +2036,16 @@ test("手动打开待审会话：一次快照恢复审批并从末位续传，�
     assert.equal(reads.filter(path => path === route).length, 1);
     assert.ok(!reads.includes(`/api/authorizations/${request}/preview`));
     assert.equal(ui.authCards(request).length, 1);
+    assert.equal(ui.byId.get("pendingBadge")!.textContent, "1");
+    assert.equal(ui.byId.get("authHeading")!.textContent, "待授权 · 1");
     assert.equal(ui.sources[0]?.openedSince[0], cursor);
     assert.equal(submitAttempts(ui), 0);
     ui.byId.get("stop")!.dispatch("click");
     await ui.settle();
     assert.equal(h.runtime.status(id), "cancelled");
     assert.equal(ui.authCards(request).filter(card => !card.classList.contains("settled")).length, 0);
+    assert.equal(ui.byId.get("pendingBadge")!.textContent, "");
+    assert.equal(ui.byId.get("authHeading")!.textContent, "审批记录");
   } finally { await h.stop(); }
 });
 

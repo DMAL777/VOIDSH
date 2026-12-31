@@ -8,7 +8,7 @@
   --line: #d8dce2;
   --text: #1c2128;
   --muted: #57606a;
-  --dim: #8b949e;
+  --dim: #636e7b;
   --accent: #2f6feb;
   --accent-soft: #dbe7ff;
   --ok: #1a7f37;
@@ -28,7 +28,7 @@
     --line: #2c333b;
     --text: #e6e9ec;
     --muted: #9aa4af;
-    --dim: #6b7680;
+    --dim: #99a6b5;
     --accent: #6ea8fe;
     --accent-soft: #1c3050;
     --ok: #3fb950;
@@ -45,7 +45,7 @@
   --line: #2c333b;
   --text: #e6e9ec;
   --muted: #9aa4af;
-  --dim: #6b7680;
+  --dim: #99a6b5;
   --accent: #6ea8fe;
   --accent-soft: #1c3050;
   --ok: #3fb950;
@@ -68,7 +68,8 @@ html, body {
 
 .app {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
 }
@@ -131,7 +132,8 @@ html, body {
   background: none;
   color: var(--muted);
   font-size: 12px;
-  font-family: ui-monospace, Consolas, monospace;
+  flex: none;
+  font-family: inherit;
   text-align: left;
   text-overflow: ellipsis;
   overflow: hidden;
@@ -145,6 +147,7 @@ html, body {
 .main {
   display: flex;
   flex-direction: column;
+  min-height: 0;
   min-width: 0;
   height: 100%;
 }
@@ -158,7 +161,7 @@ html, body {
   background: var(--panel);
   flex-shrink: 0;
 }
-.topbar-spacer { flex: 1; }
+.topbar-spacer { display: none; }
 .icon-btn {
   position: relative;
   display: inline-flex;
@@ -203,7 +206,9 @@ html, body {
   flex: 1;
   overflow-y: auto;
   padding: 16px 0 8px;
-  scroll-behavior: smooth;
+  min-height: 0;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
 }
 .thread > * {
   max-width: 860px;
@@ -285,35 +290,42 @@ html, body {
 /* 输入区：自增高 textarea，宽度与对话阅读列一致 */
 .composer {
   flex-shrink: 0;
-  border-top: 1px solid var(--line);
+  width: min(860px, calc(100% - 32px));
+  margin: 8px auto 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 4px 16px #162e5010;
   background: var(--panel);
-  padding: 10px 0 6px;
+  padding: 4px 10px 10px;
 }
 .composer > * {
   max-width: 860px;
   margin-left: auto;
   margin-right: auto;
-  width: calc(100% - 32px);
+  width: 100%;
 }
 #input {
   display: block;
   width: 100%;
-  min-height: 72px;
-  max-height: 200px;
+  min-height: min(70px, 22dvh);
+  max-height: min(200px, 28dvh);
   resize: none;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg);
+  padding: 10px 6px;
+  border: none;
+  background: transparent;
   color: var(--text);
   font: inherit;
   outline: none;
 }
-#input:focus { border-color: var(--accent); }
+.composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.thread > .hint { text-align: center; margin-top: min(18dvh, 160px); }
+.thread > .hint strong { display: block; color: var(--text); font-size: 24px; margin-bottom: 8px; }
+.conn-row select { flex: 1; min-width: 0; }
+.buttons { margin-left: auto; }
 .conn-row {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
   margin-top: 8px;
 }
@@ -342,16 +354,19 @@ html, body {
 }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: #265fd0;
+  border-color: #265fd0;
   color: #fff;
 }
 .status {
   flex-shrink: 0;
-  padding: 4px 16px 8px;
+  padding: 6px 16px 8px;
+  overflow-wrap: anywhere;
+  max-height: 12dvh;
+  overflow-y: auto;
   font-size: 12px;
   color: var(--muted);
-  background: var(--panel);
+  background: transparent;
 }
 
 /* 右面板：360px 可收起 */
@@ -372,6 +387,7 @@ button.primary {
   overflow: hidden;
 }
 .right-panel-head {
+  position: sticky; top: 0; z-index: 1; background: var(--panel);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -396,6 +412,7 @@ button.primary {
 .auth .verdict { font-weight: 600; font-size: 13px; margin-bottom: 6px; }
 .auth .row { font-size: 12px; color: var(--muted); margin-bottom: 2px; overflow-wrap: anywhere; }
 .auth .preview {
+  white-space: pre-wrap;
   margin: 6px 0;
   padding: 6px 10px;
   background: var(--bg);
@@ -473,4 +490,19 @@ button.primary {
 
 @media (prefers-reduced-motion: reduce) {
   .sidebar, .right-panel, .thread { transition: none; scroll-behavior: auto; }
+}
+.collapsed { pointer-events: none; visibility: hidden; }
+.main { container-type: inline-size; }
+@container (max-width: 650px) {
+  .conn-row .hint, .conn-row label { display: none; }
+  .composer { width: calc(100% - 20px); }
+  .buttons button { padding: 7px 11px; }
+  .conn-row select { height: 34px; }
+  #input { font-size: 16px; }
+}
+.auth button { padding: 6px 14px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.auth .ghost { background: var(--panel); color: var(--text); }
+@media (max-width: 1040px) {
+  .sidebar, .sidebar-inner { min-width: 0; width: min(85vw, var(--sidebar-width)); }
+  .sidebar.collapsed { width: min(85vw, var(--sidebar-width)); }
 }

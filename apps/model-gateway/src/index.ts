@@ -316,7 +316,7 @@ export class ModelGateway {
       const armIdle = () => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
-          onFailure?.("VSH_E_GATEWAY_STREAM_INTERRUPTED", "流空闲超时：上游不再产出");
+          onFailure?.("VSH_E_GATEWAY_TIMEOUT", "流空闲超时：上游不再产出");
           abortFrom(new Error("stream idle"));
         }, connection.spec.streamIdleTimeoutMs);
       };

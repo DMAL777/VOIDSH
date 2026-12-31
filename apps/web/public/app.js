@@ -31,32 +31,36 @@ const pendingBadgeEl = document.getElementById("pendingBadge");
 const isNarrow = () => typeof window !== "undefined" && typeof window.matchMedia === "function"
   ? window.matchMedia("(max-width: 1040px)").matches : false;
 
-function paintBackdrop() {
-  if (!backdropEl) return;
-  backdropEl.hidden = !(isNarrow() && sidebarEl && !sidebarEl.classList.contains("collapsed"));
+// 跨断点收起抽屉，窄屏只允许一侧打开。
+let narrow = isNarrow();
+function showPanels(left, right) {
+  for (const [panel, toggle, open] of [[sidebarEl, sidebarToggleBtn, left], [rightPanelEl, rightToggleBtn, right]]) {
+    if (!panel) continue;
+    panel.classList.toggle("collapsed", !open);
+    panel.inert = !open;
+    toggle?.setAttribute?.("aria-expanded", String(open));
+  }
+  if (backdropEl) backdropEl.hidden = !narrow || !(left || right);
 }
-sidebarToggleBtn?.addEventListener("click", () => {
-  sidebarEl?.classList.toggle("collapsed");
-  paintBackdrop();
-});
-backdropEl?.addEventListener("click", () => {
-  sidebarEl?.classList.add("collapsed");
-  paintBackdrop();
-});
-function setRightPanel(open) {
-  rightPanelEl?.classList.toggle("collapsed", !open);
+const visible = panel => !!panel && !panel.classList.contains("collapsed");
+function setRightPanel(open) { showPanels(!narrow && visible(sidebarEl), open); }
+function closeDrawers() {
+  if (narrow) showPanels(false, false);
+  input.focus?.({ preventScroll: true });
 }
-rightToggleBtn?.addEventListener("click", () => {
-  setRightPanel(!!rightPanelEl && rightPanelEl.classList.contains("collapsed"));
+sidebarToggleBtn?.addEventListener("click", () => showPanels(!visible(sidebarEl), !narrow && visible(rightPanelEl)));
+rightToggleBtn?.addEventListener("click", () => setRightPanel(!visible(rightPanelEl)));
+rightCloseBtn?.addEventListener("click", () => { setRightPanel(false); input.focus?.(); });
+backdropEl?.addEventListener("click", closeDrawers);
+window.addEventListener("keydown", e => { if (narrow && e.key === "Escape" && !e.isComposing) closeDrawers(); });
+window.addEventListener("resize", () => {
+  if (narrow !== isNarrow()) {
+    narrow = isNarrow();
+    showPanels(!narrow, !narrow);
+  }
+  fitInput();
 });
-rightCloseBtn?.addEventListener("click", () => setRightPanel(false));
-window.addEventListener?.("resize", paintBackdrop);
-// 移动端首屏默认收折两栏，避免遮挡对话区；新待审到达时仍会强制展开右面板。
-if (isNarrow()) {
-  sidebarEl?.classList.add("collapsed");
-  rightPanelEl?.classList.add("collapsed");
-}
-paintBackdrop();
+showPanels(!narrow, !narrow);
 
 // 待审必须可见：有新待授权就展开右面板，并在右面板开关上挂计数角标。
 function updatePendingBadge() {
@@ -66,16 +70,14 @@ function updatePendingBadge() {
   const pending = cards.filter((card) => !card.classList.contains("settled")).length;
   pendingBadgeEl.textContent = pending > 0 ? String(pending) : "";
   pendingBadgeEl.hidden = pending === 0;
+  const heading = document.getElementById("authHeading");
+  if (heading) heading.textContent = pending ? `待授权 · ${pending}` : "审批记录";
 }
 function resetSessionPanels() {
   authList.replaceChildren();
   authBox.hidden = true;
   updatePendingBadge();
-  if (isNarrow()) {
-    sidebarEl?.classList.add("collapsed");
-    setRightPanel(false);
-    paintBackdrop();
-  }
+  closeDrawers();
 }
 function revealAuthorizations() {
   setRightPanel(true);
@@ -135,14 +137,24 @@ let storeFailure = false;
 // inputEditVersion 由全局一次性 input 监听计数，失败时据此判断用户提交后是否动过输入框。
 let submitDraft = null;
 let inputEditVersion = 0;
-input.addEventListener("input", () => {
-  inputEditVersion += 1;
-  // 自增高：上限 200px（与 CSS max-height 一致）。测试桩节点没有 style 属性，先探测再写。
-  if (input.style) {
-    input.style.height = "auto";
-    input.style.height = `${Math.min(input.scrollHeight || 0, 200)}px`;
-  }
+function fitInput() {
+  if (!input.style) return;
+  input.style.height = "auto";
+  if (input.value) input.style.height = `${Math.min(input.scrollHeight + 2, 200)}px`;
+}
+input.addEventListener("input", () => { inputEditVersion += 1; fitInput(); });
+let followTail = true;
+thread.addEventListener("scroll", () => {
+  followTail = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 48;
 });
+function scrollToTail() {
+  followTail = true;
+  thread.scrollTop = thread.scrollHeight;
+}
+if (typeof MutationObserver !== "undefined") {
+  new MutationObserver(() => { if (followTail) scrollToTail(); })
+    .observe(thread, { childList: true, subtree: true, characterData: true });
+}
 // P077：会话视图版本——有效提交开始、新建会话、手动切换成功（即使同 ID）都 +1；
 // 启动 restoreConversation 在 await 后写视图前校验版本，旧 GET 迟到即作废，不覆盖新视图。
 let conversationVersion = 0;
@@ -349,7 +361,6 @@ function renderAuthorization(request, previewText) {
   callIdByRequest.set(request.id, request.callId);
   statusLine.textContent = "等待授权";
   authBox.hidden = false;
-  revealAuthorizations();
   const card = el("div", "auth");
   card.dataset.request = request.id;
   card.append(el("div", "verdict", "等待你的决定"));
@@ -396,6 +407,8 @@ function renderAuthorization(request, previewText) {
   }
   card.append(actions);
   authList.append(card);
+  revealAuthorizations();
+  card.scrollIntoView?.({ block: "nearest" });
   // 预览只在请求 pending 期间可取；决定/过期后宿主返回 null。只用 textContent 展示，绝不注入 HTML。
   // 迟到应答先复查：卡片已被同 id 新卡替换或已定案（settled）就直接丢弃，不让预览复活一张已决定的卡。
   const isCurrent = () => authList.querySelector(`[data-request="${request.id}"]`) === card && !card.classList.contains("settled");
@@ -477,7 +490,7 @@ function paintConnection() {
     ? " · 事件流已永久关闭（多次重连失败），请刷新页面恢复"
     : streamInterrupted ? " · 事件流中断，正在按已确认位置重连" : streamReconnected ? " · 事件流已重连" : "";
   if (storeFailure) suffix += " · 恢复记录没存下（刷新后不能续传）";
-  connLine.textContent = `${connectionSummary}${suffix}`;
+  connLine.textContent = suffix ? suffix.slice(3) : connectionSummary;
 }
 
 /** 永久关闭：停掉这条流并释放引用。只置 streamDead 不 close 的话，原生
@@ -602,12 +615,13 @@ function requestStop(id) {
 function restoreSubmitDraft() {
   if (submitDraft !== null && inputEditVersion === submitDraft.version && input.value === "") {
     input.value = submitDraft.text;
+    fitInput();
   }
   submitDraft = null;
 }
 
 async function submit() {
-  if (!token || !session) return;
+  if (!token || !session) { statusLine.textContent = "尚未连接宿主，请确认服务已启动后刷新。草稿未发送。"; return; }
   // 启动恢复、提交在途、运行中统一挡住重复提交；输入保留，让用户看清还没发出去。
   if (busy) {
     statusLine.textContent = runId ? "上一次任务还在运行" : "正在提交，请稍候";
@@ -627,6 +641,8 @@ async function submit() {
   // 提交一开始就清掉旧的活动身份：恢复失败残留的编号不得在提交在途时被停止命中。
   runId = null;
   input.value = "";
+  fitInput();
+  followTail = true;
   sendBtn.disabled = true;
   stopBtn.disabled = false;
   blocks.clear();
@@ -661,6 +677,8 @@ async function submit() {
   }
   submitDraft = null;
   runId = body.runId;
+  rememberTitle(session, prompt);
+  renderSessionList();
   lastSeq = 0;
   writeStore(runId);
   // 新任务拿到全新的流：上一轮的断线/永久关闭痕迹全部作废。
@@ -689,6 +707,7 @@ document.getElementById("newSession")?.addEventListener("click", async () => {
     const result = await api("/api/sessions", { method: "POST", body: "{}" });
     if (!result?.session?.id) throw new Error("未取得会话编号");
     session = result.session.id;
+    sessionDates.set(session, result.session.createdAt);
   } catch (error) {
     statusLine.textContent = `新建失败：${describeError(error)}`;
     return;
@@ -698,6 +717,7 @@ document.getElementById("newSession")?.addEventListener("click", async () => {
   thread.replaceChildren();
   try { localStorage.removeItem(STORE_KEY); } catch {}
   resetSessionPanels();
+  if (searchEl) searchEl.value = "";
   statusLine.textContent = `新会话 ${session} 已就绪`;
   // 新会话身份立即可见：把新编号插到列表并高亮，不必等下一次刷新。
   if (!sessionIds.includes(session)) sessionIds = [session, ...sessionIds];
@@ -779,6 +799,7 @@ async function openSession(id) {
     thread.replaceChildren();
     // P078：改用共享渲染函数（msg 风格 + history-message 保留空白），文案与截断提示不变。
     for (const el of historyMessageEls(data.messages ?? [])) thread.appendChild(el);
+    rememberHistory(id, data.messages ?? []);
     statusLine.textContent = `已恢复会话 ${id}，可继续发送`;
     // 快照里遗留的待审请求也要亮出来（待审必须可见）；事件流里的重复投递按 requestId 归一。
     // 预览取自快照 previews，一次取齐，不再对每条待审额外 GET preview。
@@ -834,6 +855,7 @@ async function restoreConversation() {
     thread.replaceChildren();
     // P078：改用共享渲染函数，版本保护与清理时序（blocks/callIdByRequest/thread 先清后填）不变。
     for (const el of historyMessageEls(msgs)) thread.appendChild(el);
+    rememberHistory(session, msgs);
   } catch {
     /* 替身/离线环境静默 */
   }
@@ -845,20 +867,40 @@ async function refreshSessions() {
     if (!res.ok) return;
     const data = await res.json();
     sessionIds = data.sessions ?? [];
+    for (const row of data.metadata ?? []) sessionDates.set(row.id, row.createdAt);
   } catch { /* 替身/离线环境静默 */ }
   renderSessionList();
 }
 /** 会话栏渲染：搜索框按子串过滤（不区分大小写），当前会话高亮。 */
 let sessionIds = [];
+// 标题仅在当前页面内存中生成，不把对话正文写入浏览器存储。
+const titles = new Map(), sessionDates = new Map();
+function rememberTitle(id, text) {
+  if (!titles.has(id) && text.trim()) titles.set(id, Array.from(text.trim().replace(/\s+/g, " ")).slice(0, 32).join(""));
+}
+function rememberHistory(id, messages) {
+  const first = messages.find(m => m.role === "user");
+  if (first) rememberTitle(id, messageText(first));
+  renderSessionList();
+  scrollToTail();
+}
+function sessionName(id) {
+  const date = sessionDates.get(id);
+  if (!date) return titles.get(id) || id;
+  const stamp = new Date(date).toLocaleString("zh-CN", { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit" });
+  return titles.get(id) || `会话 · ${stamp} · ${id.slice(-4)}`;
+}
 function renderSessionList() {
   if (!sessionListEl) return;
   const keyword = (searchEl?.value ?? "").trim().toLowerCase();
   sessionListEl.replaceChildren();
   for (const id of sessionIds) {
-    if (keyword && !id.toLowerCase().includes(keyword)) continue;
+    const name = sessionName(id);
+    if (keyword && !`${name} ${id}`.toLowerCase().includes(keyword)) continue;
     const b = document.createElement("button");
     b.type = "button";
-    b.textContent = id;
+    b.textContent = name;
+    b.title = `${name} · ${id}`;
     if (id === session) b.classList.add("active");
     b.addEventListener("click", () => { void openSession(id); });
     sessionListEl.appendChild(b);
@@ -924,10 +966,15 @@ async function boot() {
     option.textContent = `${c.id} · ${c.modelId}`;
     connSelect.append(option);
   }
-  connectionSummary = connections
-    .map((c) => `${c.id} → ${new URL(c.baseUrl).host} · 模型 ${c.modelId} · 凭据引用 ${c.credentialRef}`)
-    .join("；");
-  paintConnection();
+  function describeConnection() {
+    const selected = connections.find(c => c.id === connSelect.value) ?? connections[0];
+    connectionSummary = selected ? `${selected.modelId} · ${new URL(selected.baseUrl).host}` : "没有可用连接";
+    connLine.title = selected ? `${selected.id} · ${connectionSummary} · 凭据引用 ${selected.credentialRef}` : connectionSummary;
+    paintConnection();
+  }
+  connSelect.addEventListener("change", describeConnection);
+  describeConnection();
+  renderSessionList();
 
   // 刷新恢复：按 localStorage 里的 runId + seq 向宿主续传事件，不重新提交任务。
   let stored = null;
