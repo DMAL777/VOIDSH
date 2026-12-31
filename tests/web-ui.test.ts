@@ -164,6 +164,7 @@ interface Node3 {
   appendChild(child: Node3): Node3;
   replaceChildren(...children: Node3[]): void;
   append(...children: Node3[]): void;
+  prepend(child: Node3): void;
   addEventListener(type: string, handler: (event: DomEvent) => unknown): void;
   removeEventListener(type: string, handler: (event: DomEvent) => unknown): void;
   dispatch(type: string, event?: DomEvent): void;
@@ -267,6 +268,7 @@ function makeNode(tag: string): Node3 {
       for(const old of node.children)old.parent=null;
       node.children.length=0;node.append(...children);
     },
+    prepend(child) { child.parent = node; node.children.unshift(child); },
     append(...children: Node3[]): void {
       for (const child of children) child.parent = node;
       node.children.push(...children);
@@ -292,8 +294,7 @@ interface Doc {
 }
 
 /** 按 index.html 里真实存在的 id 建 DOM，避免测试自己造一套页面结构。 */
-function buildDocument(): Doc {
-  const html = readFileSync(path.join(rootDir, "apps", "web", "public", "index.html"), "utf8");
+function buildDocument(html: string): Doc {
   const byId = new Map<string, Node3>();
   const root = makeNode("body");
   for (const match of html.matchAll(/<(button|input|h2|textarea|select|div|span|pre|details|section|p)\b[^>]*id="([^"]+)"/g)) {
@@ -434,6 +435,7 @@ interface ViewContext {
   listen(node: Node3, event: string, handler: () => void): void;
   cleanup(fn: () => void): void;
   read(): unknown;
+  watch(handler: (snapshot: unknown) => void): void;
   actions: { edit(text: string): void; decide(id: string, decision: string): void };
 }
 interface Page {
@@ -457,6 +459,7 @@ interface Page {
 type HostReply = { status: number; body: string };
 
 interface PageControls {
+  omit?: string[];
   /** 拦下写请求：只有调用 next() 才真的打到宿主，用来制造「在途」窗口或模拟网络异常。 */
   intercept?(to: string, body: string | undefined, next: () => Promise<HostReply>): Promise<HostReply>;
   /** 让 localStorage.setItem 抛错，模拟存储异常。 */
@@ -469,7 +472,13 @@ async function loadPage(
   storage: Map<string, string> = new Map(),
   controls: PageControls = {},
 ): Promise<Page> {
-  const { document, byId } = buildDocument();
+  const publicDir = path.join(rootDir, 'apps', 'web', 'public');
+  let html = readFileSync(path.join(publicDir, 'index.html'), 'utf8');
+  for (const name of controls.omit ?? []) {
+    html = html.replace(new RegExp(`<!-- view:${name} -->.*?<!-- /view:${name} -->`, 'gs'), '');
+    assert.ok(!html.includes(`/views/${name}/`));
+  }
+  const { document, byId } = buildDocument(html);
   const sources: FakeSource[] = [];
   const posts: { path: string; body: string; status: number; response: string }[] = [];
   const attempts: { path: string; body: string }[] = [];
@@ -525,6 +534,9 @@ async function loadPage(
       list.push(handler);
       windowListeners.set(type, list);
     },
+    removeEventListener(type: string, handler: () => void): void {
+      windowListeners.set(type, (windowListeners.get(type) ?? []).filter(fn => fn !== handler));
+    },
     setTimeout,
     clearTimeout,
   };
@@ -539,7 +551,8 @@ async function loadPage(
     URL,
     console,
   };
-  const script = ["ui-plugins.js", "builtin-views.js", "builtin-policy.js", "app.js"].map(file => readFileSync(path.join(rootDir, "apps", "web", "public", file), "utf8")).join("\n");
+  const script = Array.from(html.matchAll(/<script src="\/([^"]+)"/g),
+    match => readFileSync(path.join(publicDir, match[1]!), 'utf8')).join('\n');
   runInNewContext(script, sandbox, { filename: "apps/web/public/app.js" });
   await new Promise((resolve) => setTimeout(resolve, 80));
 
@@ -2269,5 +2282,78 @@ test('视图插件：待审批期间换面板保留同一卡片和流，决定�
     await page.settle();
     assert.equal(page.attempts.filter(x => x.path.includes('/authorizations/')).length, 1);
     for (const source of page.sources) source.close();
+  } finally { await h.stop(); }
+});
+
+const views = ['workspace', 'sessions', 'chat', 'approval'];
+for (const omitted of views) test(`裁剪 ${omitted} 脚本和专属 DOM 后，剩余视图可恢复和处理任务`, async () => {
+  const h = await startHttpHost({ modelId: 'mock/tool' });
+  try {
+    const user = await h.loadPage(), runId = await startAwaitingRun(h, user);
+    const id = await waitForPending(h, user, runId);
+    const page = await loadPage(h, user, storedRun(runId), { omit: [omitted] });
+    try {
+      assert.deepEqual(Array.from(page.plugins.list(), plugin => plugin.slot), views.filter(name => name !== omitted));
+      assert.ok(page.byId.has(`${omitted}Slot`) && !page.byId.has(`${omitted}View`));
+      const undo = page.plugins.register({ slot: omitted, id: 'replacement', mount(ctx) {
+        assert.ok(ctx.read());
+        ctx.root.textContent = '替代实现';
+      } });
+      assert.ok(page.plugins.list().some(p => p.slot === omitted && p.id === 'replacement'));
+      undo();
+      assert.ok(!page.plugins.list().some(p => p.slot === omitted));
+      assert.equal(page.sources.length, 1);
+      assert.equal(page.attempts.length, 0);
+      if (omitted !== 'workspace') assert.equal(page.byId.get('workspaceSelect')!.disabled, false);
+      if (omitted !== 'sessions') assert.equal(page.byId.get('sessionSearch')!.listeners.get('input')?.length, 1);
+      if (omitted !== 'chat') assert.match(page.byId.get('thread')!.querySelector('.result')!.textContent, /等待授权/);
+      if (omitted === 'approval') {
+        assert.equal(page.byId.has('pendingBadge'), false);
+        page.sources[0]!.deliver({ seq: 500, event: { runId, type: 'authorization_decided', requestId: id, decision: 'denied' } });
+        assert.match(page.byId.get('thread')!.querySelector('.result')!.textContent, /已拒绝/);
+        assert.equal(page.attempts.length, 0);
+      } else {
+        const card = page.authCards(id)[0]!;
+        card.querySelectorAll('button')[1]!.dispatch('click');
+        await page.settle(450);
+        assert.equal(page.attempts.length, 1);
+        assert.equal(page.attempts[0]!.path, `/api/authorizations/${id}`);
+        assert.equal(card.querySelector('.verdict')!.textContent, '已拒绝');
+      }
+    } finally { page.fireWindowEvent('pagehide'); }
+  } finally { await h.stop(); }
+});
+
+test('替换聊天时只更新 Store，隐藏节点不收流、不提供数据，恢复后补齐正文', async () => {
+  const h = await startHttpHost({ modelId: 'mock/tool' });
+  try {
+    const user = await h.loadPage(), runId = await startAwaitingRun(h, user);
+    await waitForPending(h, user, runId);
+    const page = await loadPage(h, user, storedRun(runId));
+    try {
+      let ctx!: ViewContext, updates = 0;
+      const restore = page.plugins.register({ slot: 'chat', id: 'probe', mount(value) {
+        ctx = value;
+        value.watch(() => updates++);
+      } });
+      const input = page.byId.get('input')!;
+      input.value = '隐藏输入';
+      ctx.actions.edit('独立草稿');
+      page.sources[0]!.deliver({ seq: 500, event: { runId, type: 'text_delta', messageId: 'probe', delta: '替换期间新增' } });
+      const snapshot = () => ctx.read() as { draft: string; messages: { text: string; messageId?: string; runId?: string; callId?: string }[] };
+      assert.ok(updates >= 2);
+      assert.equal(input.value, '隐藏输入');
+      assert.equal(snapshot().draft, '独立草稿');
+      assert.doesNotMatch(page.threadText(), /替换期间新增/);
+      assert.equal(snapshot().messages.at(-1)!.messageId, 'probe');
+      assert.equal(snapshot().messages.at(-1)!.runId, runId);
+      assert.ok(snapshot().messages.some(row => row.callId && row.runId === runId));
+      snapshot().messages.at(-1)!.text = '篡改副本';
+      assert.equal(snapshot().messages.at(-1)!.text, '替换期间新增');
+      restore();
+      assert.match(page.threadText(), /替换期间新增/);
+      assert.equal(input.value, '独立草稿');
+      assert.equal(page.attempts.length, 0);
+    } finally { page.fireWindowEvent('pagehide'); }
   } finally { await h.stop(); }
 });

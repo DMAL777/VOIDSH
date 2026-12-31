@@ -161,6 +161,22 @@ export class SQLiteStore implements SessionRepository {
     if (!result.changes) throw new Error("missing run");
   }
 
+  /** 仅由拥有此库的宿主启动时调用，普通查询和重开连接不触发恢复。 */
+  recoverInterrupted(): ReadonlySet<string> {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db.prepare(`UPDATE runs SET status='failed', reason='VSH_E_ENGINE_UNAVAILABLE'
+        WHERE status IN ('queued','running','awaiting_authorization') RETURNING run_id`).all();
+      this.db.prepare("UPDATE approvals SET decision='denied', resolvedAt=? WHERE decision IS NULL")
+        .run(new Date().toISOString());
+      this.db.exec("COMMIT");
+      return new Set(rows.map(row => String(row.run_id)));
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   async journal(): Promise<RunJournalEntry[]> {
     // 只取所属会话最后一条助手消息的停止原因，无需逐会话加载历史。
     return this.db.prepare(`SELECT run_id AS runId, session_id AS sessionId, status, reason, reply,

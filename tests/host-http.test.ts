@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request as httpRequest, type ServerResponse } from "node:http";
-import { mkdirSync, readFileSync, existsSync, realpathSync, renameSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, existsSync, realpathSync, renameSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -55,6 +55,7 @@ interface HttpHost {
 async function startHttpHost(
   options: {
     profiles?: boolean;
+    omitApproval?: boolean;
     configPortOffset?: number;
     configPort?: number;
     configHost?: string;
@@ -68,6 +69,9 @@ async function startHttpHost(
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const mockPort = (server.address() as AddressInfo).port;
   const scratch = mkdtempSync(path.join(os.tmpdir(), "voidsh-host-http-"));
+  if (options.omitApproval) cpSync(path.join(rootDir, "apps", "web", "public"), path.join(scratch, "public"), {
+    recursive: true, filter: src => path.basename(src) !== "approval",
+  });
   process.env.VSH_TEST_KEY = "local-mock-key";
   const connection: ModelConnectionSpec = {
     id: "local-mock",
@@ -125,7 +129,7 @@ async function startHttpHost(
     host: options.configHost ?? "127.0.0.1",
     // 默认按真实监听端口配置；configPort 用来单独验 Host/Origin 的端口语义（监听端口仍随机）。
     port: options.configPort ?? port + (options.configPortOffset ?? 0),
-    webRoot: path.join(rootDir, "apps", "web", "public"),
+    webRoot: options.omitApproval ? path.join(scratch, "public") : path.join(rootDir, "apps", "web", "public"),
   });
 
   const call = (
@@ -435,7 +439,7 @@ test("未授权探测之后，已有会话仍可读写", async () => {
 test("静态资源不下发令牌：/app.js 与 /styles.css 不带 set-cookie", async () => {
   const h = await startHttpHost();
   try {
-    for (const asset of ["/ui-plugins.js", "/builtin-views.js", "/builtin-policy.js", "/app.js", "/styles.css"]) {
+    for (const asset of ["/ui-plugins.js", "/store.js", "/views/workspace/index.js", "/views/sessions/index.js", "/views/chat/index.js", "/views/approval/index.js", "/app.js", "/styles.css"]) {
       const reply = await h.call(asset);
       assert.equal(reply.status, 200, `${asset} 要能加载`);
       assert.equal(
@@ -1151,5 +1155,17 @@ test('1E：并发会话按创建目录审批和执行，移除注册不改变 cw
     assert.equal((await bootstrap()).workspaces[0].status, 'missing-dir');
     assert.equal((await post('sessions', {workspaceId:b.workspaceId})).status, 400);
     assert.equal(JSON.parse((await post('runs', {session:b.session, prompt:'继续'})).body).error, 'VSH_E_WORKSPACE_INVALID');
+  } finally { await h.stop(); }
+});
+
+test('静态页面在缺失审批视图目录时移除该脚本与专属节点，其他入口仍可用', async () => {
+  const h = await startHttpHost({ omitApproval: true });
+  try {
+    const page = await h.call('/');
+    assert.equal(page.status, 200);
+    assert.doesNotMatch(page.body, /views\/approval|view:approval|id="pendingBadge"/);
+    assert.ok(page.body.includes('/views/chat/index.js'));
+    assert.equal((await h.call('/views/approval/index.js')).status, 404);
+    assert.equal((await h.call('/views/chat/index.js')).status, 200);
   } finally { await h.stop(); }
 });

@@ -5,15 +5,21 @@
 ## 微内核边界（2026-12-31）
 
 - Core 只依赖 contracts。保留运行状态、事件顺序、工具注册与调度、通用拦截器和会话仓储契约。审批记录、规则、凭证和等待不属于内核；Pi 只接收调用前钩子的阻塞结果。依赖检查禁止 Core 重新引入 policy。
-- [宿主装配](apps/host/src/runtime.ts)默认启用[审批插件](apps/host/src/builtins/policy.ts)，策略实现仍复用独立的 @voidsh/policy 包。可信创建者可传 `policy: false`，只运行显式注册的工具，同时停用依赖审批快照的内置文件工具。策略启动失败不得回落到无策略。无网页或模型开关，路径保护不随审批停用。
-- [内置服务](apps/host/src/builtins/services/index.ts)按实例提供 Pi、模型网关、上下文、文件工具、工作区和 SQLite 工厂，`services` 可替换，`files: false` 可单独关闭文件工具。默认 SQLite 与工作区共享事务，改存储模型时需配套替换。默认提示词和[审批面板](apps/web/public/builtin-policy.js)在产品侧。
+- [宿主装配](apps/host/src/runtime.ts)默认启用[审批插件](apps/host/src/builtins/policy.ts)，策略实现仍复用独立的 @voidsh/policy 包。可信创建者可传 `policy: false`，在工作根内直接运行内置文件工具，仍检查版本和写入完整性。要禁用文件工具须另传 `files: false`。策略启动失败不得回落到无策略。无网页或模型开关，路径保护不随审批停用。
+- [内置服务](apps/host/src/builtins/services/index.ts)按实例提供 Pi、模型网关、上下文、文件工具、工作区和 SQLite 工厂，`services` 可替换，`files: false` 可单独关闭文件工具。默认 SQLite 与工作区共享事务，改存储模型时需配套替换。默认提示词和[审批面板](apps/web/public/views/approval/index.js)在产品侧。
 - 宿主负责生命周期、HTTP 鉴权、会话协调和审批接线。六项内置工厂与审批策略各有 Cordis 子作用域，随宿主释放，已取出的工厂和拦截器随之失效。运行中切换只覆盖工具插件及工具名单，替换存储、网关等服务仍须重建宿主。
+
+### 策略与恢复
+
+自定义策略工厂可只返回带同步拦截器的 [PolicyPort](apps/host/src/builtins/policy.ts)，需要交互时才提供等待器。宿主以请求过期时间与 120 秒上限中较早者为准。内置规则按运行和调用编号保留最严判定，异常或拒绝后不可重评放行。能力标识使用开放字符串，建议用领域前缀，未知能力在默认策略下须审批。
+
+同一 SQLite 数据目录只交给一个运行中的宿主。启动时事务性关闭遗留运行和未决审批，不重放操作。普通查询连接不会触发恢复。自定义存储可实现同步 recoverInterrupted 钩子，返回中断的运行编号集合。
 
 ## 网页视图插件
 
 右侧「会话列表」可切换工作区分组和紧凑列表，偏好保存在当前浏览器。紧凑视图平铺会话，搜索和分组在切回默认视图后恢复。工具配置和视图选择相互独立。
 
-[注册器](apps/web/public/ui-plugins.js)只接收本页可信代码。[内置视图](apps/web/public/builtin-views.js)和[审批交互](apps/web/public/builtin-policy.js)由[页面](apps/web/public/app.js)装配。`window.VoidSH.list()` 返回每个槽位的当前标识。以下示例在页面初始化后运行，调用 `undo()` 恢复上一视图。
+[注册器](apps/web/public/ui-plugins.js)只接收本页可信代码。[工作区](apps/web/public/views/workspace/index.js)、[会话](apps/web/public/views/sessions/index.js)、[聊天](apps/web/public/views/chat/index.js)和[审批](apps/web/public/views/approval/index.js)由[页面](apps/web/public/app.js)装配。`window.VoidSH.list()` 返回每个槽位的当前标识。以下示例在页面初始化后运行，调用 `undo()` 恢复上一视图。
 
 ```js
 const undo = window.VoidSH.register({
@@ -35,12 +41,12 @@ const undo = window.VoidSH.register({
 
 `mount` 同步执行，仅写自己的 `root`。用 `listen(target, event, fn)` 注册监听，`watch(fn)` 订阅后续更新，`cleanup(fn)` 登记逆序清理，也可返回清理函数。动作在挂载成功后启用，卸载后失效。挂载抛错会清理已登记的资源并保留在用视图。允许乱序撤销，移除顶层时重新挂载下一项，重新挂载失败则跳过该项。页面关闭时统一释放。插件私自创建的副作用由插件负责。
 
-页面仍维护流、会话、草稿、审批记录和部分内置 DOM 投影，替换工作区、聊天或审批时保留隐藏投影供快照与恢复使用。此接口没有安全隔离，不能加载未经审查的脚本。新增随产品发布的脚本要同步维护首页脚本顺序、宿主静态白名单、裁剪清单与页面测试。
+[Store](apps/web/public/store.js)维护会话、草稿、消息和审批状态，视图卸载后停止消费更新，恢复时从快照重绘。删除某个视图目录后，宿主页自动裁掉对应标记内的专属 DOM 和脚本，保留空槽供替代插件注册。没有审批面板时仍可通过 API 决定，超时不会批准。此接口没有安全隔离，不能加载未经审查的脚本。新增随产品发布的脚本要同步维护首页脚本顺序、宿主静态白名单、裁剪清单与页面测试。
 
 ## 工具插件与能力切换
 
 1. [注册栈](packages/core/src/registrations.ts)按名称保留覆盖顺序，每次注册返回独立、幂等的撤销函数。宿主在[插件作用域](apps/host/src/plugins.ts)中提供 `tool`、`onDispose`、`ctx` 和配置。插件可动态增删工具，`file.*` 留给内置实现。每轮固定工具描述和调用实现，撤销后仅影响新任务。旧配置最后一个运行结束后按逆序清理。
-2. 可信装配端通过 `RuntimeConfig.plugins` 提供 `catalog`、`profiles` 和 `initial`。配置的 `plugins` 按顺序列出 ID 或 `{ id, config }`，`tools` 省略时不额外过滤，空数组关闭工具。切换串行执行，候选加载失败时回收候选作用域，保留原能力和版本。插件自行产生的外部副作用无法自动回滚。
+2. 默认把原生插件的工具按外部能力 `plugin.invoke` 处理。只有宿主明确在 `trustedPlugins` 中列出的插件 ID 才能自行声明免审能力。可信装配端通过 `RuntimeConfig.plugins` 提供 `catalog`、`profiles` 和 `initial`。配置的 `plugins` 按顺序列出 ID 或 `{ id, config }`，`tools` 省略时不额外过滤，空数组关闭工具。切换串行执行，候选加载失败时回收候选作用域，保留原能力和版本。插件自行产生的外部副作用无法自动回滚。
 3. 启动时用 `VSH_PROFILE` 选择 `default`（默认）、`read`（仅 `file.read`）或 `chat`（纯对话）。右侧面板通过鉴权接口 `POST /api/profiles/switch` 提交 `{ name }`。切换影响本宿主所有会话的新任务，其他页面可点重载资源同步显示，重启按环境变量重新选择。网页不能传入模块路径、实现或权限。
 4. [适配器](apps/host/src/adapters/index.ts)只接入可信预加载模块，须显式列出工具名并启用审批。DSH 支持 `apply`、`ctx.tools.register`、`ctx.effect` 及文本渲染，Pi 支持 `registerTool` 和工具数组。默认策略对 `plugin.invoke` 按次审批。插件和宿主同进程，加载代码本身不受工具审批保护。未提供第三方沙箱、包安装、HMR 或完整上游插件 API。
 

@@ -8,7 +8,7 @@
  * - 静态资源只映射白名单文件名，不做通用目录服务。
  */
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { HttpResponses, StartRunRequest, DecisionRequest, SequencedEvent as Sequenced } from "@voidsh/contracts";
@@ -20,11 +20,13 @@ export interface HostHttpConfig {
   webRoot: string;
 }
 
+const VIEWS = ["workspace", "sessions", "chat", "approval"];
 const STATIC: Record<string, string> = {
   "/": "index.html",
   "/ui-plugins.js": "ui-plugins.js",
-  "/builtin-views.js": "builtin-views.js",
-  "/builtin-policy.js": "builtin-policy.js",
+  "/store.js": "store.js",
+  ...Object.fromEntries(VIEWS.map(name =>
+    [`/views/${name}/index.js`, `views/${name}/index.js`])),
   "/app.js": "app.js",
   "/styles.css": "styles.css",
 };
@@ -244,14 +246,26 @@ export class HostHttp {
   }
 
   private async static(res: ServerResponse, file: string): Promise<void> {
-    const body = await readFile(path.join(this.config.webRoot, file));
+    const body = await readFile(path.join(this.config.webRoot, file)).catch(error => {
+      if (file.startsWith("views/") && error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!body) { res.writeHead(404, { "cache-control": "no-store" }); res.end(); return; }
     const type = file.endsWith(".html") ? "text/html; charset=utf-8" : file.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
     if (file === "index.html") {
+      let html = body.toString("utf8");
+      for (const name of VIEWS) {
+        try { await access(path.join(this.config.webRoot, "views", name, "index.js")); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          html = html.replace(new RegExp(`<!-- view:${name} -->.*?<!-- /view:${name} -->`, "gs"), "");
+        }
+      }
       // 静态页面只设置 HttpOnly Cookie，正文不包含令牌。
       // 静态资源（app.js、styles.css）不再设 Cookie，少一处令牌出口（D1 缺陷二）。
       res.setHeader("set-cookie", `${TOKEN_COOKIE}=${this.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800`);
       res.writeHead(200, { "content-type": type, "cache-control": "no-store", "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'" });
-      res.end(body);
+      res.end(html);
       return;
     }
     res.writeHead(200, { "content-type": type, "cache-control": "no-store" });

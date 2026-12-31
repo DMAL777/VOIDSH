@@ -104,8 +104,8 @@ export interface ChatMessage {
   createdAt: string;
 }
 
-/** 能力名。扩展与工具只能引用能力，不能自行声明权限。 */
-export type Capability = "plugin.invoke" | "file.read" | "file.write.new" | "file.write.overwrite" | "net.model";
+/** 开放的能力标识（建议使用 namespace.action）。命名本身不授予权限。 */
+export type Capability = string;
 
 export interface AuthorizationRequest {
   id: RequestId;
@@ -113,7 +113,7 @@ export interface AuthorizationRequest {
   callId: CallId;
   capability: Capability;
   operation: string;
-  /** 规范化后的绝对目标（分隔符统一、无 .. 、大小写按本机文件系统语义折叠）。 */
+  /** 工具与拦截器约定的规范化目标。 */
   normalizedTarget: string;
   /** 参数摘要，用于「参数改变必须重批」。 */
   argsDigest: string;

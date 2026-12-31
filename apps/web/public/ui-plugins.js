@@ -1,5 +1,7 @@
+// 可选视图按脚本加载顺序登记，缺少脚本或专属根时不装配。
+const builtinViews = new Map();
 // 同源可信插件。候选在离屏根同步挂载，成功后才撤掉旧交互。
-function createUiPlugins(definitions) {
+function createUiPlugins(store, actions) {
   const slots = new Map();
   let changing = false, closed = false;
   function change(fn) {
@@ -35,9 +37,9 @@ function createUiPlugins(definitions) {
         },
         watch(handler) {
           if (typeof handler !== 'function') throw new TypeError('需要视图回调');
-          const update = () => { if (live && slot.current === entry) handler(port.read()); };
-          cleanup(() => slot.updates.delete(update));
-          slot.updates.add(update);
+          cleanup(store.subscribe(slot.name, () => {
+            if (live && slot.current === entry) handler(port.read());
+          }));
         },
       }));
       if (dispose?.then) {
@@ -48,28 +50,21 @@ function createUiPlugins(definitions) {
       if (root !== base) host.append(root);
     } catch (error) { release(); throw error; }
     slot.release?.();
-    base.hidden = root !== base;
+    if (base) base.hidden = root !== base;
     slot.current = entry;
     slot.release = release;
   }
-  function notify(name) {
-    const slot = slots.get(name);
-    for (const update of [...slot.updates]) {
-      try { update(); } catch (error) { console.error('视图更新失败', error); }
-    }
-  }
-  for (const [name, { mount, port }] of Object.entries(definitions)) {
-    const builtin = { id: `builtin.${name}`, mount };
-    const host = document.getElementById(`${name}Slot`);
-    const base = document.getElementById(`${name}View`);
-    const slot = { host, base, builtin, port, stack: [builtin], updates: new Set() };
+  for (const name of Object.keys(actions)) {
+    const mount = builtinViews.get(name)?.mount;
+    const host = document.getElementById(name + 'Slot');
+    const base = document.getElementById(name + 'View');
+    if (!host) continue;
+    // 空槽保留公开动作与订阅，最后一个替代实现卸载后恢复为空。
+    const builtin = base && mount ? { id: 'builtin.' + name, mount } : { id: null, mount() {} };
+    const port = { read: store.snapshots[name], actions: actions[name] };
+    const slot = { name, host, base, builtin, port, stack: [builtin] };
     slots.set(name, slot);
     change(() => activate(slot, builtin));
-    // 只观察保留的投影，插件写自己的根不会触发更新循环。
-    if (name !== 'sessions' && typeof MutationObserver !== 'undefined') {
-      slot.observer = new MutationObserver(() => notify(name));
-      slot.observer.observe(base, { subtree: true, childList: true, characterData: true, attributes: true });
-    }
   }
   function register({ slot: name, id, mount }) {
     const slot = slots.get(name);
@@ -91,15 +86,14 @@ function createUiPlugins(definitions) {
       }
     });
   }
-  const api = Object.freeze({ register, list: () => Array.from(slots, ([slot, s]) => ({ slot, id: s.current.id })) });
+  const api = Object.freeze({ register, list: () => Array.from(slots, ([slot, s]) => ({ slot, id: s.current.id })).filter(view => view.id !== null) });
   function dispose() {
     if (closed) return;
     closed = true;
     for (const slot of slots.values()) {
-      slot.observer?.disconnect();
       slot.release();
       slot.stack.length = 0;
     }
   }
-  return { api, notify, dispose };
+  return { api, dispose };
 }

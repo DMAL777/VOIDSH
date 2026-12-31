@@ -539,8 +539,7 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
   // 取消：去重集合留到 finally，但批准必须作废、在途等待必须收干净、重入必须挡住。
   assert.ok(!cancelBody.includes(".releaseRun("), "取消不得提前释放事件去重集合");
   for (const needed of [
-    'this.policy?.approval.settlePendingFor(runId, "denied");',
-    "this.policy?.auth.revokeAll(runId);",
+    "this.policy?.cancel(runId);",
     "this.runs.cancel(runId)",
     "this.canceling.has(runId)",
   ]) {
@@ -559,7 +558,7 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
   }
   assert.ok(disposeBody.includes("this.runs.markUnfinishedInterrupted()"), "dispose 必须把未收尾的 run 标中断");
   assert.ok(
-    disposeBody.includes('this.policy?.approval.settleAll("denied")') || disposeBody.includes("settlePendingFor"),
+    disposeBody.includes("this.policy?.cancel(record.runId)"),
     "dispose 必须收掉在途等待",
   );
   assert.ok(disposeBody.includes("this.runs.clearObservers()"), "dispose 必须清空订阅表");

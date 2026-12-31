@@ -24,7 +24,7 @@
  * 压到一次系统调用之间，而不是数学上的不可能。
  */
 import { constants, copyFile, link, lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import type { ToolDispatcher } from "@voidsh/core";
@@ -106,6 +106,7 @@ export class FileTools {
         ...descriptor,
         resolveTarget: this.resolveTarget,
         prepareTarget: target => this.realTarget(target),
+        bindingError: { code: "VSH_E_FS_OUT_OF_ROOTS", reason: "无法确认真实路径或目标已变化，请核对路径和访问权限后重新申请" },
         isExternal: target => !this.policy.root(target),
         validate: args => {
           const reason = descriptor.validate(args);
@@ -842,6 +843,8 @@ export class FileTools {
             await mkdir(path.dirname(abs), { recursive: true });
             // P089：mkdir 成功后若已取消，直接返回——不再开 wx（temp 未建，无需清理）。
             if (cancelled()) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消，未写入");
+            const parent = await this.checkParent(abs);
+            if (cancelled()) return fail("VSH_E_ENGINE_CANCELLED", "调用已取消，未写入");
             // 先把内容落到独占的暂存名，再用 link(temp, abs) 发布：
             // link 在目标已存在时必然 EEXIST，既不覆盖别人，也不给「先查再写」留竞态窗口；
             // 取消或失败时只清【自己建的】暂存，绝不 unlink 目标路径。
@@ -855,6 +858,11 @@ export class FileTools {
               if (cancelled()) {
                 await unlinkOwn(temp);
                 return fail("VSH_E_ENGINE_CANCELLED", "调用已取消，未写入");
+              }
+              await this.checkParent(abs, parent);
+              if (cancelled()) {
+                await unlinkOwn(temp);
+                return fail("VSH_E_ENGINE_CANCELLED", "调用已取消，未提交");
               }
               try {
                 await link(temp, abs);
@@ -1034,6 +1042,7 @@ export class FileTools {
           // 先落可恢复副本（复制而非整读；副本名独占唯一），再替换：中途失败时原内容仍在。
           let bound = false;
           try {
+            const parent = await this.checkParent(abs);
             const backup = await this.createBackup(abs, ctx.runId);
             if (cancelled()) {
               return fail("VSH_E_ENGINE_CANCELLED", "调用已取消，未覆盖（副本已保留）");
@@ -1049,6 +1058,7 @@ export class FileTools {
                 await unlinkOwn(temp);
                 return fail("VSH_E_ENGINE_CANCELLED", "调用已取消，未覆盖（副本已保留）");
               }
+              await this.checkParent(abs, parent);
               // 提交前的最后一道：重新按【路径】核验目标还是不是【覆盖执行开始时】那一份。
               // （审批前的源版本已在分支入口按 approvalVersions 绑定校验——P055。）
               let now;
@@ -1497,6 +1507,17 @@ export class FileTools {
     this.policy.assertBound(abs, resolved);
     // 同一文件在 Windows 上可能有不同的大小写写法，版本记录统一使用磁盘上的名称。
     return resolved;
+  }
+
+  // 暂存会改变目录时间戳，只比较目录设备号和文件编号。无法替代操作系统级原子绑定。
+  private async checkParent(abs: string, expected?: BigIntStats): Promise<BigIntStats> {
+    const dir = path.dirname(abs);
+    this.policy.assertBound(dir, await realpath(dir));
+    const current = await lstat(dir, { bigint: true });
+    if (!current.isDirectory() || (expected && (expected.dev !== current.dev || expected.ino !== current.ino))) {
+      throw new FileGuardError("VSH_E_FS_VERSION_CONFLICT", "父目录身份发生变化，未提交写入");
+    }
+    return current;
   }
 
   private async realTarget(abs: string): Promise<string> {

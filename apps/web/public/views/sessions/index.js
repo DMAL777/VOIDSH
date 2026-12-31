@@ -1,31 +1,13 @@
-// 内置交互与列表渲染。业务请求、流和草稿由页面持有。
-function mountWorkspace({ listen, actions }) {
-  listen(document.getElementById('workspaceSelect'), 'change', () => actions.select());
-  for (const [id, action] of [['workspaceAdd', 'create'], ['workspaceRename', 'rename'], ['workspaceRemove', 'delete']]) {
-    listen(document.getElementById(id), 'click', () => actions.manage(action));
-  }
-}
-function mountChat({ listen, actions }) {
-  const input = document.getElementById('input');
-  const thread = document.getElementById('thread');
-  listen(input, 'input', () => actions.edit(input.value));
-  listen(thread, 'scroll', () => actions.follow(thread.scrollHeight - thread.scrollTop - thread.clientHeight < 48));
-  listen(document.getElementById('send'), 'click', () => actions.submit());
-  listen(document.getElementById('stop'), 'click', () => actions.stop());
-  listen(input, 'keydown', event => {
-    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
-    event.preventDefault();
-    actions.submit();
-  });
-}
+(() => {
 function mountSessions({ listen, actions, read, watch, cleanup }) {
   const searchEl = document.getElementById('sessionSearch');
   const sessionListEl = document.getElementById('sessions');
-  if (searchEl) listen(searchEl, 'input', () => render(read()));
+  if (searchEl) listen(searchEl, 'input', () => actions.search(searchEl.value));
   cleanup(() => sessionListEl.replaceChildren());
-  function render({ sessionIds, workspaces, session, names, pendingSessions }) {
+  function render({ search, sessionIds, workspaces, session, names, pendingSessions }) {
     if (!sessionListEl) return;
-    const keyword = (searchEl?.value ?? "").trim().toLowerCase();
+    if (searchEl) searchEl.value = search;
+    const keyword = search.trim().toLowerCase();
     sessionListEl.replaceChildren();
     const ungrouped = new Set(sessionIds);
     function appendGroup(w, ids) {
@@ -79,3 +61,26 @@ function mountCompact({ root, read, watch, actions }) {
   render(read());
   watch(render);
 }
+builtinViews.set('sessions', { mount: mountSessions, setup(api) {
+const layout = document.getElementById('sessionLayout');
+if (!layout) return;
+let removeCompact;
+function changeLayout() {
+  if (layout.value === 'compact') {
+    removeCompact ??= api.register({ slot: 'sessions', id: 'builtin.compact', mount: mountCompact });
+  } else {
+    removeCompact?.();
+    removeCompact = undefined;
+  }
+  try { localStorage.setItem('vsh.sessionLayout', layout.value); } catch {}
+}
+layout.addEventListener('change', changeLayout);
+try {
+  if (localStorage.getItem('vsh.sessionLayout') === 'compact') {
+    layout.value = 'compact';
+    changeLayout();
+  }
+} catch {}
+return () => layout.removeEventListener('change', changeLayout);
+} });
+})();

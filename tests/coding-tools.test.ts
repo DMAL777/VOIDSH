@@ -1331,3 +1331,31 @@ test('编辑：歧义、无变化、非文本、超限及取消均不改盘；�
   assert.equal(await readFile(file,'utf8'),'a'); assert.equal(changes.length,0);
   assert.doesNotMatch(summarize({path,oldText:'MARK1',newText:'MARK2',query:'MARK3'}),/MARK/);
 });
+
+for (const name of ['file.write.new', 'file.edit']) test('提交前父目录身份变化时拒绝写入 '+name, async t => {
+  const { root, call, changes } = await setup(t);
+  const edit = name === 'file.edit';
+  const path = 'target.ts';
+  if (edit) await writeFile(join(root, path), 'old');
+  const { lstat, open } = fs;
+  let staged = false;
+  try {
+    fs.open = async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      if (args[1] === 'wx') staged = true;
+      return handle;
+    };
+    fs.lstat = (async (...args: unknown[]) => {
+      const stats = await Reflect.apply(lstat, fs, args);
+      if (staged && args[0] === root) stats.ino += 1n;
+      return stats;
+    }) as typeof lstat;
+    syncBuiltinESMExports();
+    const result = await call(name, edit ? { path, oldText: 'old', newText: 'new' } : { path, content: 'new' });
+    assert.ok(staged);
+    assert.equal(result.errorCode, 'VSH_E_FS_VERSION_CONFLICT', result.content);
+    assert.equal(changes.length, 0);
+  } finally { Object.assign(fs, { open, lstat }); syncBuiltinESMExports(); }
+  assert.deepEqual((await readdir(root)).sort(), edit ? ['src', path] : ['src']);
+  if (edit) assert.equal(await readFile(join(root, path), 'utf8'), 'old');
+});

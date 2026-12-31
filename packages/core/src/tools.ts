@@ -25,7 +25,10 @@ export interface RegisteredTool<T = unknown> extends ToolDescriptor {
   /** 目标解析器和异步实际目标绑定。 */
   resolveTarget?: TargetResolver;
   prepareTarget?: (target: string) => Promise<string>;
+  /** 绑定失败或目标变化时返回的公开错误，不能包含内部异常。 */
+  bindingError?: { code: VshErrorCode; reason: string };
   isExternal?: (target: string) => boolean;
+  /** 裸调度直接准备，安装拦截器时由其判断是否需要准备。 */
   beforeIntercept?: (ctx: ToolExecutionContext, args: Record<string, unknown>) => Promise<void>;
   preview?: (request: T, args: Record<string, unknown>) => string;
 }
@@ -91,7 +94,7 @@ export class ToolDispatcher<T = unknown> {
       const original = tool.resolveTarget!(args);
       let target: string;
       try { target = await tool.prepareTarget(original); }
-      catch { return null; } // 未绑定时 execute 拒绝，不能退回原路径。
+      catch { return null; } // 未绑定时 execute 拒绝，不能退回原目标。
       if (signal.aborted) return null;
       let calls = this.targets.get(runId);
       if (!calls) this.targets.set(runId, calls = new Map());
@@ -99,7 +102,7 @@ export class ToolDispatcher<T = unknown> {
     }
     const action = this.action(runId, callId, tool, args);
     if (!action) return null;
-    if (tool.beforeIntercept && this.interceptor?.needsPreparation(action)) {
+    if (tool.beforeIntercept && (!this.interceptor || this.interceptor.needsPreparation(action))) {
       await tool.beforeIntercept({ runId, callId, signal, target: action.normalizedTarget }, args);
     }
     if (signal.aborted) return null;
@@ -166,7 +169,7 @@ export class ToolDispatcher<T = unknown> {
     signal: AbortSignal,
   ): Promise<DispatchResult> {
     // 执行前先深拷贝普通参数：最终校验与真正执行共用同一快照。调用已经排下去、
-    // 异步 executor 稍后才读参数时，上游再改原对象也不能改变实际落盘的内容。
+    // 异步 executor 稍后才读参数时，上游再改原对象也不能改变执行参数。
     const snapshot = snapshotArgs(args);
     const tool = this.tools.get(name);
     if (!tool) {
@@ -178,9 +181,9 @@ export class ToolDispatcher<T = unknown> {
     if (invalid) return { callId, ok: false, content: invalid, errorCode: "VSH_E_TOOL_FAILED" };
     const action = this.action(runId, callId, tool, snapshot);
     if (!action) {
-      const reason = "无法确认真实路径或目标已变化，请核对路径和访问权限后重新申请";
+      const { code, reason } = tool.bindingError ?? { code: "VSH_E_TOOL_FAILED", reason: "工具目标未绑定或已变化" };
       this.runs.publish(runId, { type: "tool_finished", runId, callId, ok: false, summary: reason });
-      return { callId, ok: false, content: reason, errorCode: "VSH_E_FS_OUT_OF_ROOTS" };
+      return { callId, ok: false, content: reason, errorCode: code };
     }
     // 安装了拦截器就必须显式放行；插件异常或错误返回值不能等同于未安装。
     let outcome: ReturnType<ToolInterceptor<T>["check"]> | undefined;

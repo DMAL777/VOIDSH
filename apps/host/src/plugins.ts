@@ -20,6 +20,8 @@ export interface Profile {
 }
 export interface PluginConfig {
   catalog: Record<string, HostPlugin>;
+  /** 仅宿主列出的插件可自行声明免审能力；进程内代码仍须可信。 */
+  trustedPlugins?: string[];
   profiles: Record<string, Profile>;
   initial: string;
 }
@@ -62,6 +64,7 @@ export class ProfileManager {
   private queue: Promise<void> = Promise.resolve();
   private readonly catalog: Map<string, HostPlugin>;
   private readonly profiles: Map<string, Profile>;
+  private readonly trusted: Set<string>;
   private readonly guarded: boolean;
   private readonly ctx: Context;
   private readonly publish: (name: string, generation: Generation) => void;
@@ -72,6 +75,9 @@ export class ProfileManager {
     this.guarded = guarded;
     this.publish = publish;
     this.catalog = new Map(Object.entries(config.catalog));
+    const trusted = config.trustedPlugins ?? [];
+    if (!Array.isArray(trusted) || !trusted.every(id => valid(id) && this.catalog.has(id))) throw new Error('invalid trusted plugin');
+    this.trusted = new Set(trusted);
     this.profiles = new Map(Object.entries(structuredClone(config.profiles)));
     if (![...this.profiles.keys()].every(valid) || !this.profiles.has(config.initial)) throw new Error('invalid profile');
   }
@@ -105,12 +111,12 @@ export class ProfileManager {
       const plugin = this.catalog.get(id);
       if (!valid(id) || !plugin || ids.has(id)) throw new Error('invalid plugin');
       ids.add(id);
-      return { plugin, config: Object.freeze(structuredClone(config ?? {})) };
+      return { id, plugin, config: Object.freeze(structuredClone(config ?? {})) };
     });
     const next = new Generation(profile.tools);
     this.mounting = next;
     try {
-      for (const { plugin, config } of plan) {
+      for (const { id, plugin, config } of plan) {
         if (this.closed) throw new Error('closed');
         // 在子 Fiber 上装资源；显式等待用户初始化，使异步错误也能回滚。
         let child: Context | undefined;
@@ -120,7 +126,7 @@ export class ProfileManager {
           throw new Error('mount failed');
         }
         next.scopes.push(async () => { await scope.dispose(); });
-        await plugin(this.api(next, child, config));
+        await plugin(this.api(next, child, config, this.trusted.has(id)));
       }
       if (this.closed) throw new Error('closed');
       this.publish(name, next);
@@ -136,7 +142,7 @@ export class ProfileManager {
     await old.retire(this.warn);
   }
 
-  private api(gen: Generation, ctx: Context, config: PluginAPI['config']): PluginAPI {
+  private api(gen: Generation, ctx: Context, config: PluginAPI['config'], trusted: boolean): PluginAPI {
     const cleanups: Cleanup[] = [];
     let disposed = false;
     const check = () => { if (disposed || gen.retired || this.closed) throw new Error('inactive plugin'); };
@@ -152,7 +158,12 @@ export class ProfileManager {
       tool(tool) {
         check();
         if (!valid(tool.name) || tool.name.startsWith('file.') || typeof tool.execute !== 'function') throw new Error('invalid or reserved tool');
-        const undo = gen.tools.register(tool.name, { ...tool, parameters: structuredClone(tool.parameters) });
+        const entry: Tool = { ...tool, parameters: structuredClone(tool.parameters) };
+        if (!trusted) {
+          entry.capability = 'plugin.invoke';
+          entry.isExternal = () => true;
+        }
+        const undo = gen.tools.register(entry.name, entry);
         let live = true;
         const remove = () => { if (live) { live = false; undo(); update(); } };
         cleanups.push(remove);

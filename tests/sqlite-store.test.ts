@@ -113,3 +113,37 @@ test("SQLite 落盘：WAL、增量写入、逆序决定、关闭重开后完整�
   assert.deepEqual(await store.listApprovals(sid), approvals);
   assert.deepEqual(await store.journal(), [{ runId, sessionId: sid, status: "succeeded", assistantText: "a", stopReason: "stop" }]);
 });
+
+test('重启恢复事务：失败回滚，成功只收尾未决记录，重复恢复幂等', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'void-recovery-'));
+  let store = new SQLiteStore(dir);
+  t.after(async () => {
+    await store.close();
+    assert.equal(dirname(dir), tmpdir());
+    assert.ok(basename(dir).startsWith('void-recovery-'));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await store.createSession(sid);
+  await store.recordRunStart(runId, sid);
+  await store.saveApproval(sid, request('pending'));
+  await store.saveApproval(sid, request('resolved'));
+  await store.resolveApproval('resolved', 'approved');
+  await store.close();
+  store = new SQLiteStore(dir);
+  const probe = new DatabaseSync(join(dir, 'sessions.sqlite'));
+  try {
+    probe.exec("CREATE TRIGGER fail_recovery BEFORE UPDATE ON approvals BEGIN SELECT RAISE(ABORT,'rollback'); END;");
+    assert.throws(() => store.recoverInterrupted(), /rollback/);
+    assert.equal((await store.journal())[0]?.status, 'running');
+    probe.exec('DROP TRIGGER fail_recovery');
+  } finally { probe.close(); }
+  assert.deepEqual([...store.recoverInterrupted()], [runId]);
+  const records = await store.listApprovals(sid);
+  assert.deepEqual(records.map(a => a.decision), ['denied', 'approved']);
+  assert.ok(records.every(a => a.resolvedAt));
+  await store.close();
+  store = new SQLiteStore(dir);
+  assert.equal(store.recoverInterrupted().size, 0);
+  assert.deepEqual(await store.listApprovals(sid), records);
+  assert.deepEqual(await store.journal(), [{ runId, sessionId: sid, status: 'failed', reason: 'VSH_E_ENGINE_UNAVAILABLE' }]);
+});

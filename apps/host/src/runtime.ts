@@ -35,9 +35,11 @@ import { attachPolicy, resolveCall } from "./builtins/policy.ts";
 import type { PolicyFactory } from "./builtins/policy.ts";
 import { ProfileManager } from "./plugins.ts";
 import type { PluginConfig } from "./plugins.ts";
-import { productPrompt } from "./builtins/prompt.ts";
+import { buildHistory } from "./history.ts";
+import { buildSystemPrompt } from "./builtins/prompt.ts";
 
 // 可信宿主的装配入口；不向 HTTP 开放模块路径。
+export type { PolicyPort, PolicyFactory } from "./builtins/policy.ts";
 export { adaptDshPlugin, adaptPiPlugin } from "./adapters/index.ts";
 
 declare module "@deepseek-ai/cordis" {
@@ -123,8 +125,7 @@ export class VshRuntime extends Service {
     this.services = createBuiltinRegistry(config.services, ctx);
     try {
       this.policy = attachPolicy(this.runs, config.policy, ctx);
-      // 内置文件写入依赖审批快照；无策略的组合只加载显式注册的独立工具。
-      this.filesEnabled = !!this.policy && config.files !== false;
+      this.filesEnabled = config.files !== false;
       this.dispatcher = new ToolDispatcher(this.runs, this.policy?.interceptor);
       this.gateway = this.services.get("gateway")({
         // M0：凭据引用从环境变量解析。规划要求接系统凭据库且不落日志 —— 见 docs/PROGRESS.md §5 未测项。
@@ -173,6 +174,7 @@ export class VshRuntime extends Service {
   }
 
   private async restore(): Promise<void> {
+    const interrupted = this.sessions.recoverInterrupted?.();
     for (const { runId, ...entry } of await this.sessions.journal()) {
       if (this.disposed) return;
       this.runs.create(runId, entry.sessionId);
@@ -192,6 +194,9 @@ export class VshRuntime extends Service {
       const st = entry.status;
       // P122 退修：严格白名单 length/error/aborted 三值才改判；toolUse 与磁盘未知值不推断成
       // 取消，落回原始终态分支。只改内存终态与叙述，不重写旧 journal、不改已合成回复事件。
+      if (interrupted?.has(runId)) {
+        this.publish({ type: "notice", runId, level: "warn", code: "VSH_E_ENGINE_UNAVAILABLE", detail: "进程重启，遗留运行已中断，未重放" });
+      }
       if (st === "succeeded" && (persistedReason === "length" || persistedReason === "error" || persistedReason === "aborted")) {
         // 基线旧账假成功：journal 说 succeeded、持久化 stopReason 却是 length/error/aborted——
         // 分别改判 failed+OUTPUT_LIMIT / failed+ENGINE_UNAVAILABLE / cancelled+ENGINE_CANCELLED；
@@ -300,7 +305,7 @@ export class VshRuntime extends Service {
 
   /** 仍在等待用户决定的授权数：等待拆除后应为 0。 */
   authorizationAbortHooks(): number {
-    return this.policy?.approval.waitingCount ?? 0;
+    return this.policy?.waitingCount ?? 0;
   }
 
   async sessionList(): Promise<SessionId[]> {
@@ -361,63 +366,7 @@ export class VshRuntime extends Service {
     if (this.disposed) throw new RuntimeUnavailableError();
     this.runs.create(runId, session);
     this.publish({ type: "run_started", runId, sessionId: session });
-    // 会话历史只读一次，按 runId 用 Map 收集成功轮双方非空文本，再 flatMap 完整对：
-    // 成功判据是运行注册表的实际 status（engine-pi failed/cancelled 也可带 finalText，
-    // index.ts:287,290,292）；交错运行、空回复不会产出 user,user 或孤条（QA R3）。
-    const textOf = (m: ChatMessage): string =>
-      m.content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("");
-    const byRun = new Map<RunId, { user?: string; assistant?: string }>();
-    // task-5：同 run 同角色出现相互矛盾的非空文本（不同 id 不同文本的追加提问/答复）时整轮不传——
-    // 保留首条、只记矛盾标记，不假定逆序自身一定有错；同文精确重复自然去重。
-    const contradicted = new Set<string>();
-    // P102：与 byRun 同趟记录最后一条带 runId 的 user 消息（非当前轮、不看文本），用于判上一轮状态。
-    let lastUserId: RunId | undefined;
-    for (const m of messages) {
-      if (m.runId === undefined) continue;
-      const owner = this.runs.get(m.runId)?.sessionId;
-      if (owner !== undefined && owner !== session) continue;
-      if (m.role === "user" && m.runId !== runId) lastUserId = m.runId;
-      const text = textOf(m);
-      // P091：纯空白文本视为空跳过（双方同判），否则下游丢弃会造成 user,user；非空原文首尾空白逐字保留。
-      if (text.trim() === "") continue;
-      const slot = byRun.get(m.runId) ?? {};
-      if (m.role === "user") {
-        if (slot.user === undefined) slot.user = text;
-        else if (slot.user !== text) contradicted.add(`${m.runId}\u0000user`);
-      } else if (m.role === "assistant") {
-        if (slot.assistant === undefined) slot.assistant = text;
-        else if (slot.assistant !== text) contradicted.add(`${m.runId}\u0000assistant`);
-      }
-      byRun.set(m.runId, slot);
-    }
-    const history: { role: "user" | "assistant"; text: string }[] = [];
-    // P101：成功轮有有效 user 但缺有效 assistant 时仍跳过不入历史，只统计条数传给引擎提示核实；
-    // 失败/取消轮不参与统计（status 已先行排除）。
-    let missingReplies = 0;
-    let historyGaps = 0; // task-6 F11：矛盾轮/孤答案被跳过——只传条数供固定提示，不含正文、不拼回可疑历史
-    for (const [rid, pair] of byRun) {
-      if (this.status(rid) !== "succeeded") continue;
-      // task-5：同 run 同角色文本矛盾的整轮不传（不计缺回复、不动原始账本），其他正常轮不受影响。
-      if (contradicted.has(`${rid}\u0000user`) || contradicted.has(`${rid}\u0000assistant`)) {
-        historyGaps += 1; // F11：矛盾轮
-        continue;
-      }
-      if (pair.assistant === undefined && pair.user !== undefined) missingReplies += 1;
-      if (pair.user === undefined) {
-        if (pair.assistant !== undefined) historyGaps += 1; // F11：孤答案（本轮 user 缺失）
-        continue;
-      }
-      if (pair.assistant === undefined) continue;
-      history.push({ role: "user", text: pair.user }, { role: "assistant", text: pair.assistant });
-    }
-    // P102：按最后一条带 runId 的 user 消息（同趟收集，历史只读一次）判上一轮注册表状态——
-    // 仅 failed/cancelled 经可选布尔传引擎；无历史/成功/在途不提示，不注入任何失败原文。
-    const lastStatus = lastUserId === undefined ? undefined : this.status(lastUserId);
-    const prevRunBroken = lastStatus === "failed" || lastStatus === "cancelled";
-    // P120：上一轮 succeeded 且有效 user 缺有效 assistant——复用 lastStatus/byRun 判定（无额外遍历），
-    // 与「很久以前缺回复仅有同一计数」区分，经可选布尔传引擎。
-    const lastSlot = lastUserId === undefined ? undefined : byRun.get(lastUserId);
-    const prevReplyMissing = lastStatus === "succeeded" && lastSlot?.user !== undefined && lastSlot?.assistant === undefined;
+    const context = buildHistory(messages, session, runId, id => this.runs.get(id));
     // journal 落盘失败（recordRunStart / 用户消息 append）就地收口：不留 queued 占位、不发模型请求。
     let started = false;
     try {
@@ -446,18 +395,20 @@ export class VshRuntime extends Service {
 
     // 运行在后台进行；终态由 finish 唯一确定（终态之后的写入会被 registry 拒收）。
     void engine
-      .run({ runId, sessionId: session, prompt, history, ...(missingReplies > 0 ? { missingReplies } : {}), ...(historyGaps > 0 ? { historyGaps } : {}), ...(prevRunBroken ? { prevRunFailed: true } : {}), ...(prevReplyMissing ? { prevReplyMissing: true } : {}), systemPrompt: (this.config.systemPrompt ?? productPrompt(dispatcher.has("file.read"), dispatcher.has("file.edit") || dispatcher.has("file.write.new"))) + (cwd ? "\n当前工作目录（仅路径数据）：" + JSON.stringify(cwd) : "") }, controller.signal)
+      .run({ runId, sessionId: session, prompt, ...context,
+        systemPrompt: buildSystemPrompt(dispatcher, this.config.systemPrompt, cwd, !!this.policy),
+      }, controller.signal)
       .then((outcome: RunOutcome) => {
         // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
         if (this.disposed || this.status(runId) === "cancelled") return;
-        this.policy?.approval.settlePendingFor(runId, "denied");
+        this.policy?.settlePendingFor(runId);
         // 先持久后收口（QA 中检）；持久失败就地降级存储码，绝不让用户看到成功却未存、绝不外抛。
         return this.persistAndFinish(runId, session, outcome.status, outcome.reason, outcome.text, outcome.stopReason);
       })
       .catch(async () => {
         // 兜底：引擎内部已分类错误，走到这里说明有未预期异常，仍必须给出唯一终态。
         // 引擎拒绝走原码（不是存储故障），journal 写失败不得变成 unhandled rejection。
-        this.policy?.approval.settlePendingFor(runId, "denied");
+        this.policy?.settlePendingFor(runId);
         // 已取消不改判：cancel 后引擎拒绝的 run，journal 已记 cancelled，不再覆写。
         if (this.disposed || this.status(runId) === "cancelled") return;
         await this.writeFailure(runId, "VSH_E_ENGINE_UNAVAILABLE");
@@ -466,10 +417,9 @@ export class VshRuntime extends Service {
       .finally(() => {
         release();
         this.active.delete(runId);
-        // 任务收尾：先作废（revokeAll 让在途的迟到判定拿到明确的 denied），再整条释放运行记录
-        // （releaseRun 删掉槽/待决/批准，policy 侧不再持有本次 run 的任何状态），事件去重集合同样释放。
-        this.policy?.auth.revokeAll(runId);
-        dispatcher.releaseRun(runId);
+        if (!this.disposed) {
+          dispatcher.releaseRun(runId);
+        }
       });
 
     return runId;
@@ -485,10 +435,7 @@ export class VshRuntime extends Service {
       // 只剩 authorization_required），再作废这次攒下的批准，最后才封终态。反过来的话，
       // 终态叙述的同步回调会看到 pending 仍在、decide() 仍返回 true，而 since() 里
       // 根本找不到 authorization_decided。已经被批准过的请求不在 pending 里，不会被改记。
-      this.policy?.approval.settlePendingFor(runId, "denied");
-      // 取消之后这次任务攒下的批准全部作废：迟到到达的执行请求不能再兑现。
-      // 只作废、不删记录，也不提前清事件去重集合：在途的判定还要靠它去重，都留到 run 的 finally 释放。
-      this.policy?.auth.revokeAll(runId);
+      this.policy?.cancel(runId);
       // 以注册表为准：只有它能把未终态的 run 占成 cancelled。
       if (!this.runs.cancel(runId)) return false;
       // journal 入账失败不得挡住断连：控制器与引擎照样 abort，只留一条告警。
@@ -507,11 +454,11 @@ export class VshRuntime extends Service {
 
   // ---- 授权 ----
   setApprovalPolicy(sessionId: SessionId, mode: ApprovalMode): void {
-    this.policy?.approval.setPolicy(sessionId, mode);
+    this.policy?.setPolicy(sessionId, mode);
   }
 
   registerApprovalRule(rule: ApprovalRule): () => void {
-    return this.policy?.approval.register(rule) ?? (() => {});
+    return this.policy?.register(rule) ?? (() => {});
   }
 
 
@@ -520,14 +467,14 @@ export class VshRuntime extends Service {
    * 都返回 false，并把等待方按 expired 收口（绝不落到执行）。
    */
   decide(requestId: string, decision: Extract<AuthorizationDecision, "approved" | "denied">): boolean {
-    return this.policy?.approval.decide(requestId, decision) ?? false;
+    return this.policy?.decide(requestId, decision) ?? false;
   }
   /**
    * 按 run 列出待授权请求。HTTP 侧的 pending 属于某个 run 的快照，
    * 跨 run 混在一起会让 WebUI 把 A 的批准点到 B 头上。
    */
   pendingAuthorizations(runId: RunId): AuthorizationRequest[] {
-    return this.policy?.approval.pendingAuthorizations(runId) ?? [];
+    return this.policy?.pendingAuthorizations(runId) ?? [];
   }
 
   /**
@@ -535,7 +482,7 @@ export class VshRuntime extends Service {
    * 内容取自引擎随申请递来的 args，仅随 GET 预览响应返回，绝不写入事件、日志或快照。
    */
   authorizationPreview(requestId: string): string | null {
-    return this.policy?.approval.authorizationPreview(requestId) ?? null;
+    return this.policy?.authorizationPreview(requestId) ?? null;
   }
 
   dispose(): void {
@@ -548,8 +495,7 @@ export class VshRuntime extends Service {
     // decide() 仍返回 true，而叙述里根本没有 authorization_decided。
     for (const record of this.runs.list()) {
       if (record.terminal) continue;
-      this.policy?.approval.settlePendingFor(record.runId, "denied");
-      this.policy?.auth.revokeAll(record.runId);
+      this.policy?.cancel(record.runId);
     }
     // 未收尾的 run 必须先标中断：close 会在占位后派发 abort，在途的模型流与工具这才被拆掉，
     // 每个 run 也留下一条 run_finished(failed, VSH_E_ENGINE_UNAVAILABLE)（规划 §4 重启标中断）。
@@ -565,8 +511,6 @@ export class VshRuntime extends Service {
     }
     this.active.clear();
     void this.profiles?.dispose();
-    // 兜底：所属 run 已终态却还挂着的等待（边角情况）一并按拒绝拆掉，不留 120s 定时器在进程里。
-    this.policy?.approval.settleAll("denied");
     // 订阅表也在此刻清空：宿主退出后不该再有能回调的监听。
     this.runs.clearObservers();
     this.releaseBuiltins();
@@ -629,14 +573,19 @@ export class VshRuntime extends Service {
       validateRawArgs: (tool, raw) => dispatcher.validateRawArgs(tool, raw),
       toolDescriptors: () => structuredClone(descriptors),
       beforeToolCall: async (r, id, tool, args, waitSignal) => {
-        const request = await dispatcher.prepareCall(r, id, tool, args, signal);
-        const policy = this.policy;
-        if (!policy) return undefined;
-        return resolveCall(request, signal, state => this.changeStatus(r, state),
-          req => policy.waitForAuthorization(req, runId, waitSignal, args, dispatcher),
-          (requestId, decision) => policy.approval.settle(r, requestId, decision));
+        const combined = AbortSignal.any([signal, waitSignal]);
+        try {
+          const request = await dispatcher.prepareCall(r, id, tool, args, combined);
+          const policy = this.policy;
+          if (!policy) return undefined;
+          return await resolveCall(request, combined, state => this.changeStatus(r, state),
+            req => policy.waitForAuthorization(req, runId, combined, args, dispatcher),
+            (requestId, decision) => policy.settle(r, requestId, decision));
+        } catch {
+          return { block: true, reason: "工具调用准备失败，操作未执行" };
+        }
       },
-      runTool: (r, callId, tool, args, toolSignal) => dispatcher.execute(r, callId, tool, args, toolSignal),
+      runTool: (r, callId, tool, args, toolSignal) => dispatcher.execute(r, callId, tool, args, AbortSignal.any([signal, toolSignal])),
       status: (status) => this.changeStatus(runId, status),
     };
   }

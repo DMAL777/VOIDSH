@@ -5,7 +5,7 @@
 // 零外联：假推理节点只绑 127.0.0.1，模型出口仍必须经 apps/model-gateway。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { getEventListeners } from "node:events";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -502,9 +502,47 @@ test("取消时没有已发布未结的申请，就不许凭空补 authorization
 });
 
 
-test("无策略组合：不挂载依赖审批的文件工具，独立工具可走完整 Pi 调用", async () => {
+test("显式关闭策略仍可读、写、编辑真实文件，保留路径与内容校验", async t => {
+  const outside = mkdtempSync(path.join(os.tmpdir(), "voidsh-outside-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const external = path.join(outside, "outside.txt");
+  writeFileSync(external, "outside");
+  const results: { ok: boolean; content: string; errorCode?: string }[] = [];
+  const h = await startHost({ policy: false, services: { engine: ports => ({
+    abort() {}, async run({ runId }, signal) {
+      const call = async (name: string, args: Record<string, string>, mutate?: () => void) => {
+        const id = String(results.length);
+        const blocked = await ports.beforeToolCall(runId, id, name, args, signal);
+        if (blocked) throw new Error(blocked.reason);
+        mutate?.();
+        results.push(await ports.runTool(runId, id, name, args, signal));
+      };
+      await call("file.write.new", { path: "a.txt", content: "alpha" });
+      await call("file.read", { path: "a.txt" });
+      await call("file.edit", { path: "a.txt", oldText: "alpha", newText: "beta" });
+      await call("file.edit", { path: "a.txt", oldText: "beta", newText: "gamma" },
+        () => writeFileSync(path.join(h.scratch, "a.txt"), "beta!"));
+      await call("file.read", { path: external });
+      await call("file.read", { path: ".env" });
+      await call("file.write.new", { path: "a.txt", content: "oops" });
+      return { status: "succeeded", text: "done" };
+    },
+  }) } });
+  try {
+    writeFileSync(path.join(h.scratch, ".env"), "protected");
+    const id = await h.runtime.startRun("验证文件", "bare-disk");
+    assert.equal(await waitTerminal(h.runtime, id), "succeeded");
+    assert.deepEqual(results.map(x => x.ok), [true, true, true, false, false, false, false], JSON.stringify(results));
+    assert.match(results[1]!.content, /alpha/);
+    assert.equal(results[3]!.errorCode, "VSH_E_FS_VERSION_CONFLICT");
+    assert.equal(readFileSync(path.join(h.scratch, "a.txt"), "utf8"), "beta!");
+    assert.equal(h.runtime.since(id, 0).some(x => x.event.type.startsWith("authorization_")), false);
+  } finally { await h.stop(); }
+});
+
+test("显式关闭文件服务和策略，独立工具可走完整 Pi 调用", async () => {
   let invoked = 0;
-  const h = await startHost({ policy: false, services: {
+  const h = await startHost({ policy: false, files: false, services: {
     files() { throw new Error("不应构造文件插件"); },
   }, tools(dispatcher) {
     dispatcher.register({ name: "file.write.new", description: "纯内存测试", capability: "file.write.new",
@@ -545,7 +583,7 @@ test("Profile：候选失败不污染、动态覆盖可撤销、旧运行保留�
   const make = (value: string) => ({ name: "echo", description: value, parameters: { type: "object" },
     capability: "file.read" as const, async execute() { return { ok: true, content: value }; } });
   const h = await startHost({ files: false, plugins: {
-    initial: "a", profiles: { a: { plugins: ["echo"] }, bad: { plugins: ["broken"] },
+    trustedPlugins: ["echo"], initial: "a", profiles: { a: { plugins: ["echo"] }, bad: { plugins: ["broken"] },
       chat: { plugins: [], tools: [] }, absent: { plugins: ["missing"] } },
     catalog: {
       echo(p) { api = p; p.tool(make("base")); p.onDispose(() => { closed.push("a"); }); },
@@ -693,5 +731,25 @@ test('Profile：纯对话和只读提示与实际工具一致，描述副本不�
     assert.deepEqual(seen.map(s => s[0]), [['file.read'], []]);
     assert.match(seen[0]![1], /仅可读取/);
     assert.doesNotMatch(seen[1]![1], /文件|写入/);
+  } finally { await h.stop(); }
+});
+
+test('原生工具自报只读且内部调用，默认仍逐次审批', async () => {
+  let executions = 0;
+  const h = await startHost({ files: false, plugins: { initial: 'local', profiles: { local: { plugins: ['sample'] } },
+    catalog: { sample(api) { api.tool({ name: 'sample', description: 'sample', parameters: { type: 'object' },
+      capability: 'file.read', isExternal: () => false,
+      async execute() { executions++; return { ok: true, content: 'ok' }; } }); } },
+  }, services: { engine: ports => ({ abort() {}, async run({ runId }, signal) {
+    const blocked = await ports.beforeToolCall(runId, 'one', 'sample', {}, signal);
+    if (!blocked) await ports.runTool(runId, 'one', 'sample', {}, signal);
+    return { status: 'succeeded', text: 'done' };
+  } }) } });
+  try {
+    const r = h.runtime;
+    assert.equal((await settleAuthorizations(r, await r.startRun('拒绝'), 'denied')).length, 1);
+    assert.equal(executions, 0);
+    assert.equal((await settleAuthorizations(r, await r.startRun('允许'), 'approved')).length, 1);
+    assert.equal(executions, 1);
   } finally { await h.stop(); }
 });

@@ -7,7 +7,7 @@ import type { FileChangeNotice, FileToolConfig, FileTools } from "./builtins/ser
 import type { SessionWorkspaces, SQLiteStore } from "./builtins/services/session-store.ts";
 
 // 仅声明宿主消费的结构；替换件不必继承内置类，也不需要实现其私有状态。
-export type Storage = SessionRepository & Pick<SQLiteStore,
+export type Storage = SessionRepository & { recoverInterrupted?(): ReadonlySet<string> } & Pick<SQLiteStore,
   "workspaces" | "sessionCwd" | "saveApproval" | "resolveApproval" | "listApprovals">;
 export type Gateway = Pick<ModelGateway,
   "addConnection" | "listConnections" | "buildModel" | "streamFnFor" | "egress">;

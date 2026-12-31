@@ -17,7 +17,9 @@
         <span class="brand">VoidSH</span>
         <button id="newSession" type="button" title="新建会话">＋ 新会话</button>
       </div>
-    <div class="ui-slot" id="workspaceSlot"><div class="ui-view" id="workspaceView">
+    <div class="ui-slot" id="workspaceSlot">
+    <!-- view:workspace -->
+    <div class="ui-view" id="workspaceView">
         <section class="workspaces" aria-label="工作区">
           <label for="workspaceSelect">新会话使用的目录</label>
           <select id="workspaceSelect" disabled></select>
@@ -35,13 +37,19 @@
           </details>
           <div id="workspaceNote" role="status"></div>
         </section>
-    </div></div>
-    <div class="ui-slot" id="sessionsSlot"><div class="ui-view" id="sessionsView">
+    </div>
+    <!-- /view:workspace -->
+    </div>
+    <div class="ui-slot" id="sessionsSlot">
+    <!-- view:sessions -->
+    <div class="ui-view" id="sessionsView">
         <div class="sidebar-search">
           <input id="sessionSearch" type="search" placeholder="搜索会话…" autocomplete="off">
         </div>
         <div id="sessions" class="session-list" aria-label="会话列表"></div>
-    </div></div>
+    </div>
+    <!-- /view:sessions -->
+    </div>
     </div>
   </div>
 
@@ -60,11 +68,15 @@
       </button>
       <button id="rightToggle" class="icon-btn" type="button" title="收起/展开右面板" aria-label="收起或展开右面板">
         <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M10.5 2.5v11" stroke="currentColor" stroke-width="1.3"/></svg>
+    <!-- view:approval -->
         <span id="pendingBadge" class="badge" hidden></span>
+    <!-- /view:approval -->
       </button>
     </header>
 
-    <div class="ui-slot" id="chatSlot"><div class="ui-view" id="chatView">
+    <div class="ui-slot" id="chatSlot">
+    <!-- view:chat -->
+    <div class="ui-view" id="chatView">
       <section class="thread" id="thread" aria-live="polite" aria-label="对话与工具流">
         <p class="hint"><strong>今天想做什么？</strong>从下方输入任务。需要授权时，请核对目标和内容后再决定。</p>
       </section>
@@ -83,7 +95,9 @@
       </footer>
 
       <div class="status" id="status" role="status">空闲</div>
-    </div></div>
+    </div>
+    <!-- /view:chat -->
+    </div>
   </div>
 
   <div class="right-panel" id="rightPanel">
@@ -95,18 +109,24 @@
       </button>
     </div>
 
+    <!-- view:sessions -->
     <label class="view-choice">会话列表<select id="sessionLayout">
       <option value="default">工作区分组</option>
       <option value="compact">紧凑列表</option>
     </select></label>
+    <!-- /view:sessions -->
     <label id="profileLabel" hidden>所有会话的新任务<select id="profileSelect"></select></label>
 
-    <div class="ui-slot" id="approvalSlot"><div class="ui-view" id="approvalView">
+    <div class="ui-slot" id="approvalSlot">
+    <!-- view:approval -->
+    <div class="ui-view" id="approvalView">
       <section class="authorizations" id="authorizations" hidden>
         <h2 id="authHeading">待授权</h2>
         <div id="authList"></div>
       </section>
-    </div></div>
+    </div>
+    <!-- /view:approval -->
+    </div>
 
     <details class="audit" open>
       <summary>模型请求记录</summary>
@@ -116,8 +136,19 @@
 
 </div>
 <script src="/ui-plugins.js"></script>
-<script src="/builtin-views.js"></script>
-<script src="/builtin-policy.js"></script>
+<script src="/store.js"></script>
+<!-- view:workspace -->
+<script src="/views/workspace/index.js"></script>
+<!-- /view:workspace -->
+<!-- view:sessions -->
+<script src="/views/sessions/index.js"></script>
+<!-- /view:sessions -->
+<!-- view:chat -->
+<script src="/views/chat/index.js"></script>
+<!-- /view:chat -->
+<!-- view:approval -->
+<script src="/views/approval/index.js"></script>
+<!-- /view:approval -->
 <script src="/app.js"></script>
 </body>
 </html>

@@ -62,6 +62,7 @@ export class ApprovalService {
   releaseRun(runId: RunId): void {
     this.auth.releaseRun(runId);
     this.published.delete(runId);
+    this.restrictions.delete(runId);
   }
 
   private readonly rules = new Set<ApprovalRule>();
@@ -76,11 +77,28 @@ export class ApprovalService {
     return () => { this.rules.delete(rule); };
   }
 
-  // 插件仅可加严。异常和非约定返回值都不放行，never 只拒绝需要审批的动作。
+  // 准备、申请和执行共享同一调用的最严限制。批准只由 broker 兑现，不能解除策略拒绝。
+  private readonly restrictions = new Map<RunId, Map<CallId, "ask" | "deny">>();
+
   evaluate(action: Action): "allow" | "ask" | "deny" {
+    const { runId, callId } = action;
+    let calls = this.restrictions.get(runId);
+    if (!calls) this.restrictions.set(runId, calls = new Map());
+    const previous = calls.get(callId);
+    if (previous === "deny") return "deny";
+    const choice = this.evaluateRules(action, previous === "ask");
+    // 规则内部也可能触发求值，不能用外层返回值覆盖内层拒绝。
+    const current = calls.get(callId);
+    if (current === "deny" || choice === "allow") return current ?? choice;
+    calls.set(callId, choice);
+    return choice;
+  }
+
+  // 异常和非约定返回值都不放行，never 只拒绝需要审批的动作。
+  private evaluateRules(action: Action, alreadyRequired: boolean): "allow" | "ask" | "deny" {
     const sessionId = this.runs.get(action.runId)?.sessionId ?? action.runId;
     const input = Object.freeze({ ...action, sessionId });
-    let ask = action.external || action.capability !== "file.read";
+    let ask = alreadyRequired || action.external || action.capability !== "file.read";
     const mode = this.modes.get(sessionId) ?? "ask";
     if (ask && mode !== "ask") return "deny";
     try {

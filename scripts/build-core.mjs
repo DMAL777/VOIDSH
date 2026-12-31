@@ -26,8 +26,10 @@ const EXTRA_LOCAL = [
   "tools/mock-model-server.mjs",
   "apps/web/public/index.html",
   "apps/web/public/ui-plugins.js",
-  "apps/web/public/builtin-views.js",
-  "apps/web/public/builtin-policy.js",
+  "apps/web/public/store.js",
+  ...["workspace", "sessions", "chat", "approval"]
+    .map(name => `apps/web/public/views/${name}/index.js`)
+    .filter(file => existsSync(path.join(root, file))),
   "apps/web/public/app.js",
   "apps/web/public/styles.css",
   "tests/engine-e2e.test.ts",
@@ -209,7 +211,7 @@ function resolveBare(spec, fromFile) {
 // 于是构建去解析一个根本没装的包。真依赖只认 import/export 声明与 import() 调用。
 function importsOf(file) {
   const src = readFileSync(file, "utf8");
-  const sf = ts.createSourceFile(file, src, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+  const sf = ts.createSourceFile(file, src, ts.ScriptTarget.ESNext, true);
   const out = [];
   const visit = (node) => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -217,7 +219,7 @@ function importsOf(file) {
       const names = [];
       const clause = node.importClause;
       if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-        for (const element of clause.namedBindings.elements) names.push((element.propertyName ?? element.name).text);
+        for (const element of clause.namedBindings.elements) if (!element.isTypeOnly) names.push((element.propertyName ?? element.name).text);
       }
       out.push({ spec: node.moduleSpecifier.text, names, sideEffectOnly: !clause });
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -225,7 +227,7 @@ function importsOf(file) {
       const names = [];
       if (node.exportClause && ts.isNamedExports(node.exportClause)) {
         // ExportSpecifier 上是 propertyName（源里的名字）而不是 moduleProperty。
-        for (const element of node.exportClause.elements) names.push((element.propertyName ?? element.name).text);
+        for (const element of node.exportClause.elements) if (!element.isTypeOnly) names.push((element.propertyName ?? element.name).text);
       }
       out.push({ spec: node.moduleSpecifier.text, names, sideEffectOnly: names.length === 0 });
     } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments.length && ts.isStringLiteral(node.arguments[0])) {
@@ -273,7 +275,7 @@ function bindNames(nameNode, out) {
 function exportsOf(file) {
   if (nameCache.has(file)) return nameCache.get(file);
   const src = readFileSync(file, "utf8");
-  const sf = ts.createSourceFile(file, src, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+  const sf = ts.createSourceFile(file, src, ts.ScriptTarget.ESNext, true);
   const out = new Set();
   for (const statement of sf.statements) {
     if (ts.isExportDeclaration(statement)) {
@@ -465,7 +467,7 @@ function collectClosure() {
 
 function extractSymbols(file, symbols) {
   const source = readFileSync(file, "utf8");
-  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true, ts.ScriptKind.JS);
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.ESNext, true);
   const declarations = new Map();
   const importStatements = [];
   for (const statement of sf.statements) {
