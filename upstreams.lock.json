@@ -1,6 +1,16 @@
 {
   "//": "MAINTENANCE.md §1 资产表要求的依赖锁：来源仓库、提交、包版本、完整性、许可证、用途、审查日期与责任人。第一版只覆盖 M0 实际安装的上游（含经 pnpm 传递装上的 pi-schema / pi-telemetry），不含 DSH 对照检出（§2：仅供对照的仓库不进入生产依赖）。integrity 取自 pnpm-lock.yaml 的 resolution 字段，逐条与本机安装一致。",
   "schemaVersion": 1,
+  "pnpmLockSha256": "b61e09bce0d56a43d8032d0e5971d9ed9117b255ab38a74f4d2fa5ce5fce5af4",
+  "direct": {
+    ".:devDependencies:@types/node": "24.3.0",
+    ".:devDependencies:typescript": "5.9.3",
+    "apps/host:dependencies:@deepseek-ai/cordis": "4.3.0",
+    "apps/model-gateway:dependencies:@earendil-works/pi-ai": "1.12.0",
+    "apps/model-gateway:dependencies:@earendil-works/pi-agent-core": "1.12.0",
+    "packages/engine-pi:dependencies:@earendil-works/pi-ai": "1.12.0",
+    "packages/engine-pi:dependencies:@earendil-works/pi-agent-core": "1.12.0"
+  },
   "reviewedAt": "2026-12-29",
   "reviewedBy": "lead（本机 AI 会话）+ 待本人复核",
   "nodeRuntime": {

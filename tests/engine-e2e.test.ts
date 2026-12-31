@@ -212,6 +212,20 @@ async function startHarness(): Promise<Harness> {
   };
 }
 
+test("1D Pi 契约：无重复正文、唯一终态，批准先于工具完成", async t => {
+  const h = await startHarness();
+  t.after(() => h.stop());
+  const stream = await h.run("mock/stream");
+  assert.equal(stream.text, "这是来自模拟推理节点的流式回复：一、二、三。");
+  assert.equal(stream.of("message_start").length, 1);
+  assert.equal(stream.of("run_finished").length, 1);
+  const tool = await h.run("mock/tool");
+  const order = ["tool_requested", "authorization_required", "authorization_decided", "tool_finished", "run_finished"];
+  assert.deepEqual(tool.types.filter(k => order.includes(k)), order);
+  assert.equal(tool.streamCalls, 2);
+  assert.equal(tool.status, "succeeded");
+});
+
 test("正常流式回复：事件序列能还原一次运行，终态成功", async () => {
   const h = await startHarness();
   try {

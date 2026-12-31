@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, basename } from "node:path";
 import type { AuthorizationRequest, ChatMessage } from "@voidsh/contracts";
@@ -17,6 +17,34 @@ function request(id: string): AuthorizationRequest {
   return { id, runId, callId: id, capability: "file.read", operation: "file.read", issuedAt: createdAt,
     expiresAt: "2026-12-31T00:02:00.000Z", normalizedTarget: "private-path", argsDigest: "private-digest" };
 }
+
+test("1D：读取冻结的 1C-R2 旧库，追加后重开不丢历史", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "void-old-"));
+  t.after(() => {
+    assert.equal(dirname(dir), tmpdir());
+    assert.ok(basename(dir).startsWith("void-old-"));
+    rmSync(dir, { recursive: true });
+  });
+  const db = new DatabaseSync(join(dir, "sessions.sqlite"));
+  try {
+    db.exec(readFileSync(new URL("./fixtures/1c-r2.sql", import.meta.url), "utf8"));
+    db.exec(`INSERT INTO sessions VALUES ('old','2026-12-31T00:00:00.000Z','2026-12-31T00:00:00.000Z');
+      INSERT INTO messages(session_id,payload) VALUES ('old','{"id":"a","runId":"r","createdAt":"2026-12-31T00:00:00.000Z","role":"assistant","content":[{"type":"text","text":"旧回复"}],"stopReason":"stop"}');
+      INSERT INTO runs VALUES ('r','old','succeeded',NULL,'旧回复');`);
+  } finally { db.close(); }
+  let store = new SQLiteStore(dir);
+  try {
+    assert.equal((await store.history("old"))[0]?.role, "assistant");
+    await store.recordRunStart(runId, "old");
+    await store.appendMessage("old", message("续聊"));
+  } finally { await store.close(); }
+  store = new SQLiteStore(dir);
+  try {
+    assert.deepEqual((await store.history("old")).map(m => m.content),
+      [[{ type: "text", text: "旧回复" }], message("续聊").content]);
+    assert.equal((await store.journal()).length, 2);
+  } finally { await store.close(); }
+});
 
 test("SQLite 内存库：外键、会话隔离、读取副本和级联删除", async t => {
   const store = new SQLiteStore(":memory:");

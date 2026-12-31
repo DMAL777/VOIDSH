@@ -1,8 +1,10 @@
 # VoidSH｜新会话交接
 
-更新：2026-12-31 · [项目状态](STATUS.md) · [最新验证](PROGRESS.md#L1235)
+更新：2026-12-31 · [项目状态](STATUS.md) · [最新验证](PROGRESS.md#L1238)
 
 ## 0. 当前交接
+
+阶段 1D 已建立[上游升级检查与回滚流程](../MAINTENANCE.md)。产品代码仍为 1C-R2；未升级上游，未启动插件开发。
 
 M0 已封板，当前代码基线为阶段 1C-R2 `683d520`。本地精简前备份为 `backup/pre-slim-1231`（`94d09e6`）。接手先看 `git status -sb` 和 `git log -3 --oneline`，不要按旧任务单复工。
 

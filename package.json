@@ -17,7 +17,10 @@
     "build:core": "node scripts/build-core.mjs",
     "check:core": "pnpm build:core && node --test --experimental-strip-types --test-timeout=120000 tests/core-dist.test.ts",
     "test": "node --test --experimental-strip-types tests/*.test.ts",
-    "check": "pnpm typecheck && pnpm check:boundaries && pnpm check:credentials && pnpm test",
+    "check:upstream": "node scripts/check-upstream.mjs",
+    "measure:core": "node scripts/measure-core.mjs",
+    "drill:rollback": "node scripts/drill-rollback.mjs",
+    "check": "pnpm check:upstream && pnpm typecheck && pnpm check:boundaries && pnpm check:credentials && pnpm test",
     "check:full": "pnpm check && pnpm check:privacy && pnpm check:deps && pnpm check:core",
     "host": "node scripts/build-core.mjs --host",
     "mock-model": "node tools/mock-model-server.mjs"

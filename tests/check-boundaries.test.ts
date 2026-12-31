@@ -66,6 +66,18 @@ test("R-EXT：允许清单外的外部包", () => {
   assert.equal(analyze("packages/engine-pi", "src/a.ts", `import { x } from "zod";\n`)[0]?.rule, "R-EXT");
 });
 
+test("1D：上游只允许指定层的精确入口", () => {
+  for (const [area, spec] of [
+    ["apps/host", "@earendil-works/pi-agent-core"],
+    ["apps/host", "@deepseek-ai/cordis/lib/index.js"],
+    ["packages/engine-pi", "@earendil-works/pi-ai/api/openai-completions"],
+    ["apps/model-gateway", "@earendil-works/pi-ai/dist/models.js"],
+    ["packages/core", "@deepseek-ai/cordis"],
+  ] as const) {
+    assert.equal(analyze(area, "src/a.ts", `import type { X } from "${spec}";`)[0]?.rule, "R-EXT");
+  }
+});
+
 test("R-DIR：依赖矩阵外的内部包", () => {
   const v = analyze("packages/policy", "src/a.ts", `import { X } from "@voidsh/engine-pi";\n`);
   assert.equal(v.length, 1);

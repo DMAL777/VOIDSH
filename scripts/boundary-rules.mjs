@@ -20,7 +20,7 @@ import path from "node:path";
 
 /**
  * 每个工作区目录的边界配置（依据 DEVELOPMENT.md §2 职责表逐行核对实物后落定）：
- * - external：允许的外部包前缀（空 = 一个都不许）；
+ * - external：允许的外部包精确入口（空 = 一个都不许）；
  * - node：允许的 node: 内置前缀（空 = 一个都不许）；
  * - nodeSymbols：入站受限区（inboundOnly）里受限模块允许具名导入的符号清单（按原始导出名对照）。
  *   凡列了符号清单的内置（网络模块，以及 node:module 这类只放行单一纯解析符号的模块）都按此收敛；
@@ -32,9 +32,9 @@ export const AREA_CONFIG = {
   "packages/contracts": { external: [], node: [], deps: [], note: "内部契约层，零外部依赖，零出站" },
   "packages/core": { external: [], node: [], deps: ["contracts", "policy"], note: "core 只依赖 contracts 与 policy（状态机与授权判定，实物核对），零出站" },
   "packages/policy": { external: [], node: ["node:crypto"], deps: ["contracts"], note: "策略判定不依赖任何上游实现，零出站；node:crypto 仅用于参数摘要" },
-  "packages/engine-pi": { external: ["@earendil-works/"], node: [], deps: ["contracts"], note: "引擎适配层，只准碰 Pi，零出站（出网一律经 model-gateway）" },
-  "apps/model-gateway": { external: ["@earendil-works/"], node: ["node:http"], deps: ["contracts"], note: "模型出口独占层；默认导入整模块是出口层的实物形态（index.ts:7），出站经注入的 streamFn" },
-  "apps/host": { external: ["@deepseek-ai/", "@earendil-works/"], node: ["node:crypto", "node:fs", "node:fs/promises", "node:http", "node:module", "node:os", "node:path", "node:url", "node:process", "node:sqlite"], nodeSymbols: { "node:sqlite": ["DatabaseSync"], "node:http": ["createServer"], "node:module": ["stripTypeScriptTypes"] }, inboundOnly: true, deps: ["contracts", "core", "policy", "engine-pi", "model-gateway"], note: "组合根，只准入站（createServer 监听回环；stripTypeScriptTypes 仅做 TS 纯解析，不加载模块），零出站" },
+  "packages/engine-pi": { external: ["@earendil-works/pi-agent-core", "@earendil-works/pi-ai"], node: [], deps: ["contracts"], note: "引擎适配层，只准碰 Pi，零出站（出网一律经 model-gateway）" },
+  "apps/model-gateway": { external: ["@earendil-works/pi-agent-core", "@earendil-works/pi-ai", "@earendil-works/pi-ai/api/openai-completions"], node: ["node:http"], deps: ["contracts"], note: "模型出口独占层；默认导入整模块是出口层的实物形态（index.ts:7），出站经注入的 streamFn" },
+  "apps/host": { external: ["@deepseek-ai/cordis"], node: ["node:crypto", "node:fs", "node:fs/promises", "node:http", "node:module", "node:os", "node:path", "node:url", "node:process", "node:sqlite"], nodeSymbols: { "node:sqlite": ["DatabaseSync"], "node:http": ["createServer"], "node:module": ["stripTypeScriptTypes"] }, inboundOnly: true, deps: ["contracts", "core", "policy", "engine-pi", "model-gateway"], note: "组合根，只准入站（createServer 监听回环；stripTypeScriptTypes 仅做 TS 纯解析，不加载模块），零出站" },
   "apps/web": { external: [], node: [], deps: [], note: "纯浏览器代码，不得引用任何包；出站仅限本机字面量，动态封装为已知边界" },
   tools: { external: [], node: ["node:http", "node:url"], nodeSymbols: { "node:http": ["createServer"], "node:url": ["pathToFileURL"] }, inboundOnly: true, deps: [], note: "本地 mock 夹具，只准实需（createServer 入站监听 + pathToFileURL），零出站" },
 };
@@ -292,7 +292,7 @@ export function analyzeSource({ area, relFile, text, root }) {
       }
       continue;
     }
-    if (!config.external.some((prefix) => spec.startsWith(prefix))) {
+    if (!config.external.includes(spec)) {
       push("R-EXT", spec, `${area} 不允许引用该包（理由：${config.note}）`);
     }
   }

@@ -1,0 +1,11 @@
+{
+  "source": "8e9f0cf",
+  "node": "v24.19.0",
+  "platform": "win32",
+  "arch": "x64",
+  "packages": 7,
+  "totalBytes": 2428735,
+  "webGzipBytes": 23416,
+  "readyMs": 366,
+  "rssBytes": 93290496
+}
