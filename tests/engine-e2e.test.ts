@@ -490,18 +490,19 @@ test("releaseRun 之后不得残留旧记账：重新申请是新请求，也未
 // 完成与销毁两处释放记账；取消不提前释放，但必须撤权、收掉在途等待并防重入。
 test("runtime 授权等待的形状：同号复用、已取消不挂等待、完成与销毁释放记账、取消只作废", () => {
   const source = readFileSync(new URL("../apps/host/src/runtime.ts", import.meta.url), "utf8");
+  const core = readFileSync(new URL("../packages/core/src/tools.ts", import.meta.url), "utf8");
   const needles = [
     'if (signal.aborted) return Promise.resolve("denied");',
     "const waiting = this.pending.get(request.id);",
     "if (waiting) return waiting.promise;",
     "this.pending.set(request.id, { request, resolve: finish, timer, promise });",
     // 决定在用户点下这一刻就入账，不等引擎回调（否则取消抢先封终态会把决定事件挡在叙述外）。
-    "this.dispatcher.settle(entry.request.runId, requestId, decision);",
+    "this.settle(entry.request.runId, requestId, decision);",
     // 等待与 abort 监听同步拆除，不留到 TTL。
     "this.detachWait(requestId);",
   ];
   for (const needle of needles) {
-    assert.ok(source.includes(needle), `runtime 缺少边界：${needle}`);
+    assert.ok(core.includes(needle), `core 缺少边界：${needle}`);
   }
 
   const body = (start: string, end: string): string => {
@@ -519,7 +520,7 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
   // 取消：去重集合留到 finally，但批准必须作废、在途等待必须收干净、重入必须挡住。
   assert.ok(!cancelBody.includes("this.dispatcher.releaseRun"), "取消不得提前释放事件去重集合");
   for (const needed of [
-    'this.settlePendingFor(runId, "denied");',
+    'this.dispatcher.settlePendingFor(runId, "denied");',
     "this.auth.revokeAll(runId);",
     "this.runs.cancel(runId)",
     "this.canceling.has(runId)",
@@ -532,13 +533,12 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
     ["销毁", disposeBody],
   ];
   for (const [where, scope] of releaseSites) {
-    for (const needed of ["this.auth.releaseRun(runId);", "this.dispatcher.releaseRun(runId);"]) {
-      assert.ok(scope.includes(needed), `${where}收尾缺少 ${needed}`);
-    }
+    assert.ok(core.includes("this.auth.releaseRun(runId);"));
+    assert.ok(scope.includes("this.dispatcher.releaseRun(runId);"), `${where}未释放运行状态`);
   }
   assert.ok(disposeBody.includes("this.runs.markUnfinishedInterrupted()"), "dispose 必须把未收尾的 run 标中断");
   assert.ok(
-    disposeBody.includes('this.settleAll("denied")') || disposeBody.includes("settlePendingFor"),
+    disposeBody.includes('this.dispatcher.settleAll("denied")') || disposeBody.includes("settlePendingFor"),
     "dispose 必须收掉在途等待",
   );
   assert.ok(disposeBody.includes("this.runs.clearObservers()"), "dispose 必须清空订阅表");

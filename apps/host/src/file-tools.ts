@@ -34,7 +34,8 @@ import { stripTypeScriptTypes } from "node:module";
 import type { Stats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
-import type { CallId, RunId, ToolDescriptor, VshErrorCode } from "@voidsh/contracts";
+import type { ToolDispatcher } from "@voidsh/core";
+import type { AuthorizationRequest, CallId, RunId, ToolDescriptor, VshErrorCode } from "@voidsh/contracts";
 import { DirectorySourceError, ScanCancelled, isUtf8Bytes, pathSkipKind, scanList, scanSearch, splitLinesKeepEndings, withinDir } from "./file-scan.ts";
 import type { SkipCounts } from "./file-scan.ts";
 
@@ -115,6 +116,28 @@ const READ_DIGEST_QUOTA_MESSAGE = `本运行已记录 ${READ_DIGEST_LIMIT} 个�
 const DIGEST_RESERVED = "\u0000reserved";
 
 export class FileTools {
+  register(dispatcher: ToolDispatcher, readOnly = false): void {
+    dispatcher.onRelease((id) => this.discardApprovalVersions(id));
+    for (const descriptor of this.descriptors()) {
+      const name = descriptor.name;
+      if (readOnly && name !== "file.read") continue;
+      const overwrite = name === "file.edit" || name === "file.write.overwrite";
+      dispatcher.register({
+        ...descriptor,
+        resolveTarget: this.resolveTarget,
+        execute: (args, ctx) => this.execute(name, args, ctx),
+        ...(overwrite ? { beforeApproval: async ({ runId, callId, signal }, args) => {
+          await this.captureApprovalVersion(runId, callId, args);
+          if (signal.aborted) this.discardApprovalVersions(runId);
+        } } : {}),
+        preview: (request, args) => {
+          const version = overwrite ? this.peekApprovalVersion(request.runId, request.callId) : undefined;
+          return buildAuthorizationPreview(request, args, version && approvalVersionSummary(version));
+        },
+      });
+    }
+  }
+
   private readonly roots: string[];
   private readonly maxReadBytes: number;
 
@@ -2019,4 +2042,60 @@ function clipOutput(records: string[], text: string, notes: string[] = []): { co
 
 function token(): string {
   return randomBytes(8).toString("hex");
+}
+
+const PREVIEW_FIELD_LIMIT = 400;
+
+function clipPreviewField(text: string): string {
+  if (text.length <= PREVIEW_FIELD_LIMIT) return text;
+  // P109：过长改首尾各 200 单元；切点落在代理对中间时向内收一位，不拆半。
+  let headEnd = PREVIEW_FIELD_LIMIT / 2;
+  let tailStart = text.length - PREVIEW_FIELD_LIMIT / 2;
+  if (/[\uD800-\uDBFF]/.test(text[headEnd - 1] ?? "") && /[\uDC00-\uDFFF]/.test(text[headEnd] ?? "")) headEnd -= 1;
+  if (/[\uD800-\uDBFF]/.test(text[tailStart - 1] ?? "") && /[\uDC00-\uDFFF]/.test(text[tailStart] ?? "")) tailStart += 1;
+  const head = text.slice(0, headEnd);
+  const tail = text.slice(tailStart);
+  const omitted = text.length - headEnd - tail.length;
+  return `${head}\n已截断，全文共 ${text.length} 个 UTF-16 代码单元，中间省略 ${omitted} 个\n${tail}`;
+}
+
+/** P110：每字段只读一次；仅 own 属性且为字符串才算有值，缺失/非字符串/继承值一律 undefined，不当空串。 */
+function previewField(args: Record<string, unknown>, key: string): string | undefined {
+  if (!Object.hasOwn(args, key)) return undefined;
+  const v = args[key];
+  return typeof v === "string" ? v : undefined;
+}
+
+/** P110 退修：显式空串 → 内容区留空（语义标注挪到首行标题，避免正文伪装标题）；非空且 trim 为空 →「仅含空白，N 字节」（UTF8）+ 原有界预览。 */
+function fieldPreview(value: string | undefined): string {
+  if (value === undefined || value === "") return "";
+  if (value.trim() === "") return `仅含空白，${Buffer.byteLength(value)} 字节\n${clipPreviewField(value)}`;
+  return clipPreviewField(value);
+}
+
+/** 最小审批预览：edit 展示原文与替换文本，write.new/overwrite 展示拟写内容；明确覆盖语义与截断。 */
+function buildAuthorizationPreview(request: AuthorizationRequest, args: Record<string, unknown>, versionLine?: string): string {
+  const target = request.normalizedTarget;
+  const withVersion = (base: string): string => (versionLine === undefined ? base : `${base}\n批准版本：${versionLine}`);
+  switch (request.operation) {
+    // P110 退修：空串语义标注放在首行标题（路径之前），内容区保持空。
+    case "file.edit": {
+      const oldText = previewField(args, "oldText");
+      const newText = previewField(args, "newText");
+      const mark = newText === "" ? "【将删除匹配原文】" : "";
+      return withVersion(`编辑预览${mark} ${target}\n将做唯一字面替换（其余内容不变，覆盖前会保留可恢复副本）：\n--- 原文 ---\n${fieldPreview(oldText)}\n--- 替换后 ---\n${fieldPreview(newText)}`);
+    }
+    case "file.write.overwrite": {
+      const content = previewField(args, "content");
+      const mark = content === "" ? "【将清空整个文件】" : "";
+      return withVersion(`覆盖预览${mark} ${target}\n整个文件将被以下内容替换（覆盖前会保留可恢复副本）：\n${fieldPreview(content)}`);
+    }
+    case "file.write.new": {
+      const content = previewField(args, "content");
+      const mark = content === "" ? "【创建空文件】" : "";
+      return `新建预览${mark} ${target}\n将写入以下内容（文件已存在则拒绝，不会覆盖）：\n${fieldPreview(content)}`;
+    }
+    default:
+      return `授权申请 ${request.operation}（${request.capability}）\n目标：${target}\n（此类操作暂无内容预览）`;
+  }
 }
