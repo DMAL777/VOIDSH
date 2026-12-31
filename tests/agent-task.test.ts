@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 // 同一条合成任务跨 Pi、网关、宿主、工具和本地会话；节点只回放协议，不评价模型推理质量。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -210,11 +211,12 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
           connection:{id:'qa',adapter:'openai-compatible',modelId:'mock/agent',baseUrl:`http://127.0.0.1:${port}/v1`,credentialRef:'VSH_AGENT_TEST_KEY',connectTimeoutMs:3000,streamIdleTimeoutMs:3000}});
       });
       const close = () => ctx.fiber.dispose();
+      await host.ready;
       return {host,close};
     }
     let capturedPreview='';
     async function run(host:VshRuntime, prompt:string) {
-      const id = host.startRun(prompt,'review');
+      const id = await host.startRun(prompt,'review');
       await new Promise<void>((resolve,reject) => host.subscribe(id, ({event}) => {
         if (event.type === 'run_finished') resolve();
         if (event.type === 'authorization_required') setImmediate(() => {
@@ -266,7 +268,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
       if(interim){
         for(let i=1;i<turns;i++)assert.ok(JSON.stringify(seen[i]!.messages).includes(i===1?draft:`步骤${i}:${draft}`));
         assert.ok(events.filter(e=>e.type==='text_delta').map(e=>e.delta).join('').includes(draft));
-        assert.equal(first.host.runReply(id),'本轮返回文本');
+        assert.equal(await first.host.runReply(id),'本轮返回文本');
       }
       const tools = events.filter(e=>e.type==='tool_finished');
       if(ambiguous){
@@ -404,64 +406,61 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
       assert.equal(events.filter(e=>e.type==='run_finished').length,1);
       assert.equal(first.host.subscriberCount(id),0);
     } finally { await first.close(); }
-    const journal = join(root,'store','runs.json');
     const liveCode=expectedCode.replace('18;', '23;');
-    if(resumeWrite){
-      const entry=JSON.parse(readFileSync(journal,'utf8'))[id];
-      assert.equal(entry.status,'failed');assert.equal(entry.reason,'VSH_E_ENGINE_OUTPUT_LIMIT');
-      writeFileSync(target,liveCode); // 外部修改，恢复时不得假定仍是刚写入的版本。
-    }else if (cut) {
-      // 检查新写入先正确，再模拟上一版本曾误判成功的落盘样本。
-      const data = JSON.parse(readFileSync(journal,'utf8'));
-      assert.equal(data[id].reason,'VSH_E_ENGINE_OUTPUT_LIMIT');
-      data[id].status = 'succeeded';
-      delete data[id].reason;
-      writeFileSync(journal,JSON.stringify(data));
-    }
     const shadow=mode==='legacy-shadow'||mode==='legacy-first';
     const legacy=mode==='legacy-error'||shadow?'error':mode==='legacy-aborted'?'aborted':undefined;
     const excluded=cut||legacy!==undefined;
-    const sessions=join(root,'store','sessions.json');
+    // 构造矛盾账条，检查恢复时不修改原始记录、不借用其他会话的终态。
+    const db = new DatabaseSync(join(root,'store','sessions.sqlite'));
+    const entry = () => db.prepare('SELECT * FROM runs WHERE run_id=?').get(id)!;
+    if(resumeWrite){
+      assert.equal(entry().status,'failed');assert.equal(entry().reason,'VSH_E_ENGINE_OUTPUT_LIMIT');
+      writeFileSync(target,liveCode);
+    }else if(cut){
+      assert.equal(entry().reason,'VSH_E_ENGINE_OUTPUT_LIMIT');
+      db.prepare("UPDATE runs SET status='succeeded',reason=NULL WHERE run_id=?").run(id);
+    }
     if(mode.startsWith('legacy-')){
-      const data=JSON.parse(readFileSync(sessions,'utf8'));
-      const replies=data.review.filter((m:{runId:string;role:string})=>m.runId===id&&m.role==='assistant');
+      const rows = db.prepare("SELECT seq,payload FROM messages WHERE session_id='review' ORDER BY seq").all();
+      const review = rows.map(row => JSON.parse(String(row.payload)));
+      const replies = review.filter(m=>m.runId===id&&m.role==='assistant');
       assert.equal(replies.length,1);assert.equal(replies[0].stopReason,'stop');
-      if(legacy)replies[0].stopReason=legacy;
-      else if(mode==='legacy-tool')replies[0].stopReason='toolUse';
-      else data.foreign=[{...replies[0],stopReason:'aborted',content:[{type:'text',text:'FOREIGN_PRIVATE'}]}];
-      if(shadow)data[mode==='legacy-first'?'0':'foreign']=[{...replies[0],stopReason:'stop',content:[{type:'text',text:'FOREIGN_PRIVATE'}]}];
+      const foreign=mode==='legacy-first'?'0':'foreign';
+      db.prepare("INSERT INTO sessions SELECT ?,createdAt,updatedAt FROM sessions WHERE id='review'").run(foreign);
+      const add = (session:string, m:unknown) => db.prepare('INSERT INTO messages(session_id,payload) VALUES (?,?)').run(session,JSON.stringify(m));
+      const content=[{type:'text',text:'FOREIGN_PRIVATE'}];
+      if(legacy||mode==='legacy-tool'){
+        db.prepare('UPDATE messages SET payload=? WHERE seq=?').run(JSON.stringify({...replies[0],stopReason:legacy??'toolUse'}),rows[review.indexOf(replies[0])]!.seq!);
+      }
+      if(shadow||(!legacy&&mode!=='legacy-tool'))add(foreign,{...replies[0],stopReason:shadow?'stop':'aborted',content});
       if(mode.startsWith('legacy-dup-')){
         const role=mode==='legacy-dup-user'?'user':'assistant';
-        const original=data.review.find((m:{role:string;runId:string})=>m.role===role&&m.runId===id);
-        data.review.push({...original,id:'extra-id',content:mode==='legacy-dup-identical'?original.content:[{type:'text',text:'CONFLICTING_EXTRA'}]});
+        const original=review.find(m=>m.role===role&&m.runId===id);
+        add('review',{...original,id:'extra-id',content:mode==='legacy-dup-identical'?original.content:[{type:'text',text:'CONFLICTING_EXTRA'}]});
       }
       if(mode==='legacy-tail'){
-        const entries=JSON.parse(readFileSync(journal,'utf8'));
-        entries.foreignRun={sessionId:'foreign',status:'cancelled',reason:'VSH_E_ENGINE_CANCELLED'};
-        entries.foreignBlank={sessionId:'foreign',status:'succeeded'};
-        data.review.push(...['foreignBlank','foreignRun'].map(runId=>({runId,id:runId,role:'user',content:[{type:'text',text:'FOREIGN_PRIVATE'}]})));
-        writeFileSync(journal,JSON.stringify(entries));
+        db.exec("INSERT INTO runs VALUES ('foreignRun','foreign','cancelled','VSH_E_ENGINE_CANCELLED',NULL),('foreignBlank','foreign','succeeded',NULL,NULL)");
+        for(const runId of ['foreignBlank','foreignRun'])add('review',{runId,id:runId,role:'user',content});
       }
       if(mode==='legacy-injected'){
-        data.foreign=data.review;
-        data.review=['user','assistant'].map(role=>({runId:id,role,id:role,stopReason:'stop',content:[{type:'text',text:'FOREIGN_PRIVATE'}]}));
-        const entries=JSON.parse(readFileSync(journal,'utf8'));entries[id].sessionId='foreign';writeFileSync(journal,JSON.stringify(entries));
+        db.exec("DELETE FROM messages WHERE session_id='foreign'; UPDATE messages SET session_id='foreign' WHERE session_id='review'");
+        for(const role of ['user','assistant'])add('review',{runId:id,role,id:role,stopReason:'stop',content});
+        db.prepare("UPDATE runs SET session_id='foreign' WHERE run_id=?").run(id);
       }
-      writeFileSync(sessions,JSON.stringify(data));
-      assert.equal(JSON.parse(readFileSync(journal,'utf8'))[id].status,'succeeded');
+      assert.equal(entry().status,'succeeded');
     }
-    const sessionBytes=readFileSync(sessions);
-    const before = readFileSync(journal);
+    const snapshot = () => ['runs','messages'].map(table=>db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+    const before = snapshot();
     const second = await boot(addr.port);
-    assert.deepEqual(readFileSync(journal),before);
-    assert.deepEqual(readFileSync(sessions),sessionBytes);
+    assert.deepEqual(snapshot(),before);
+    db.close();
     try {
       assert.equal(second.host.status(id),legacy==='aborted'?'cancelled':legacy?'failed':expected,safeDiag(second.host,id,mode,'reopen-status',seen.length,turns));
       const events = second.host.since(id,0).map(x=>x.event);
       assert.equal(events.find(e=>e.type==='message_end')?.stopReason,legacy??(cut?'length':mode==='legacy-tool'?'toolUse':'stop'));
       if(legacy)assert.deepEqual(events.filter(e=>e.type==='run_finished').map(e=>e.reason),[legacy==='aborted'?'VSH_E_ENGINE_CANCELLED':'VSH_E_ENGINE_UNAVAILABLE']);
       if (cut) assert.equal(events.find(e=>e.type==='run_finished')?.reason,'VSH_E_ENGINE_OUTPUT_LIMIT');
-      if(mode!=='legacy-dup-assistant')assert.equal(second.host.runReply(id),'本轮返回文本');
+      if(mode!=='legacy-dup-assistant')assert.equal(await second.host.runReply(id),'本轮返回文本');
       assert.equal(seen.length,turns,safeDiag(second.host,id,mode,'reopen-seen',seen.length,turns));
       const next = await run(second.host,resumeWrite?'继续核实 report.ts 的并发数':'改写结论');
       assert.equal(second.host.status(next),'succeeded',safeDiag(second.host,next,mode,'followup-status',seen.length,turns+(resumeWrite?2:1)));
@@ -473,7 +472,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
         assert.equal(readFileSync(target,'utf8'),liveCode);
         const last=seen.at(-1)!.messages.at(-1)!;
         assert.equal(last.role,'tool');assert.equal(last.content,liveCode);
-        assert.equal(second.host.runReply(next),'当前并发数：23');
+        assert.equal(await second.host.runReply(next),'当前并发数：23');
         assert.doesNotMatch(JSON.stringify(seen[turns]!.messages),/jobs = (18|23);/);
       }
       assert.equal(existsSync(target),approved && !repair);

@@ -86,7 +86,7 @@ export class HostHttp {
       const session = typeof body.session === "string" ? body.session : "default";
       const connection = typeof body.connection === "string" ? body.connection : undefined;
       try {
-        return json(202, { runId: this.runtime.startRun(prompt, session, connection) });
+        return json(202, { runId: await this.runtime.startRun(prompt, session, connection) });
       } catch (error) {
         // 未注册的连接：不猜测、不回落默认，直接拒（规划 §2 连接白名单）。
         const code = error instanceof Error && "code" in error ? String((error as { code: string }).code) : "VSH_E_GATEWAY_TARGET_NOT_ALLOWED";
@@ -96,7 +96,7 @@ export class HostHttp {
     // S03（task-30）：会话清单与单会话消息；只读、沿用既有 token 校验。
     if (url.pathname === "/api/sessions" && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
-      return json(200, { sessions: this.runtime.sessionList() });
+      return json(200, { sessions: await this.runtime.sessionList() });
     }
     const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
     if (sessionMatch && req.method === "GET") {
@@ -104,7 +104,7 @@ export class HostHttp {
       const sessionId = decodeURIComponent(sessionMatch[1]!);
       // P079：仅响应映射——每条消息带 runId 且运行注册表状态可知时附 runStatus 标量，
       // 让页面就地区分失败/取消的孤立轮。不改存储、发模内容与权限。
-      const messages = this.runtime.history(sessionId).map((m) => {
+      const messages = (await this.runtime.history(sessionId)).map((m) => {
         const st = m.runId !== undefined ? this.runtime.status(m.runId) : undefined;
         return st === undefined ? m : { ...m, runStatus: st };
       });
@@ -114,7 +114,7 @@ export class HostHttp {
     if (runMatch && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const runId = decodeURIComponent(runMatch[1]!);
-      return json(200, { runId, status: this.runtime.status(runId) ?? null, events: this.runtime.since(runId, 0), pending: this.runtime.pendingAuthorizations(runId), reply: this.runtime.runReply(runId) ?? null });
+      return json(200, { runId, status: this.runtime.status(runId) ?? null, events: this.runtime.since(runId, 0), pending: this.runtime.pendingAuthorizations(runId), reply: await this.runtime.runReply(runId) ?? null });
     }
     const cancelMatch = /^\/api\/runs\/([^/]+)\/cancel$/.exec(url.pathname);
     if (cancelMatch && req.method === "POST") {

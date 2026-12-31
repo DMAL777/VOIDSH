@@ -121,14 +121,14 @@ async function settleAuthorizations(
   return decided;
 }
 
-for (const step of ["recordRunStart", "append"] as const) {
+for (const step of ["recordRunStart", "appendMessage"] as const) {
   test(`持久化故障：${step} 失败不悬挂或调用模型`, async t => {
     const h = await startHost();
     try {
       const r = h.runtime;
       const created = t.mock.method(r.runs, "create");
-      t.mock.method(r.sessions, step, () => { throw new Error("synthetic disk full"); });
-      assert.throws(() => r.startRun("合成任务"));
+      t.mock.method(r.sessions, step, async () => { throw new Error("synthetic disk full"); });
+      await assert.rejects(r.startRun("合成任务"));
       for (const call of created.mock.calls) assert.equal(r.status(call.arguments[0]), "failed");
       assert.equal(r.egress().length, 0);
     } finally { await h.stop(); }
@@ -140,8 +140,8 @@ for (const cancel of [false, true]) {
     const h = await startHost();
     try {
       const r = h.runtime;
-      const writes = t.mock.method(r.sessions, "recordRunFinish", () => { throw new Error("synthetic disk full"); });
-      const id = r.startRun("合成任务");
+      const writes = t.mock.method(r.sessions, "recordRunFinish", async () => { throw new Error("synthetic disk full"); });
+      const id = await r.startRun("合成任务");
       if (cancel) {
         try { r.cancel(id); } catch (err) { assert.match(String(err), /synthetic disk full/); }
       }
@@ -160,7 +160,7 @@ test("实时推送与 since 是同一份已入账序列，工具与终态都不�
   const h = await startHost();
   try {
     const push: SequencedEvent[] = [];
-    const runId = h.runtime.startRun("写一个文件", "s-1", "local-mock-tool");
+    const runId = await h.runtime.startRun("写一个文件", "s-1", "local-mock-tool");
     // 与 WebUI 的 stream 同一条接线：先按序号补历史，再订阅实时，两步之间同步完成，不漏不重。
     const replay = h.runtime.since(runId, 0);
     const unsubscribe = recordOnly(h.runtime, runId, push);
@@ -171,6 +171,8 @@ test("实时推送与 since 是同一份已入账序列，工具与终态都不�
     assert.ok(decided.length >= 1, `这次运行应至少申请一次授权并由界面给出决定，实际 ${decided.length}`);
     assert.equal(status, "succeeded", `合成节点应能跑完，实际停在 ${status}`);
 
+    const audit = await h.runtime.sessions.listApprovals("s-1");
+    assert.deepEqual(audit.map(a => [a.request.id, a.decision]), decided.map(id => [id, "approved"]));
     const buffered = h.runtime.since(runId, 0);
     const delivered = [...replay, ...push];
     assert.deepEqual(
@@ -198,7 +200,7 @@ test("取消：订阅者收到恰好一条 run_finished(cancelled)，重复取�
   const h = await startHost();
   try {
     const push: SequencedEvent[] = [];
-    const runId = h.runtime.startRun("跑一条会被取消的流", "s-1");
+    const runId = await h.runtime.startRun("跑一条会被取消的流", "s-1");
     const unsubscribe = recordOnly(h.runtime, runId, push);
     await new Promise<void>((resolve) => setTimeout(resolve, 60));
     assert.equal(h.runtime.cancel(runId), true, "第一次取消生效");
@@ -219,7 +221,7 @@ test("取消：订阅者收到恰好一条 run_finished(cancelled)，重复取�
 test("订阅者抛错不得影响任务收尾，且失败可被计数", async () => {
   const h = await startHost();
   try {
-    const runId = h.runtime.startRun("订阅者会抛错的运行", "s-1");
+    const runId = await h.runtime.startRun("订阅者会抛错的运行", "s-1");
     let thrown = 0;
     let delivered = 0;
     const unsubscribe = h.runtime.subscribe(runId, (event) => {
@@ -249,7 +251,7 @@ test("未知 runId 不留订阅条目，也不给假历史", async () => {
     assert.equal(h.runtime.subscriberCount("run-does-not-exist"), 0, "给未知连接订阅不得留下条目");
     unsubscribe();
 
-    const known = h.runtime.startRun("占位运行", "s-2");
+    const known = await h.runtime.startRun("占位运行", "s-2");
     const off = h.runtime.subscribe(known, () => {});
     assert.equal(h.runtime.subscriberCount(known), 1);
     off();
@@ -265,7 +267,7 @@ test("授权等待收尾后拆掉 abort 监听，正常决定不残留", async (
   const h = await startHost();
   try {
     const push: SequencedEvent[] = [];
-    const runId = h.runtime.startRun("先申请再拒绝", "s-3", "local-mock-tool");
+    const runId = await h.runtime.startRun("先申请再拒绝", "s-3", "local-mock-tool");
     const unsubscribe = recordOnly(h.runtime, runId, push);
     // 走拒绝分支：拒绝也要把等待与监听一起拆掉，不能只靠 TTL。
     const approvals = settleAuthorizations(h.runtime, runId, "denied");
@@ -284,7 +286,7 @@ test("授权等待收尾后拆掉 abort 监听，正常决定不残留", async (
 test("dispose 释放订阅表与等待，并把未收尾的 run 标中断", async () => {
   const h = await startHost();
   try {
-    const runId = h.runtime.startRun("dispose 时仍在跑的流", "s-4");
+    const runId = await h.runtime.startRun("dispose 时仍在跑的流", "s-4");
     const push: SequencedEvent[] = [];
     const offA = h.runtime.subscribe(runId, (event) => push.push(event));
     const offB = h.runtime.subscribe(runId, () => {});
@@ -316,7 +318,7 @@ test("dispose 释放订阅表与等待，并把未收尾的 run 标中断", asyn
 test("取消待授权的运行：终态叙述的同步回调里不得还有可批准的等待，决定事件必须进叙述", async () => {
   const h = await startHost();
   try {
-    const runId = h.runtime.startRun("读一个文件", "s-5", "local-mock-tool");
+    const runId = await h.runtime.startRun("读一个文件", "s-5", "local-mock-tool");
     const push: SequencedEvent[] = [];
     let requestId = "";
     const observed: { pending: number; decide: boolean } = { pending: -1, decide: true };
@@ -357,7 +359,7 @@ test("取消待授权的运行：终态叙述的同步回调里不得还有可�
 test("已批准的请求不被改记为拒绝，取消后也不再兑现", async () => {
   const h = await startHost();
   try {
-    const runId = h.runtime.startRun("读一个文件", "s-6", "local-mock-tool");
+    const runId = await h.runtime.startRun("读一个文件", "s-6", "local-mock-tool");
     const push: SequencedEvent[] = [];
     const unsubscribe = recordOnly(h.runtime, runId, push);
     while (h.runtime.pendingAuthorizations(runId).length === 0 && h.runtime.status(runId) !== "cancelled") {
@@ -387,7 +389,7 @@ test("已批准的请求不被改记为拒绝，取消后也不再兑现", async
 test("dispose 时在途的待授权同样入账为拒绝，并留下唯一终态叙述", async () => {
   const h = await startHost();
   try {
-    const runId = h.runtime.startRun("读一个文件", "s-7", "local-mock-tool");
+    const runId = await h.runtime.startRun("读一个文件", "s-7", "local-mock-tool");
     const push: SequencedEvent[] = [];
     const unsubscribe = recordOnly(h.runtime, runId, push);
     while (h.runtime.pendingAuthorizations(runId).length === 0 && h.runtime.status(runId) !== "cancelled") {
@@ -412,7 +414,7 @@ test("dispose 时在途的待授权同样入账为拒绝，并留下唯一终态
 test("未知连接的 startRun 不创建记录、不写历史、不留订阅条目", async () => {
   const h = await startHost();
   try {
-    assert.throws(() => h.runtime.startRun("喂模型", "s-8", "nope"), /未注册的连接/);
+    await assert.rejects(h.runtime.startRun("喂模型", "s-8", "nope"), /未注册的连接/);
     assert.deepEqual(h.runtime.runs.list(), [], "校验失败不得留下 queued 占位");
     assert.equal(h.runtime.subscriberCount(), 0, "未知连接不得在订阅表里留条目");
     // 没有记录就没有叙述可续传：这里显式确认没有「假历史」。
@@ -431,7 +433,7 @@ test("在 authorization_required 的同步回调里取消：已发布未结的�
   const h = await startHost();
   try {
     const push: SequencedEvent[] = [];
-    const runId = h.runtime.startRun("写一个文件", "s-cancel-in-callback", "local-mock-tool");
+    const runId = await h.runtime.startRun("写一个文件", "s-cancel-in-callback", "local-mock-tool");
     const replay = h.runtime.since(runId, 0);
     let canceled = false;
     const unsubscribe = h.runtime.subscribe(runId, (entry) => {
@@ -478,7 +480,7 @@ test("在 authorization_required 的同步回调里取消：已发布未结的�
 test("取消时没有已发布未结的申请，就不许凭空补 authorization_decided", async () => {
   const h = await startHost();
   try {
-    const runId = h.runtime.startRun("只是聊一句", "s-cancel-no-pending", "local-mock");
+    const runId = await h.runtime.startRun("只是聊一句", "s-cancel-no-pending", "local-mock");
     const unsubscribe = h.runtime.subscribe(runId, () => {});
     await new Promise<void>((resolve) => setTimeout(resolve, 20));
     assert.equal(h.runtime.cancel(runId), true);

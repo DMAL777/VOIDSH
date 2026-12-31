@@ -3,7 +3,7 @@
 // API 依据：packages/core/src/run-registry.ts、packages/contracts/src/index.ts:99-118。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { RunRegistry, SessionStore } from "@voidsh/core";
+import { RunRegistry } from "@voidsh/core";
 import { EVENT_SCHEMA_VERSION, isTerminal } from "@voidsh/contracts";
 
 test("同一 run 的事件 seq 从 1 开始单调递增", () => {
@@ -269,21 +269,6 @@ test("notice 可以指向不存在的 run（连接级诊断），但不落地事
   const result = registry.publishGlobal({ type: "notice", runId: null, level: "warn", code: "VSH_E_HOST_ORIGIN_REJECTED" });
   assert.equal(result.accepted, true);
   assert.deepEqual(registry.since("nope", 0), [], "不存在的 run 不得被隐式创建");
-});
-
-test("SessionStore 追加历史按会话隔离，history 返回副本", () => {
-  const store = new SessionStore();
-  const now = new Date().toISOString();
-  store.append("s-1", { id: "m1", role: "user", content: [{ type: "text", text: "甲" }], createdAt: now });
-  store.append("s-2", { id: "m2", role: "assistant", content: [{ type: "text", text: "乙" }], createdAt: now });
-  assert.equal(store.history("s-1").length, 1);
-  const firstOfS2 = store.history("s-2")[0]!;
-  assert.equal(firstOfS2.role, "assistant");
-  assert.equal(firstOfS2.content[0]!.type === "text" && firstOfS2.content[0]!.text, "乙");
-  const snapshot = store.history("s-1");
-  snapshot.push(snapshot[0]!);
-  assert.equal(store.history("s-1").length, 1, "history 不得暴露内部数组");
-  assert.deepEqual(store.ids().sort(), ["s-1", "s-2"]);
 });
 
 test("事件契约版本常量存在，供跨进程校验", () => {

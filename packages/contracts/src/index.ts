@@ -12,6 +12,19 @@ export type CallId = string;
 export type RequestId = string;
 export type Seq = number;
 
+export interface SessionMetadata {
+  id: SessionId;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 不保存工具参数、审批预览或目标路径。 */
+export interface ApprovalRecord {
+  request: Pick<AuthorizationRequest, "id" | "runId" | "callId" | "capability" | "operation" | "issuedAt" | "expiresAt">;
+  decision: AuthorizationDecision | null;
+  resolvedAt: string | null;
+}
+
 /** 规划 §2 执行与持久化约束：每次运行有独立 runId，状态取以下六值之一。 */
 export type RunStatus = "queued" | "running" | "awaiting_authorization" | "succeeded" | "failed" | "cancelled";
 

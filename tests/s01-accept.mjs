@@ -54,7 +54,7 @@ const valid={...custom,VSH_MODEL_KEY:'synthetic'};
 async function host(settings,check){
   const args=['apps/host/src/main.ts'];
   if(mode==='recovery' && process.env.S01_MUTATE==='1'){
-    const hook=`import {registerHooks} from 'node:module';registerHooks({load(url,c,next){const r=next(url,c);if(!url.endsWith('/apps/host/src/runtime.ts'))return r;let n=0;const source=String(r.source).replaceAll('this.sessions.append(session,',()=>{n++;return 'void(session,'});if(n!==2)throw Error('mutation mismatch');console.log('history mutation hits',n);return {...r,source}}})`;
+    const hook=`import {registerHooks} from 'node:module';registerHooks({load(url,c,next){const r=next(url,c);if(!url.endsWith('/apps/host/src/runtime.ts'))return r;let n=0;const source=String(r.source).replaceAll('this.sessions.appendMessage(session,',()=>{n++;return 'void(session,'});if(n!==2)throw Error('mutation mismatch');console.log('history mutation hits',n);return {...r,source}}})`;
     args.unshift('--import','data:text/javascript,'+encodeURIComponent(hook));
   }
   const child=spawn(process.execPath,args,{env:{SystemRoot:process.env.SystemRoot,VSH_PORT:String(port),VSH_MOCK_PORT:String(mockPort),VSH_WORKSPACE_ROOT:root,...settings},stdio:['ignore','pipe','pipe']});
@@ -260,15 +260,15 @@ try{
   }else if(mode==='write'){
     let hits=0;
     if(process.env.S01_MUTATE==='1')registerHooks({load(url,ctx,next){const r=next(url,ctx);if(!url.endsWith('/apps/host/src/runtime.ts'))return r;
-      const source=String(r.source).replaceAll('this.sessions.append(session,',()=>{hits++;return 'void(session,'});return {...r,source}}});
+      const source=String(r.source).replaceAll('this.sessions.appendMessage(session,',()=>{hits++;return 'void(session,'});return {...r,source}}});
     const {VshRuntime}=await import('../apps/host/src/runtime.ts');
     if(process.env.S01_MUTATE==='1'){assert.equal(hits,2);console.log('禁用宿主历史写入',hits)}
     const {Context}=createRequire(new URL('../apps/host/package.json',import.meta.url))('@deepseek-ai/cordis');
     const ctx=new Context();process.env.S01_LOCAL='synthetic';let rt;
     try{
       await ctx.plugin(c=>{rt=new VshRuntime(c,{fileRoots:[root],backupDir:join(root,'backup'),connection:{id:'a',baseUrl,adapter:'openai-compatible',modelId:'audit-model',credentialRef:'S01_LOCAL',connectTimeoutMs:2000,streamIdleTimeoutMs:2000}})});
-      const id=rt.startRun(marker,'web');for(let i=0;i<100&&rt.status(id)!=='succeeded';i++)await delay(30);
-      assert.equal(rt.status(id),'succeeded');const rows=rt.history('web');
+      const id=await rt.startRun(marker,'web');for(let i=0;i<100&&rt.status(id)!=='succeeded';i++)await delay(30);
+      assert.equal(rt.status(id),'succeeded');const rows=await rt.history('web');
       assert.equal(rows.length,2,'宿主会话历史缺失');assert.deepEqual(rows.map(m=>[m.runId,m.role,m.content[0].text]),[[id,'user',marker],[id,'assistant',answer]]);
     }finally{await ctx.fiber.dispose()}
   }else assert.fail('未知测试');

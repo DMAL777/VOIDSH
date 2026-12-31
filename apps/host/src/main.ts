@@ -149,11 +149,12 @@ await ctx.plugin((nested: Context) => {
     fileRoots: [scratch],
     backupDir,
     // S03（task-30）：本地会话存储在显式工作根下、工具 fileRoots（scratch）之外。
-    storeDir: path.join(workspaceRoot, ".vsh-store"),
+    storeDir: process.env.VSH_STORE_DIR || path.join(workspaceRoot, ".vsh-store"),
   });
 });
 if (!runtime) throw new Error("运行时服务未注册");
 
+await runtime.ready;
 const http = new HostHttp(runtime, { host, port, webRoot: path.join(appRoot, "apps", "web", "public") });
 const server = createServer((req, res) => {
   http.handle(req, res).catch((error: unknown) => {

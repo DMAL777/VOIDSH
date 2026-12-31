@@ -11,7 +11,9 @@
 
 ## 会话存取边界
 
-[核心接口](packages/core/src/session-repository.ts)是阶段 1 的替换点。会话用 ensure、append、history、ids；运行记录用 recordRunStart、recordRunFinish、journal、runEntry。重启要能找回原会话、回复和中断状态，不混入别的会话。当前仍用 LocalStore，内存中的审批等待与批准不能跨重启复用。
+[异步仓储](packages/core/src/session-repository.ts)由宿主 [SQLiteStore](apps/host/src/session-store.ts) 实现。默认在工作根的 `.vsh-store/sessions.sqlite` 落盘；`VSH_STORE_DIR` 可指定独立存储目录，测试可用 `:memory:`。不读取或迁移旧 JSON。文件库启用 WAL，备份前先停宿主。
+
+会话元数据独立维护创建和更新时间，消息、审批按序追加，决定只更新一次。`runs` 单独保存轮次与回复，重启恢复时校验会话归属并标记中断。事件流和授权留在内存，审批记录不得用来重放授权。
 
 ## 分工
 

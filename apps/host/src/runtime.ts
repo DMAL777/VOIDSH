@@ -24,7 +24,7 @@ import type {
   VshEvent,
 } from "@voidsh/contracts";
 import { RunRegistry, ToolDispatcher } from "@voidsh/core";
-import { LocalStore } from "./session-store.ts";
+import { SQLiteStore } from "./session-store.ts";
 import { AuthorizationBroker, type ApprovalMode, type ApprovalRule } from "@voidsh/policy";
 import { PiEngine } from "@voidsh/engine-pi";
 import type { EnginePorts, RunOutcome } from "@voidsh/engine-pi";
@@ -48,7 +48,7 @@ export interface RuntimeConfig {
   extraConnections?: ModelConnectionSpec[];
   fileRoots: string[];
   backupDir: string;
-  /** S03 本地会话存储目录：显式工作根下、工具 fileRoots 之外（task-30）。未传保持原内存行为。 */
+  /** 受保护的数据库目录。测试可省略或显式传 :memory:。 */
   storeDir?: string;
   /** S04（task-31）：显式只读演示（VSH_DEMO_READONLY=1）——注册表与模型声明都只有 file.read。 */
   readOnlyDemo?: boolean;
@@ -71,7 +71,13 @@ export class RuntimeUnavailableError extends Error {
 }
 
 export class VshRuntime extends Service {
-  readonly runs = new RunRegistry();
+  readonly ready: Promise<void>;
+  readonly runs = new RunRegistry((session, event) => {
+    const write = event.type === "authorization_required"
+      ? this.sessions.saveApproval(session, event.request)
+      : this.sessions.resolveApproval(event.requestId, event.decision);
+    void write.catch(() => this.ctx.logger.warn("approval audit write failed"));
+  });
   readonly sessions: import("@voidsh/core").SessionRepository;
   private readonly auth: AuthorizationBroker;
   private readonly dispatcher: ToolDispatcher;
@@ -91,29 +97,36 @@ export class VshRuntime extends Service {
   constructor(ctx: Context, config: RuntimeConfig) {
     super(ctx, "vsh");
     this.config = config;
-    this.sessions = new LocalStore(config.storeDir);
-    // 强杀后恢复（task-30）：journal 里未收尾的 run 标 failed+明确中断文案（QA 中检），
-    // 已完成 run 恢复终态与合成回复事件供旧运行查询；一律不重放授权/工具。
-    // 一次性全局索引（runId → 所属会话 + 真实 stopReason）：遍历 sessions.ids() 一遍建好，
-    // journal 逐条查用，不解析消息 id 字符串；命中还须与 journal 条目同会话才采信。
-    const persistedStop = new Map<RunId, { session: SessionId; stopReason: StopReason | undefined }>();
-    for (const sid of this.sessions.ids()) {
-      for (const msg of this.sessions.history(sid)) {
-        // P123：仅索引 journal 账条归属本会话的助手消息——同 runId 异会话的消息不得遮盖所属会话的 stopReason。
-        if (msg.role === "assistant" && msg.runId !== undefined && this.sessions.runEntry(msg.runId)?.sessionId === sid) {
-          persistedStop.set(msg.runId, { session: sid, stopReason: msg.stopReason });
-        }
-      }
-    }
-    for (const [runId, entry] of Object.entries(this.sessions.journal())) {
+    this.auth = new AuthorizationBroker({ ttlMs: this.authTtlMs });
+    this.dispatcher = new ToolDispatcher(this.runs, this.auth, this.authTtlMs);
+    this.gateway = new ModelGateway({
+      // M0：凭据引用从环境变量解析。规划要求接系统凭据库且不落日志 —— 见 docs/PROGRESS.md §5 未测项。
+      resolveCredential: (ref) => process.env[ref],
+    });
+    this.gateway.addConnection(config.connection);
+    for (const spec of config.extraConnections ?? []) this.gateway.addConnection(spec);
+    // requireApprovalSnapshots：宿主侧覆盖类调用必须带着批准版本快照进执行入口，缺失即拒（P055 fail-closed）。
+    const files = new FileTools({ roots: config.fileRoots, protectedDirs: config.storeDir && config.storeDir !== ":memory:" ? [config.storeDir] : [], backupDir: config.backupDir, requireApprovalSnapshots: true }, (notice) => {
+      this.publish({ type: "file_change", runId: notice.runId, callId: notice.callId, kind: notice.kind, target: notice.target, bytes: notice.bytes, recoverable: notice.recoverable });
+    });
+    files.register(this.dispatcher, this.config.readOnlyDemo);
+    this.sessions = new SQLiteStore(config.storeDir);
+    this.ready = this.restore();
+    // 所属上下文（fiber）释放时自动关闭本运行时：Cordis 4.3 的 effect 清理随所属 fiber 触发，
+    // 只卸载子 fiber 也会走到这里；dispose 幂等，重复触发不二次收口。
+    this.ctx.effect(() => () => this.dispose());
+  }
+
+  private async restore(): Promise<void> {
+    for (const { runId, ...entry } of await this.sessions.journal()) {
+      if (this.disposed) return;
       this.runs.create(runId, entry.sessionId);
-      const hit = persistedStop.get(runId);
-      const persistedReason = hit?.session === entry.sessionId ? hit.stopReason : undefined;
+      const persistedReason = entry.stopReason;
       const reply = entry.assistantText;
       if (reply !== undefined && reply !== "") {
         // 合成回复事件对：restart 后 old.events 含回复（QA 断言）。
         // stopReason 不得一律伪造 "stop"（失败/取消轮的回复曾被写成正常完成）：
-        // 优先取持久化助手消息里的真实 stopReason（runtime 收尾时随 outcome 写入 sessions.json）；
+        // 优先取持久化助手消息里的真实 stopReason（runtime 收尾时随 outcome 写入消息表）；
         // 旧记录缺该字段时按终态保守给值——cancelled 记 aborted、failed 记 error、succeeded 才记 stop。
         const stopReason = persistedReason ?? (entry.status === "cancelled" ? "aborted" : entry.status === "succeeded" ? "stop" : "error");
         const messageId = `${runId}-recovered`;
@@ -138,22 +151,6 @@ export class VshRuntime extends Service {
         this.runs.finish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
       }
     }
-    this.auth = new AuthorizationBroker({ ttlMs: this.authTtlMs });
-    this.dispatcher = new ToolDispatcher(this.runs, this.auth, this.authTtlMs);
-    this.gateway = new ModelGateway({
-      // M0：凭据引用从环境变量解析。规划要求接系统凭据库且不落日志 —— 见 docs/PROGRESS.md §5 未测项。
-      resolveCredential: (ref) => process.env[ref],
-    });
-    this.gateway.addConnection(config.connection);
-    for (const spec of config.extraConnections ?? []) this.gateway.addConnection(spec);
-    // requireApprovalSnapshots：宿主侧覆盖类调用必须带着批准版本快照进执行入口，缺失即拒（P055 fail-closed）。
-    const files = new FileTools({ roots: config.fileRoots, protectedDirs: config.storeDir ? [config.storeDir] : [], backupDir: config.backupDir, requireApprovalSnapshots: true }, (notice) => {
-      this.publish({ type: "file_change", runId: notice.runId, callId: notice.callId, kind: notice.kind, target: notice.target, bytes: notice.bytes, recoverable: notice.recoverable });
-    });
-    files.register(this.dispatcher, this.config.readOnlyDemo);
-    // 所属上下文（fiber）释放时自动关闭本运行时：Cordis 4.3 的 effect 清理随所属 fiber 触发，
-    // 只卸载子 fiber 也会走到这里；dispose 幂等，重复触发不二次收口。
-    this.ctx.effect(() => () => this.dispose());
   }
 
   // ---- 查询接口（WebUI 与测试共用） ----
@@ -175,7 +172,7 @@ export class VshRuntime extends Service {
     return this.runs.get(runId)?.status;
   }
 
-  history(session: SessionId): ChatMessage[] {
+  history(session: SessionId): Promise<ChatMessage[]> {
     return this.sessions.history(session);
   }
 
@@ -199,18 +196,18 @@ export class VshRuntime extends Service {
     return this.dispatcher.approval.waitingCount;
   }
 
-  /** S03：会话清单与旧运行回复（GET /api/sessions*、/api/runs/:id 的 reply 字段）。 */
-  sessionList(): SessionId[] {
-    return this.sessions.ids();
+  async sessionList(): Promise<SessionId[]> {
+    return (await this.sessions.listSessions()).map(({ id }) => id);
   }
 
-  runReply(runId: RunId): string | undefined {
-    return this.sessions.runEntry(runId)?.assistantText;
+  runReply(runId: RunId): Promise<string | undefined> {
+    return this.sessions.runReply(runId);
   }
 
   // ---- 运行 ----
 
-  startRun(prompt: string, session: SessionId = "default", connectionId: string = this.config.connection.id): RunId {
+  async startRun(prompt: string, session: SessionId = "default", connectionId: string = this.config.connection.id): Promise<RunId> {
+    await this.ready;
     // 已随所属上下文释放：旧引用不得再开新运行（在建记录之前抛，带 code 供调用方分类）。
     if (this.disposed) throw new RuntimeUnavailableError();
     const runId = `run-${Date.now().toString(36)}-${++this.counter}`;
@@ -225,6 +222,8 @@ export class VshRuntime extends Service {
       controller.abort();
       throw error;
     }
+    const messages = await this.sessions.history(session);
+    if (this.disposed) throw new RuntimeUnavailableError();
     this.runs.create(runId, session);
     this.publish({ type: "run_started", runId, sessionId: session });
     // 会话历史只读一次，按 runId 用 Map 收集成功轮双方非空文本，再 flatMap 完整对：
@@ -238,12 +237,10 @@ export class VshRuntime extends Service {
     const contradicted = new Set<string>();
     // P102：与 byRun 同趟记录最后一条带 runId 的 user 消息（非当前轮、不看文本），用于判上一轮状态。
     let lastUserId: RunId | undefined;
-    for (const m of this.sessions.history(session)) {
+    for (const m of messages) {
       if (m.runId === undefined) continue;
-      // P123：journal 有账条且归属另一会话的消息在 lastUserId/byRun 前跳过，不借其终态混入本会话历史；
-      // 无账条（runEntry undefined）保持旧行为。
-      const je = this.sessions.runEntry(m.runId);
-      if (je !== undefined && je.sessionId !== session) continue;
+      const owner = this.runs.get(m.runId)?.sessionId;
+      if (owner !== undefined && owner !== session) continue;
       if (m.role === "user" && m.runId !== runId) lastUserId = m.runId;
       const text = textOf(m);
       // P091：纯空白文本视为空跳过（双方同判），否则下游丢弃会造成 user,user；非空原文首尾空白逐字保留。
@@ -287,9 +284,12 @@ export class VshRuntime extends Service {
     const lastSlot = lastUserId === undefined ? undefined : byRun.get(lastUserId);
     const prevReplyMissing = lastStatus === "succeeded" && lastSlot?.user !== undefined && lastSlot?.assistant === undefined;
     // journal 落盘失败（recordRunStart / 用户消息 append）就地收口：不留 queued 占位、不发模型请求。
+    let started = false;
     try {
-      this.sessions.recordRunStart(runId, session);
-      this.sessions.append(session, {
+      await this.sessions.createSession(session);
+      await this.sessions.recordRunStart(runId, session);
+      started = true;
+      await this.sessions.appendMessage(session, {
         id: `${runId}-user`,
         role: "user",
         runId,
@@ -301,10 +301,12 @@ export class VshRuntime extends Service {
       // 存储码而非引擎码：这不是「进程重启遗留中断」，UI 得如实说保存失败。
       // 此处 engine.run 还没被调用，模型请求必然未发出。
       controller.abort();
+      if (started) await this.writeFailure(runId, "VSH_E_STORAGE_WRITE_FAILED");
       this.runs.finish(runId, "failed", "VSH_E_STORAGE_WRITE_FAILED");
       throw error;
     }
 
+    if (this.disposed) throw new RuntimeUnavailableError();
     this.active.set(runId, { engine, controller, session });
 
     // 运行在后台进行；终态由 finish 唯一确定（终态之后的写入会被 registry 拒收）。
@@ -312,22 +314,18 @@ export class VshRuntime extends Service {
       .run({ runId, sessionId: session, prompt, history, ...(missingReplies > 0 ? { missingReplies } : {}), ...(historyGaps > 0 ? { historyGaps } : {}), ...(prevRunBroken ? { prevRunFailed: true } : {}), ...(prevReplyMissing ? { prevReplyMissing: true } : {}), ...(this.config.systemPrompt ? { systemPrompt: this.config.systemPrompt } : {}) }, controller.signal)
       .then((outcome: RunOutcome) => {
         // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
-        if (this.status(runId) === "cancelled") return;
+        if (this.disposed || this.status(runId) === "cancelled") return;
         this.dispatcher.approval.settlePendingFor(runId, "denied");
         // 先持久后收口（QA 中检）；持久失败就地降级存储码，绝不让用户看到成功却未存、绝不外抛。
-        this.persistAndFinish(runId, session, outcome.status, outcome.reason, outcome.text, outcome.stopReason);
+        return this.persistAndFinish(runId, session, outcome.status, outcome.reason, outcome.text, outcome.stopReason);
       })
-      .catch(() => {
+      .catch(async () => {
         // 兜底：引擎内部已分类错误，走到这里说明有未预期异常，仍必须给出唯一终态。
         // 引擎拒绝走原码（不是存储故障），journal 写失败不得变成 unhandled rejection。
         this.dispatcher.approval.settlePendingFor(runId, "denied");
         // 已取消不改判：cancel 后引擎拒绝的 run，journal 已记 cancelled，不再覆写。
-        if (this.status(runId) === "cancelled") return;
-        try {
-          this.sessions.recordRunFinish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
-        } catch {
-          // 吞掉：仍要收口终态。
-        }
+        if (this.disposed || this.status(runId) === "cancelled") return;
+        await this.writeFailure(runId, "VSH_E_ENGINE_UNAVAILABLE");
         this.runs.finish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
       })
       .finally(() => {
@@ -359,11 +357,8 @@ export class VshRuntime extends Service {
       if (!this.runs.cancel(runId)) return false;
       // journal 入账失败不得挡住断连：控制器与引擎照样 abort，只留一条告警。
       // reason 必带 VSH_E_ENGINE_CANCELLED：恢复时才能还原取消原因，不然重开只见 cancelled 无来由。
-      try {
-        this.sessions.recordRunFinish(runId, "cancelled", "VSH_E_ENGINE_CANCELLED");
-      } catch {
-        this.ctx.logger.warn(`cancel: journal write failed for ${runId}`);
-      }
+      void this.sessions.recordRunFinish(runId, "cancelled", "VSH_E_ENGINE_CANCELLED")
+        .catch(() => this.ctx.logger.warn(`cancel: journal write failed for ${runId}`));
       const run = this.active.get(runId);
       if (!run) return true;
       run.controller.abort();
@@ -424,7 +419,7 @@ export class VshRuntime extends Service {
     // 每个 run 也留下一条 run_finished(failed, VSH_E_ENGINE_UNAVAILABLE)（规划 §4 重启标中断）。
     // 不先做这一步，记录会停在 running，abort 没人发，连接和等待都会留在这个进程里。
     for (const interruptedId of this.runs.markUnfinishedInterrupted()) {
-      this.sessions.recordRunFinish(interruptedId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
+      void this.writeFailure(interruptedId, "VSH_E_ENGINE_UNAVAILABLE");
     }
     for (const [runId, run] of this.active) {
       run.controller.abort();
@@ -437,6 +432,15 @@ export class VshRuntime extends Service {
     this.dispatcher.approval.settleAll("denied");
     // 订阅表也在此刻清空：宿主退出后不该再有能回调的监听。
     this.runs.clearObservers();
+    void this.sessions.close().catch(() => this.ctx.logger.warn("database close failed"));
+  }
+
+  private async writeFailure(run: RunId, reason: VshErrorCode): Promise<void> {
+    try {
+      await this.sessions.recordRunFinish(run, "failed", reason);
+    } catch {
+      this.ctx.logger.warn(`journal write failed for ${run}`);
+    }
   }
 
   // ---- 内部接线 ----
@@ -447,10 +451,10 @@ export class VshRuntime extends Service {
    * 接住，catch 里同一故障再抛就是 unhandled rejection，run 反而停在非终态。
    * 取消优先由 registry 保证：cancelRequested 时 finish 拒非 cancelled 终态。
    */
-  private persistAndFinish(runId: RunId, session: SessionId, status: RunOutcome["status"], reason: VshErrorCode | undefined, text?: string, stopReason?: StopReason): void {
+  private async persistAndFinish(runId: RunId, session: SessionId, status: RunOutcome["status"], reason: VshErrorCode | undefined, text?: string, stopReason?: StopReason): Promise<void> {
     try {
       if (text) {
-        this.sessions.append(session, {
+        await this.sessions.appendMessage(session, {
           id: `${runId}-assistant`,
           role: "assistant",
           runId,
@@ -459,14 +463,12 @@ export class VshRuntime extends Service {
           createdAt: new Date().toISOString(),
         });
       }
-      this.sessions.recordRunFinish(runId, status, reason, text);
+      if (this.runs.get(runId)?.terminal) return;
+      await this.sessions.recordRunFinish(runId, status, reason, text);
       this.runs.finish(runId, status, reason);
     } catch {
-      try {
-        this.sessions.recordRunFinish(runId, "failed", "VSH_E_STORAGE_WRITE_FAILED");
-      } catch {
-        // journal 已不可写：只剩内存叙述收口，不再抛。
-      }
+      if (this.runs.get(runId)?.terminal) return;
+      await this.writeFailure(runId, "VSH_E_STORAGE_WRITE_FAILED");
       this.runs.finish(runId, "failed", "VSH_E_STORAGE_WRITE_FAILED");
     }
   }

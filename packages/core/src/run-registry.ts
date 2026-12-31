@@ -3,7 +3,6 @@
  * 依赖边界：不引用 Pi / Cordis 等上游类型，不直接访问文件系统或网络（通过注入的 executor 委托）。
  */
 import type {
-  ChatMessage,
   RunId,
   RunStatus,
   Seq,
@@ -52,7 +51,15 @@ export interface PublishResult {
     | "VSH_E_FORGED_TERMINAL";
 }
 
+type ApprovalSink = (session: SessionId, event: Extract<VshEvent, { type: "authorization_required" | "authorization_decided" }>) => void;
+
 export class RunRegistry {
+  private readonly onApproval: ApprovalSink | undefined;
+
+  constructor(onApproval?: ApprovalSink) {
+    this.onApproval = onApproval;
+  }
+
   private readonly runs = new Map<RunId, RunRecord>();
   /** 取消传播到模型与工具（规划：取消向模型和工具传播）。 */
   private readonly budgets = new Map<RunId, number>();
@@ -226,6 +233,10 @@ export class RunRegistry {
     record.seq += 1;
     const sequenced: SequencedEvent = { seq: record.seq, at: new Date().toISOString(), event };
     record.events.push(sequenced);
+    // 先记审批，再派发：订阅回调可同步取消并产生决定。
+    if (event.type === "authorization_required" || event.type === "authorization_decided") {
+      this.onApproval?.(record.sessionId, event);
+    }
     // 入账即派发：实时推送与续传读的是同一个对象、同一个序号。
     this.dispatch(record.runId, [sequenced]);
     return { accepted: true, seq: record.seq, sequenced };
@@ -337,30 +348,5 @@ export class RunRegistry {
       }
     }
     return ids;
-  }
-}
-
-export class SessionStore {
-  private readonly sessions = new Map<SessionId, ChatMessage[]>();
-
-  ensure(sessionId: SessionId): ChatMessage[] {
-    let list = this.sessions.get(sessionId);
-    if (!list) {
-      list = [];
-      this.sessions.set(sessionId, list);
-    }
-    return list;
-  }
-
-  append(sessionId: SessionId, message: ChatMessage): void {
-    this.ensure(sessionId).push(message);
-  }
-
-  history(sessionId: SessionId): ChatMessage[] {
-    return [...this.ensure(sessionId)];
-  }
-
-  ids(): SessionId[] {
-    return [...this.sessions.keys()];
   }
 }

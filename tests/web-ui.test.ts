@@ -1000,7 +1000,7 @@ for(const status of ['cancelled','failed','succeeded'])test(`重开终态：${st
   const h=await startHttpHost({modelId:status==='cancelled'?'mock/tool':status==='failed'?'mock/interrupt':'mock/stream'});
   try{
     const page=await h.loadPage(),session='web-history-state',prompt='检查代码是否已改完';
-    const id=h.runtime.startRun(prompt,session);
+    const id=await h.runtime.startRun(prompt,session);
     if(status==='cancelled'){
       await waitForPending(h,page,id);
       assert.equal((await h.call(`/api/runs/${id}/cancel`,{method:'POST',cookie:page.cookie,header:page.token,body:'{}'})).status,200);
@@ -1021,7 +1021,7 @@ for(const status of ['cancelled','failed','succeeded'])test(`重开终态：${st
     if(status==='succeeded')assert.doesNotMatch(text,/本轮失败|本轮已取消/);
     else assert.match(text,status==='failed'?/本轮失败.*未纳入后续上下文/:/本轮已取消.*未纳入后续上下文/);
     assert.ok(messages.every((m:{runStatus:string})=>m.runStatus===status));
-    assert.ok(h.runtime.history(session).every(m=>!('runStatus' in m)),'不得回写会话消息');
+    assert.ok((await h.runtime.history(session)).every(m=>!('runStatus' in m)),'不得回写会话消息');
     if(status==='failed')assert.ok(text.includes('这句话会被切断。'));
     for(const n of nodes)assert.equal(n.textContent.split('未纳入后续上下文').length,status==='succeeded'?1:2);
     assert.equal(submitAttempts(ui),0);

@@ -36,7 +36,7 @@ test('M0-005：仅卸载拥有运行时的插件即撤销待决，旧引用不�
       } });
     });
     const events: SequencedEvent[] = [];
-    const id = runtime.startRun('合成卸载测试');
+    const id = await runtime.startRun('合成卸载测试');
     runtime.subscribe(id, e => events.push(e));
     const end = Date.now() + 4000;
     while (!runtime.pendingAuthorizations(id).length && Date.now() < end) await delay(5);
@@ -61,7 +61,7 @@ test('M0-005：仅卸载拥有运行时的插件即撤销待决，旧引用不�
     assert.equal(decision.decision, 'denied');
     assert.ok(!events.some(e => e.event.type === 'tool_finished'));
     const count = runtime.runs.list().length;
-    assert.throws(() => runtime.startRun('失效引用'), { code: 'VSH_E_ENGINE_UNAVAILABLE' });
+    await assert.rejects(runtime.startRun('失效引用'), { code: 'VSH_E_ENGINE_UNAVAILABLE' });
     assert.equal(runtime.runs.list().length, count);
     runtime.dispose();
     assert.equal(close.mock.callCount(), 1, '重复关闭不得二次收口');
@@ -108,7 +108,7 @@ test('M0-005：两棵独立上下文隔离，配置拒绝后可重装', { timeou
       return { owner, runtime };
     }
     async function pending(rt: VshRuntime) {
-      const id = rt.startRun('并行待决');
+      const id = await rt.startRun('并行待决');
       const end = Date.now() + 3500;
       while (!rt.pendingAuthorizations(id).length && Date.now() < end) await delay(5);
       const req = rt.pendingAuthorizations(id)[0];

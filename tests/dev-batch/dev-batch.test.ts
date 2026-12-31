@@ -1,3 +1,4 @@
+import { SQLiteStore } from "../../apps/host/src/session-store.ts";
 // task-8 可运行回归（node --test）：合成写入、中断恢复、路径隔离与新增功能用例。
 // 全部离线：临时目录合成数据 + 直连 FileTools/VshRuntime 构造，不执行真实故障注入、
 // 不接触真实模型或密钥、不触真实用户数据。系统级隔离与真实写入仍未授权，不在本文件范围。
@@ -358,21 +359,22 @@ test("中断恢复回归：journal×stopReason 期望改判（合成 store，无
   t.after(cleanup);
   const storeDir = join(base, "store");
   await mkdir(storeDir, { recursive: true });
-  const cases: { runId: string; stopReason: string | undefined; expect: string }[] = [
+  const cases: { runId: string; stopReason: import("@voidsh/contracts").StopReason; expect: string }[] = [
     { runId: "r-ok", stopReason: "stop", expect: "succeeded" },
     { runId: "r-len", stopReason: "length", expect: "failed" },
     { runId: "r-err", stopReason: "error", expect: "failed" },
     { runId: "r-abort", stopReason: "aborted", expect: "cancelled" },
     { runId: "r-tool", stopReason: "toolUse", expect: "succeeded" },
   ];
-  const runs: Record<string, unknown> = {};
-  const sessions: Record<string, unknown[]> = { s1: [] };
+  const store = new SQLiteStore(storeDir);
+  await store.createSession("s1");
   for (const c of cases) {
-    runs[c.runId] = { sessionId: "s1", status: "succeeded" };
-    (sessions["s1"] as unknown[]).push({ id: `${c.runId}-m`, role: "assistant", runId: c.runId, stopReason: c.stopReason, content: [{ type: "text", text: "partial" }] });
+    await store.recordRunStart(c.runId, "s1");
+    await store.appendMessage("s1", { id: `${c.runId}-m`, role: "assistant", runId: c.runId,
+      stopReason: c.stopReason, createdAt: new Date().toISOString(), content: [{ type: "text", text: "partial" }] });
+    await store.recordRunFinish(c.runId, "succeeded");
   }
-  await writeFile(join(storeDir, "runs.json"), JSON.stringify(runs));
-  await writeFile(join(storeDir, "sessions.json"), JSON.stringify(sessions));
+  await store.close();
   const connection: ModelConnectionSpec = { id: "dummy", adapter: "openai-compatible", baseUrl: "http://127.0.0.1:1/v1", modelId: "dummy", credentialRef: "VSH_NEVER_USED", connectTimeoutMs: 1000, streamIdleTimeoutMs: 1000 };
   const cordis = new Context();
   let runtime: VshRuntime | undefined;
@@ -385,6 +387,7 @@ test("中断恢复回归：journal×stopReason 期望改判（合成 store，无
     });
   });
   assert.ok(runtime);
+  await runtime.ready;
   for (const c of cases) assert.equal(runtime.status(c.runId), c.expect, c.runId);
   runtime.dispose();
   await cordis.fiber.dispose();

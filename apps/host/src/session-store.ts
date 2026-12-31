@@ -1,188 +1,154 @@
-/**
- * S03 本地会话存储（task-30）：显式工作根下的单机持久化，原子文件写入。
- *
- * 边界（规划 §5 / 卡 / QA 中检）：
- * - storeDir 可选：未传时保持原内存行为（SessionStore 同形 API，不落盘）。
- * - 存储目录由宿主显式传入（工作根下、工具 fileRoots 之外）；本模块不发现、不遍历别处。
- * - 不跟随存储路径链接：目录与文件用 lstat 校验；临时文件 wx 独占创建（存在即拒，
- *   不覆盖不跟链接），rename 原子替换。
- * - 只存会话原文（user/assistant 文本消息）与轮次状态（runId→status/reason/回复文本）；
- *   不保存凭据、工具参数、系统提示。
- * - 任意 session id 安全：数据字典一律无原型（Object.create(null)），__proto__ 等
- *   键不触原型链。
- * - 写入失败抛错：调用方（runtime）据此不报成功（先持久助手消息，再标记成功）。
- */
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
+import { lstatSync, mkdirSync } from "node:fs";
 import path from "node:path";
-import type { ChatMessage, RunId, RunStatus, SessionId, VshErrorCode } from "@voidsh/contracts";
+import { DatabaseSync } from "node:sqlite";
+import type {
+  ApprovalRecord, AuthorizationDecision, AuthorizationRequest, ChatMessage,
+  RequestId, RunId, RunStatus, SessionId, SessionMetadata, VshErrorCode,
+} from "@voidsh/contracts";
+import type { RunJournalEntry, SessionRepository } from "@voidsh/core";
 
-export interface RunJournalEntry {
-  sessionId: string;
-  status: RunStatus;
-  reason?: VshErrorCode;
-  /** 成功轮的回复原文（仅 succeeded 轮持久化，供旧运行查询「状态和回复」）。 */
-  assistantText?: string;
+function metadata(row: Record<string, unknown>): SessionMetadata {
+  return { id: String(row.id), createdAt: String(row.createdAt), updatedAt: String(row.updatedAt) };
 }
 
-type SessionsFile = Record<SessionId, ChatMessage[]>;
-type RunsFile = Record<RunId, RunJournalEntry>;
+const schema = `
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS messages (
+    seq INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS message_order ON messages(session_id, seq);
+  CREATE INDEX IF NOT EXISTS assistant_run ON messages(session_id, json_extract(payload, '$.runId'), seq)
+    WHERE json_extract(payload, '$.role') = 'assistant';
+  CREATE TABLE IF NOT EXISTS approvals (
+    seq INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    request_id TEXT UNIQUE NOT NULL, request TEXT NOT NULL, decision TEXT, resolvedAt TEXT
+  );
+  CREATE INDEX IF NOT EXISTS approval_order ON approvals(session_id, seq);
+  CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    status TEXT NOT NULL, reason TEXT, reply TEXT
+  );
+  CREATE INDEX IF NOT EXISTS run_session ON runs(session_id);
+  CREATE TRIGGER IF NOT EXISTS message_touch AFTER INSERT ON messages BEGIN
+    UPDATE sessions SET updatedAt = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.session_id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS approval_touch AFTER INSERT ON approvals BEGIN
+    UPDATE sessions SET updatedAt = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.session_id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS decision_touch AFTER UPDATE OF decision ON approvals BEGIN
+    UPDATE sessions SET updatedAt = NEW.resolvedAt WHERE id = NEW.session_id;
+  END;
+`;
 
-/** 原子写：同目录 wx 独占临时文件 + fsync + rename；EEXIST 有限重试（崩溃残留不无限撞）。 */
-function atomicWriteJson(file: string, data: unknown): void {
-  for (let attempt = 0; ; attempt++) {
-    const tmp = `${file}.${process.pid}.${attempt}.tmp`;
-    let fd: number;
+/** 目录由宿主保护；数据库和 SQLite 辅助文件均不得指向链接。 */
+function databasePath(dir: string): string {
+  if (dir === ":memory:") return dir;
+  mkdirSync(dir, { recursive: true });
+  if (!lstatSync(dir).isDirectory()) throw new Error("invalid storage directory");
+  const file = path.join(dir, "sessions.sqlite");
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("invalid storage file");
+  }
+  return file;
+}
+
+/** 原生驱动同步执行单条语句；触发器让追加和元数据更新时间原子提交。 */
+export class SQLiteStore implements SessionRepository {
+  private readonly db: DatabaseSync;
+
+  constructor(dir = ":memory:") {
+    this.db = new DatabaseSync(databasePath(dir));
     try {
-      fd = openSync(tmp, "wx");
+      this.db.exec(schema);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST" && attempt < 3) continue;
-      throw error;
-    }
-    try {
-      writeFileSync(fd, JSON.stringify(data));
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, file);
-    return;
-  }
-}
-
-/** 只接受正规文件：符号链接、目录、设备一律拒绝（不跟随存储路径链接）。 */
-function assertPlainFile(file: string): void {
-  const st = lstatSync(file);
-  if (st.isSymbolicLink()) throw new Error(`storage path is a symlink: ${file}`);
-  if (!st.isFile()) throw new Error(`storage path is not a regular file: ${file}`);
-}
-
-/** 无原型字典：任意 session/run id（含 __proto__）不触原型链。 */
-function nullDict<T>(): Record<string, T> {
-  return Object.create(null) as Record<string, T>;
-}
-
-export class LocalStore {
-  private readonly dir: string | undefined;
-  private readonly sessionsFile: string | undefined;
-  private readonly runsFile: string | undefined;
-  private sessions: SessionsFile = nullDict<ChatMessage[]>();
-  private runs: RunsFile = nullDict<RunJournalEntry>();
-
-  constructor(dir?: string) {
-    this.dir = dir;
-    if (dir === undefined) return; // 未传：原内存行为，不落盘。
-    const st = existsSync(dir) ? lstatSync(dir) : undefined;
-    if (st?.isSymbolicLink()) throw new Error(`store dir is a symlink: ${dir}`);
-    mkdirSync(dir, { recursive: true });
-    const dirAfter = lstatSync(dir);
-    if (!dirAfter.isDirectory()) throw new Error(`store dir is not a directory: ${dir}`);
-    this.sessionsFile = path.join(dir, "sessions.json");
-    this.runsFile = path.join(dir, "runs.json");
-    this.load();
-  }
-
-  private load(): void {
-    if (this.sessionsFile !== undefined && existsSync(this.sessionsFile)) {
-      assertPlainFile(this.sessionsFile);
-      this.sessions = Object.assign(nullDict<ChatMessage[]>(), JSON.parse(readFileSync(this.sessionsFile, "utf8")) as SessionsFile);
-    }
-    if (this.runsFile !== undefined && existsSync(this.runsFile)) {
-      assertPlainFile(this.runsFile);
-      this.runs = Object.assign(nullDict<RunJournalEntry>(), JSON.parse(readFileSync(this.runsFile, "utf8")) as RunsFile);
-    }
-  }
-
-  // ---- 会话原文（SessionStore 同形 API，runtime 直接替换） ----
-
-  ensure(sessionId: SessionId): ChatMessage[] {
-    let list = this.sessions[sessionId];
-    if (!list) {
-      list = [];
-      this.sessions[sessionId] = list;
-    }
-    return list;
-  }
-
-  append(sessionId: SessionId, message: ChatMessage): void {
-    // P121：同步持久化抛错则原样重抛并回滚本次内存变更——已有数组弹出新项（引用保留），
-    // 新键整键删除，不留未提交记录。
-    const preExisting = this.sessions[sessionId] !== undefined;
-    const list = this.ensure(sessionId);
-    list.push(message);
-    try {
-      this.persistSessions();
-    } catch (error) {
-      if (preExisting) list.pop();
-      else delete this.sessions[sessionId];
+      this.db.close();
       throw error;
     }
   }
 
-  private persistSessions(): void {
-    if (this.sessionsFile !== undefined) atomicWriteJson(this.sessionsFile, this.sessions);
+  async createSession(id: SessionId): Promise<SessionMetadata> {
+    const now = new Date().toISOString();
+    this.db.prepare("INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING").run(id, now, now);
+    return (await this.getSession(id))!;
   }
 
-  history(sessionId: SessionId): ChatMessage[] {
-    return [...(this.sessions[sessionId] ?? [])];
+  async listSessions(): Promise<SessionMetadata[]> {
+    return this.db.prepare("SELECT * FROM sessions ORDER BY updatedAt DESC, rowid DESC").all()
+      .map(metadata);
   }
 
-  ids(): SessionId[] {
-    return Object.keys(this.sessions);
+  async getSession(id: SessionId): Promise<SessionMetadata | undefined> {
+    const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id);
+    return row && metadata(row);
   }
 
-  // ---- 轮次状态（重启恢复用） ----
-
-  recordRunStart(runId: RunId, sessionId: SessionId): void {
-    // P121：持久化失败回滚——已有条目恢复引用，新键删除；原样重抛，不复制整库。
-    const before = this.runs[runId];
-    this.runs[runId] = { sessionId, status: "running" };
-    try {
-      this.persistRuns();
-    } catch (error) {
-      if (before !== undefined) this.runs[runId] = before;
-      else delete this.runs[runId];
-      throw error;
-    }
+  async touchSession(id: SessionId): Promise<void> {
+    this.db.prepare("UPDATE sessions SET updatedAt = ? WHERE id = ?").run(new Date().toISOString(), id);
   }
 
-  recordRunFinish(runId: RunId, status: RunStatus, reason?: VshErrorCode, assistantText?: string): void {
-    // P121：持久化失败回滚——已有条目恢复原引用，新键删除；原样重抛。
-    const before = this.runs[runId];
-    const entry = before ?? { sessionId: "", status };
-    this.runs[runId] = {
-      ...entry,
-      status,
-      ...(reason !== undefined ? { reason } : {}),
-      ...(assistantText !== undefined && assistantText !== "" ? { assistantText } : {}),
-    };
-    try {
-      this.persistRuns();
-    } catch (error) {
-      if (before !== undefined) this.runs[runId] = before;
-      else delete this.runs[runId];
-      throw error;
-    }
+  async deleteSession(id: SessionId): Promise<void> {
+    this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
   }
 
-  private persistRuns(): void {
-    if (this.runsFile !== undefined) atomicWriteJson(this.runsFile, this.runs);
+  async appendMessage(id: SessionId, message: ChatMessage): Promise<void> {
+    this.db.prepare("INSERT INTO messages(session_id, payload) VALUES (?, ?)").run(id, JSON.stringify(message));
   }
 
-  journal(): RunsFile {
-    return { ...this.runs };
+  async history(id: SessionId): Promise<ChatMessage[]> {
+    return this.db.prepare("SELECT payload FROM messages WHERE session_id = ? ORDER BY seq").all(id)
+      .map(row => JSON.parse(String(row.payload)) as ChatMessage);
   }
 
-  runEntry(runId: RunId): RunJournalEntry | undefined {
-    return this.runs[runId];
+  async saveApproval(session: SessionId, request: AuthorizationRequest): Promise<void> {
+    const { id, runId, callId, capability, operation, issuedAt, expiresAt } = request;
+    this.db.prepare("INSERT INTO approvals(session_id, request_id, request) VALUES (?, ?, ?)")
+      .run(session, id, JSON.stringify({ id, runId, callId, capability, operation, issuedAt, expiresAt }));
+  }
+
+  async resolveApproval(id: RequestId, decision: AuthorizationDecision): Promise<boolean> {
+    return this.db.prepare("UPDATE approvals SET decision = ?, resolvedAt = ? WHERE request_id = ? AND decision IS NULL")
+      .run(decision, new Date().toISOString(), id).changes === 1;
+  }
+
+  async listApprovals(id: SessionId): Promise<ApprovalRecord[]> {
+    return this.db.prepare("SELECT request, decision, resolvedAt FROM approvals WHERE session_id = ? ORDER BY seq").all(id)
+      .map(row => ({ request: JSON.parse(String(row.request)), decision: row.decision, resolvedAt: row.resolvedAt } as ApprovalRecord));
+  }
+
+  async recordRunStart(run: RunId, session: SessionId): Promise<void> {
+    this.db.prepare("INSERT INTO runs(run_id, session_id, status) VALUES (?, ?, 'running')").run(run, session);
+  }
+
+  async recordRunFinish(run: RunId, status: RunStatus, reason?: VshErrorCode, text?: string): Promise<void> {
+    const result = this.db.prepare("UPDATE runs SET status = ?, reason = ?, reply = ? WHERE run_id = ?")
+      .run(status, reason ?? null, text || null, run);
+    if (!result.changes) throw new Error("missing run");
+  }
+
+  async journal(): Promise<RunJournalEntry[]> {
+    // 只取所属会话最后一条助手消息的停止原因，无需逐会话加载历史。
+    return this.db.prepare(`SELECT run_id AS runId, session_id AS sessionId, status, reason, reply,
+      (SELECT json_extract(payload, '$.stopReason') FROM messages m WHERE m.session_id = r.session_id
+       AND json_extract(payload, '$.role') = 'assistant' AND json_extract(payload, '$.runId') = r.run_id
+       ORDER BY seq DESC LIMIT 1) AS stopReason FROM runs r ORDER BY r.rowid`).all()
+      .map(({ runId, sessionId, status, reason, reply, stopReason }) => ({
+        runId, sessionId, status, ...(reason && { reason }), ...(reply && { assistantText: reply }),
+        ...(stopReason && { stopReason }),
+      } as RunJournalEntry));
+  }
+
+  async runReply(run: RunId): Promise<string | undefined> {
+    const reply = this.db.prepare("SELECT reply FROM runs WHERE run_id = ?").get(run)?.reply;
+    return typeof reply === "string" ? reply : undefined;
+  }
+
+  async close(): Promise<void> {
+    if (this.db.isOpen) this.db.close();
   }
 }

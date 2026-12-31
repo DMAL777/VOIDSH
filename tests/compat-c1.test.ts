@@ -137,7 +137,7 @@ test("G2-3 批准成功各事件恰一条且 seq 有序；待决取消不执行�
   const h = await startHost();
   try {
     const push: SequencedEvent[] = [];
-    const runId = h.runtime.startRun("批准成功", "s-1", "local-mock-tool");
+    const runId = await h.runtime.startRun("批准成功", "s-1", "local-mock-tool");
     const off = h.runtime.subscribe(runId, (e) => push.push(e));
     const decided: string[] = [];
     const deadline = Date.now() + 5000;
@@ -161,7 +161,7 @@ test("G2-3 待决取消：终态 cancelled、迟到决定不受理、tool_finish
   const h = await startHost();
   try {
     const push: SequencedEvent[] = [];
-    const runId = h.runtime.startRun("待决取消", "s-2", "local-mock-tool");
+    const runId = await h.runtime.startRun("待决取消", "s-2", "local-mock-tool");
     const off = h.runtime.subscribe(runId, (e) => push.push(e));
     assert.ok(await until(() => h.runtime.pendingAuthorizations(runId).length > 0, 3000), "应先有待授权");
     const requestId = h.runtime.pendingAuthorizations(runId)[0]!.id;
@@ -185,7 +185,7 @@ test("G2-4 A：子 fiber dispose 后根 effect 清理=0、子=1；输出兜底�
   let rootClean = 0; let childClean = 0;
   try {
     const push: SequencedEvent[] = [];
-    const runId = h.runtime.startRun("A 子卸载", "s-a", "local-mock-tool");
+    const runId = await h.runtime.startRun("A 子卸载", "s-a", "local-mock-tool");
     const off = h.runtime.subscribe(runId, (e) => push.push(e));
     assert.ok(await until(() => h.runtime.pendingAuthorizations(runId).length > 0, 3000), "A 应先有待授权");
     const requestId = h.runtime.pendingAuthorizations(runId)[0]!.id;
@@ -210,7 +210,7 @@ test("G2-4 B：有待决时直接 dispose；从订阅断言 authorization_decide
   const h = await startHost();
   try {
     const push: SequencedEvent[] = [];
-    const runId = h.runtime.startRun("B dispose", "s-b", "local-mock-tool");
+    const runId = await h.runtime.startRun("B dispose", "s-b", "local-mock-tool");
     const off = h.runtime.subscribe(runId, (e) => push.push(e));
     assert.ok(await until(() => h.runtime.pendingAuthorizations(runId).length > 0, 3000), "B 应先有待授权");
     const request = h.runtime.pendingAuthorizations(runId)[0]!;

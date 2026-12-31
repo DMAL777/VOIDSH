@@ -6,7 +6,7 @@
 
 M0 已封板，代码基线 `7529c76` 已推送到 `origin/main`。本地精简前备份为 `backup/pre-slim-1231`（`94d09e6`）。接手先看 `git status -sb` 和 `git log -3 --oneline`，不要按旧任务单复工。
 
-- **阶段 1 尚未开工。** 先从 [SessionRepository](../packages/core/src/session-repository.ts) 和 [LocalStore](../apps/host/src/session-store.ts) 入手，替换 JSON 存储时一起处理异步接口、按条追加、会话标识和时间字段（自检 2、3）。
+- **阶段 1A 已完成。** [SessionRepository](../packages/core/src/session-repository.ts) 全部返回 Promise，[SQLiteStore](../apps/host/src/session-store.ts) 按条追加和局部更新（自检 2、3）。旧 JSON 不迁移，存储位置见[开发路线](../DEVELOPMENT.md)。
 - **中文 WebUI。** 迁往 React/Preact 时处理首页配置、完整会话快照、共享契约、引擎提示词中的审批规则和统一控制接口（4、5、6、7、10）。第 8 项已完成，不再返工；插件卸载与工具注册（9）留到阶段 2。
 - **审批现状。** 负责人实测桌面文件修改触发列目录、读取、编辑、回读四次审批。当前只批准单次操作；会话级目录授权仅为建议，未实现。联接展开和新建路径已用两条自动化测试验证。
 - **运行与分工。** 配好本机模型和独立工作根后，在 PowerShell 用 `pnpm.cmd host`，默认 http://127.0.0.1:8787/ 。主程直接修改核心，不再给本地模型派核心补丁。遵循[开发路线](../DEVELOPMENT.md)和[维护规范](../MAINTENANCE.md)，同一问题两轮未解决就停。
