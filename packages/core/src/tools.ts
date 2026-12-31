@@ -228,8 +228,8 @@ function denySummary(decision: AuthorizationDecision | undefined): string {
   return "未获授权";
 }
 
-/** 可能承载正文的参数名：摘要里只报长度，绝不落正文（规划：事件与日志不记正文）。 */
-const BODY_PARAM = /^(content|text|body|data|html|markdown|prompt)$/i;
+/** 可能承载正文的参数名：摘要里只报长度，绝不落正文（规划：事件与日志不记正文）。oldText/newText 是 file.edit 的正文对，query 是检索词（可能来自敏感片段），同等待遇。 */
+const BODY_PARAM = /^(content|text|body|data|html|markdown|prompt|oldtext|newtext|query)$/i;
 
 /** 参数摘要：只保留必要字段，避免把正文写进事件与日志。 */
 export function summarize(args: Record<string, unknown>): string {

@@ -121,6 +121,41 @@ async function settleAuthorizations(
   return decided;
 }
 
+for (const step of ["recordRunStart", "append"] as const) {
+  test(`持久化故障：${step} 失败不悬挂或调用模型`, async t => {
+    const h = await startHost();
+    try {
+      const r = h.runtime;
+      const created = t.mock.method(r.runs, "create");
+      t.mock.method(r.sessions, step, () => { throw new Error("synthetic disk full"); });
+      assert.throws(() => r.startRun("合成任务"));
+      for (const call of created.mock.calls) assert.equal(r.status(call.arguments[0]), "failed");
+      assert.equal(r.egress().length, 0);
+    } finally { await h.stop(); }
+  });
+}
+
+for (const cancel of [false, true]) {
+  test(`持久化故障：持续写失败仍收尾且无未处理拒绝，取消=${cancel}`, async t => {
+    const h = await startHost();
+    try {
+      const r = h.runtime;
+      const writes = t.mock.method(r.sessions, "recordRunFinish", () => { throw new Error("synthetic disk full"); });
+      const id = r.startRun("合成任务");
+      if (cancel) {
+        try { r.cancel(id); } catch (err) { assert.match(String(err), /synthetic disk full/); }
+      }
+      assert.equal(await waitTerminal(r,id,1500), cancel ? "cancelled" : "failed");
+      assert.ok(writes.mock.callCount() >= 1);
+      const terminals = r.since(id,0).map(e=>e.event).filter(e=>e.type === "run_finished");
+      assert.equal(terminals.length, 1);
+      assert.equal(terminals[0]?.reason, cancel ? "VSH_E_ENGINE_CANCELLED" : "VSH_E_STORAGE_WRITE_FAILED");
+      assert.equal(r.subscriberCount(), 0);
+      if (cancel) assert.equal(r.egress().length, 0);
+    } finally { await h.stop(); }
+  });
+}
+
 test("实时推送与 since 是同一份已入账序列，工具与终态都不绕过订阅", async () => {
   const h = await startHost();
   try {

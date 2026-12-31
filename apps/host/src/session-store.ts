@@ -114,8 +114,18 @@ export class LocalStore {
   }
 
   append(sessionId: SessionId, message: ChatMessage): void {
-    this.ensure(sessionId).push(message);
-    this.persistSessions();
+    // P121：同步持久化抛错则原样重抛并回滚本次内存变更——已有数组弹出新项（引用保留），
+    // 新键整键删除，不留未提交记录。
+    const preExisting = this.sessions[sessionId] !== undefined;
+    const list = this.ensure(sessionId);
+    list.push(message);
+    try {
+      this.persistSessions();
+    } catch (error) {
+      if (preExisting) list.pop();
+      else delete this.sessions[sessionId];
+      throw error;
+    }
   }
 
   private persistSessions(): void {
@@ -133,19 +143,35 @@ export class LocalStore {
   // ---- 轮次状态（重启恢复用） ----
 
   recordRunStart(runId: RunId, sessionId: SessionId): void {
+    // P121：持久化失败回滚——已有条目恢复引用，新键删除；原样重抛，不复制整库。
+    const before = this.runs[runId];
     this.runs[runId] = { sessionId, status: "running" };
-    this.persistRuns();
+    try {
+      this.persistRuns();
+    } catch (error) {
+      if (before !== undefined) this.runs[runId] = before;
+      else delete this.runs[runId];
+      throw error;
+    }
   }
 
   recordRunFinish(runId: RunId, status: RunStatus, reason?: VshErrorCode, assistantText?: string): void {
-    const entry = this.runs[runId] ?? { sessionId: "", status };
+    // P121：持久化失败回滚——已有条目恢复原引用，新键删除；原样重抛。
+    const before = this.runs[runId];
+    const entry = before ?? { sessionId: "", status };
     this.runs[runId] = {
       ...entry,
       status,
       ...(reason !== undefined ? { reason } : {}),
       ...(assistantText !== undefined && assistantText !== "" ? { assistantText } : {}),
     };
-    this.persistRuns();
+    try {
+      this.persistRuns();
+    } catch (error) {
+      if (before !== undefined) this.runs[runId] = before;
+      else delete this.runs[runId];
+      throw error;
+    }
   }
 
   private persistRuns(): void {

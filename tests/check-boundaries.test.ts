@@ -30,6 +30,20 @@ test("collectImports 用 AST 收集：注释与字符串里的假 import 不算"
   `, "fixture.ts"), ["@voidsh/contracts", "./other", "node:path", "node:util"]);
 });
 
+test('宿主仅导入 TS 纯解析函数，不放行模块加载能力',()=>{
+  const check=(src:string)=>analyze('apps/host','src/file-tools.ts',src);
+  const valid='import { stripTypeScriptTypes } from "node:module";';
+  assert.deepEqual(check(valid),[]);
+  assert.ok(analyze('packages/core','src/a.ts',valid).length>0);
+  for(const src of [
+    'import { createRequire as stripTypeScriptTypes } from "node:module";',
+    'import { stripTypeScriptTypes, registerHooks } from "node:module";',
+    'import * as mod from "node:module";', 'import mod from "node:module";',
+    'export * from "node:module";', 'export {createRequire} from "node:module";',
+    'await import("node:module");', 'require("node:module");',
+  ]) assert.ok(check(src).some(v=>v.rule==='R-NODE'),src);
+});
+
 test("正例：干净文件零违规", () => {
   for (const [area, text] of [
     ["packages/core", `import type { AuthorizationResult } from "@voidsh/contracts";\nexport const x = 1;\n`],

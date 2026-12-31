@@ -157,6 +157,8 @@ interface Node3 {
   matches(selector: string): boolean;
   querySelector(selector: string): Node3 | undefined;
   querySelectorAll(selector: string): Node3[];
+  appendChild(child: Node3): Node3;
+  replaceChildren(...children: Node3[]): void;
   append(...children: Node3[]): void;
   addEventListener(type: string, handler: (event: DomEvent) => unknown): void;
   dispatch(type: string, event?: DomEvent): void;
@@ -254,6 +256,11 @@ function makeNode(tag: string): Node3 {
         level = next;
       }
       return level;
+    },
+    appendChild(child: Node3): Node3 {node.append(child);return child;},
+    replaceChildren(...children: Node3[]): void {
+      for(const old of node.children)old.parent=null;
+      node.children.length=0;node.append(...children);
     },
     append(...children: Node3[]): void {
       for (const child of children) child.parent = node;
@@ -594,6 +601,31 @@ test("刷新恢复：快照里同一授权只渲染一张审批卡", async () =>
   } finally {
     await h.stop();
   }
+});
+
+test('授权预览：仅已认证的待决定请求可取，卡片可见，运行快照无正文', async()=>{
+  const h=await startHttpHost({modelId:'mock/tool'});
+  try {
+    const page=await h.loadPage();
+    const runId=await startAwaitingRun(h,page);
+    const id=await waitForPending(h,page,runId);
+    const route=`/api/authorizations/${id}/preview`;
+    const marker='来自模拟节点的写入';
+    assert.equal((await h.call(route,{})).status,401);
+    const response=await h.call(route,{cookie:page.cookie});
+    assert.equal(response.status,200);
+    assert.ok(JSON.parse(response.body).preview.includes(marker));
+    assert.ok(!(await h.call(`/api/runs/${runId}`,{cookie:page.cookie})).body.includes(marker));
+    const ui=await loadPage(h,page,storedRun(runId));
+    await ui.settle(300);
+    const card=ui.authCards(id)[0]!;
+    const contents=(n:Node3):string=>n.textContent+n.children.map(contents).join('');
+    assert.ok(contents(card).includes(marker));
+    card.querySelectorAll('button')[1]!.dispatch('click');
+    await ui.settle(450);
+    assert.ok(!(await h.call(route,{cookie:page.cookie})).body.includes(marker));
+    for(const s of ui.sources) s.close();
+  } finally {await h.stop();}
 });
 
 test("决定之后：卡片按钮禁用并写明结果", async () => {
@@ -964,6 +996,175 @@ test("停止刚发出时不得宣称已取消，终态要由事件流确认", as
   }
 });
 
+for(const status of ['cancelled','failed','succeeded'])test(`重开终态：${status}`,async()=>{
+  const h=await startHttpHost({modelId:status==='cancelled'?'mock/tool':status==='failed'?'mock/interrupt':'mock/stream'});
+  try{
+    const page=await h.loadPage(),session='web-history-state',prompt='检查代码是否已改完';
+    const id=h.runtime.startRun(prompt,session);
+    if(status==='cancelled'){
+      await waitForPending(h,page,id);
+      assert.equal((await h.call(`/api/runs/${id}/cancel`,{method:'POST',cookie:page.cookie,header:page.token,body:'{}'})).status,200);
+    }
+    const deadline=Date.now()+6000;
+    while(h.runtime.status(id)!==status&&Date.now()<deadline)await new Promise(r=>setTimeout(r,30));
+    assert.equal(h.runtime.status(id),status);
+    const route='/api/sessions/'+session;
+    assert.equal((await h.call(route)).status,401);
+    const messages=JSON.parse((await h.call(route,{cookie:page.cookie})).body).messages;
+    assert.equal(messages[0].content[0].text,prompt);
+    const ui=await loadPage(h,page,new Map([['vsh.session',session]]));
+    await ui.settle(150);
+    const nodes=ui.byId.get('thread')!.children;
+    assert.equal(nodes.length,messages.length);
+    const text=nodes.map(n=>n.textContent).join('\n');
+    assert.ok(text.includes(prompt));
+    if(status==='succeeded')assert.doesNotMatch(text,/本轮失败|本轮已取消/);
+    else assert.match(text,status==='failed'?/本轮失败.*未纳入后续上下文/:/本轮已取消.*未纳入后续上下文/);
+    assert.ok(messages.every((m:{runStatus:string})=>m.runStatus===status));
+    assert.ok(h.runtime.history(session).every(m=>!('runStatus' in m)),'不得回写会话消息');
+    if(status==='failed')assert.ok(text.includes('这句话会被切断。'));
+    for(const n of nodes)assert.equal(n.textContent.split('未纳入后续上下文').length,status==='succeeded'?1:2);
+    assert.equal(submitAttempts(ui),0);
+  }finally{await h.stop();}
+});
+
+for(const manual of [false,true])test(`历史缺失回复：${manual?'切换':'恢复'}`,async()=>{
+  const h=await startHttpHost();
+  try{
+    const id='web-empty-reply',msg=(runId:string,role:string,text:string,runStatus='succeeded')=>({runId,role,runStatus,content:[{type:'text',text}]});
+    const messages=[msg('a','user','空白轮'),msg('b','user','  代码\n'),msg('a','assistant',' \n　'),msg('c','user','无回复轮'),
+      msg('b','assistant','  结果\n'),msg('d','user','失败轮','failed'),msg('e','user','运行中','running'),msg('f','user','已取消','cancelled'),
+      {role:'user',content:[{type:'text',text:'旧记录'}]},msg('','user','缺少编号'),msg('g','user','多段回复'),
+      {runId:'g',runStatus:'succeeded',role:'assistant',content:[{type:'text',text:'  '},{type:'text',text:'<em>代码</em>'}]}];
+    const ui=await loadPage(h,await h.loadPage(),new Map([['vsh.session',manual?'web-other':id]]),{
+      async intercept(to,_,next){
+        if(to==='/api/sessions')return {status:200,body:JSON.stringify({sessions:[id]})};
+        if(to.startsWith('/api/sessions/'))return {status:200,body:JSON.stringify({messages:to.endsWith(id)?messages:[]})};
+        return next();
+      },
+    });
+    await ui.settle(100);if(manual){ui.byId.get('sessions')!.children[0]!.dispatch('click');await ui.settle(100);}
+    const rows=ui.byId.get('thread')!.children.map(n=>n.textContent);
+    const note='\n（本轮无有效回复，未纳入后续上下文）';
+    assert.deepEqual(rows,['我：空白轮'+note,'我：  代码\n','助手： \n　','我：无回复轮'+note,'助手：  结果\n','我：失败轮\n（本轮失败，未纳入后续上下文）','我：运行中','我：已取消\n（本轮已取消，未纳入后续上下文）','我：旧记录','我：缺少编号','我：多段回复','助手：  <em>代码</em>']);
+  }finally{await h.stop();}
+});
+
+for(const manual of [false,true])test(`历史代码空白：${manual?'手动切换':'启动恢复'}`,async()=>{
+  const h=await startHttpHost();
+  try{
+    const id='web-code-one';
+    const code='\tif ready:\n    return "<b>原文</b>"  \n\n';
+    const messages=['user','assistant'].map(role=>({role,content:[{type:'text',text:code}],...(role==='assistant'?{stopReason:'length'}:{})}));
+    const ui=await loadPage(h,await h.loadPage(),new Map([['vsh.session',manual?'web-code-two':id]]),{
+      async intercept(to,_,next){
+        if(to==='/api/sessions')return {status:200,body:JSON.stringify({sessions:[id]})};
+        if(to.startsWith('/api/sessions/'))return {status:200,body:JSON.stringify({messages:to.endsWith(id)?messages:[]})};
+        return next();
+      },
+    });
+    await ui.settle(100);
+    if(manual){ui.byId.get('sessions')!.children[0]!.dispatch('click');await ui.settle(100);}
+    const nodes=ui.byId.get('thread')!.children;
+    assert.deepEqual(nodes.map(n=>n.textContent),['我：'+code,'助手：'+code+'\n（回复被截断：模型输出达到长度上限）']);
+    for(const n of nodes)assert.ok(n.classList.contains('history-message'),'历史代码未绑定保留空白的样式');
+    const sheet=await h.call('/styles.css');assert.equal(sheet.status,200);
+    const css=sheet.body.replace(/\/\*[\s\S]*?\*\//g,'');
+    assert.match(css,/\.history-message\s*\{[^}]*white-space:\s*pre-wrap\b/);
+    assert.match(css,/\.history-message\s*\{[^}]*overflow-wrap:\s*anywhere\b/);
+  }finally{await h.stop();}
+});
+
+for(const action of ['idle','new','submit','switch-back','switch-fail','blank'])test(`迟到历史：${action}`,async()=>{
+  const h=await startHttpHost();
+  let release!:(r:HostReply)=>void;
+  const pending=new Promise<HostReply>(resolve=>{release=resolve});
+  const response=(text:string)=>({status:200,body:JSON.stringify({messages:[{role:'user',content:[{type:'text',text}]}]})});
+  try{
+    let reads=0;
+    const id='web-test-old';
+    const ui=await loadPage(h,await h.loadPage(),new Map([['vsh.session',id]]),{
+      async intercept(to,_,next){
+        if(to==='/api/sessions')return {status:200,body:JSON.stringify({sessions:[id]})};
+        if(to==='/api/sessions/'+id)return ++reads===1?pending:action==='switch-fail'?{status:503,body:'{}'}:response('较新快照');
+        if(to==='/api/runs')return {status:503,body:'{}'};
+        return next();
+      },
+    });
+    await ui.settle(100);assert.equal(reads,1);
+    const thread=ui.byId.get('thread')!;
+    if(action==='new')ui.byId.get('newSession')!.dispatch('click');
+    if(action==='submit'||action==='blank'){ui.byId.get('input')!.value=action==='blank'?'  ':'新任务';ui.byId.get('send')!.dispatch('click');}
+    if(action.startsWith('switch-'))ui.byId.get('sessions')!.children[0]!.dispatch('click');
+    await ui.settle(100);
+    if(action.startsWith('switch-'))assert.equal(reads,2);
+    if(action==='submit')assert.match(ui.statusText(),/发送失败/);
+    if(action==='switch-fail')assert.match(ui.statusText(),/读取失败/);
+    release(response('过期代码'));await ui.settle(100);
+    assert.deepEqual(thread.children.map(n=>n.textContent),['idle','blank','switch-fail'].includes(action)?['我：过期代码']:action==='submit'?['新任务']:action==='new'?[]:['我：较新快照']);
+  }finally{release(response('清理'));await h.stop();}
+});
+
+test('代码原文：页面和 HTTP 会话保留首行缩进与末尾空行，拒绝纯空白',async()=>{
+  const h=await startHttpHost();
+  try{
+    const page=await h.loadPage();
+    const post=(prompt:string)=>h.call('/api/runs',{method:'POST',cookie:page.cookie,header:page.token,body:JSON.stringify({prompt,session:'indent'})});
+    const history=async(id:string)=>{
+      const r=await h.call('/api/sessions/'+id,{cookie:page.cookie,header:page.token});
+      assert.equal(r.status,200);return JSON.parse(r.body).messages[0].content[0].text;
+    };
+    const code='\tif ready:\n\t    return "中😀"  \n\n';
+    const ui=await loadPage(h,page);
+    const send=(value:string)=>{ui.byId.get('input')!.value=value;ui.byId.get('send')!.dispatch('click');};
+    send(' \t\n');assert.equal(submitAttempts(ui),0);
+    send(code);await ui.settle(450);
+    assert.equal(submitAttempts(ui),1);
+    const sent=JSON.parse(ui.posts.find(p=>p.path==='/api/runs')!.body);
+    assert.equal((await post(' \t\n')).status,400);
+    const raw=code.replaceAll('\n','\r\n');
+    assert.equal((await post(raw)).status,202);
+    assert.deepEqual([sent.prompt,await history(sent.session),await history('indent')],[code,code,raw]);
+    ui.fireWindowEvent('pagehide');
+  }finally{await h.stop();}
+});
+
+test('提交草稿：失败原样恢复，不覆盖在途编辑，不落盘或自动重发',async()=>{
+  const h=await startHttpHost({modelId:'mock/tool'});
+  try{
+    const page=await h.loadPage();
+    const store=new Map<string,string>();
+    const draft='  def work():\n    return "DRAFT_ONLY"\n';
+    let attempts=0,accepted='';
+    const ui=await loadPage(h,page,store,{
+      async intercept(to,_body,next){
+        if(to!=='/api/runs')return next();
+        attempts++;
+        if(attempts===7)return {status:503,body:'{}'};
+        if(attempts===8){const result=await next();accepted=JSON.parse(result.body).runId;throw new TypeError('reply lost');}
+        if(attempts%2===1)throw new TypeError('failed to fetch');
+        return {status:200,body:'{}'};
+      },
+    });
+    const input=ui.byId.get('input')!;
+    for(const [i,change] of [null,null,'后续代码','  ','','',null,null].entries()){
+      input.value=draft;
+      ui.byId.get('send')!.dispatch('click');
+      if(change!==null){input.value=change;input.dispatch('input');}
+      await ui.settle(100);
+      assert.match(ui.statusText(),/发送失败/);
+      assert.equal(input.value,change??draft,`第 ${i+1} 次草稿`);
+      assert.equal(attempts,i+1);
+      assert.match(ui.statusText(),/核实.*是否已运行/);
+      assert.doesNotMatch(JSON.stringify([...store]),/DRAFT_ONLY|后续代码/);
+    }
+    assert.ok(accepted,'最后一次请求已由真实本地宿主接收，仅响应丢失');
+    await ui.settle(250);
+    assert.equal(submitAttempts(ui),8);
+    assert.equal(ui.sources.length,0);
+  }finally{await h.stop();}
+});
+
 test("提交遇到网络异常：不假成功、不僵死、不自动重发", async () => {
   const h = await startHttpHost({ modelId: "mock/tool" });
   try {
@@ -1218,6 +1419,28 @@ test("应答缺 decided 字段：按未受理处理，不得报批准", async ()
   }
 });
 
+test("执行体验：消息与调用同名不串块，只读不等待批准，截断提示可恢复", async () => {
+  const h = await startHttpHost({ modelId: "mock/tool" });
+  try {
+    const page = await h.loadPage();
+    const runId = await startAwaitingRun(h, page);
+    const ui = await loadPage(h, page, storedRun(runId));
+    try {
+      const live = ui.sources.at(-1)!;
+      const at = new Date().toISOString();
+      live.deliver({seq:501, at, event:{type:"text_delta", runId, messageId:"shared", delta:"部分回答"}});
+      live.deliver({seq:502, at, event:{type:"tool_requested", runId, callId:"shared", tool:"file.read", argsSummary:"build.ts"}});
+      const result = () => ui.byId.get("thread")!.querySelectorAll(".result").at(-1)?.textContent ?? "";
+      assert.match(result(), /准备中|执行中/);
+      live.deliver({seq:503, at, event:{type:"tool_finished", runId, callId:"shared", ok:true, summary:"读取成功"}});
+      live.deliver({seq:504, at, event:{type:"run_finished", runId, status:"failed", reason:"VSH_E_ENGINE_OUTPUT_LIMIT"}});
+      assert.match(ui.threadText(), /部分回答/);
+      assert.match(result(), /读取成功/);
+      assert.match(ui.statusText(), /失败.*截断.*重试/);
+    } finally { closeStreams(ui); }
+  } finally { await h.stop(); }
+});
+
 test("异任务帧不推进游标：高序号外来帧被过滤后，低序号本任务帧仍可见", async () => {
   const h = await startHttpHost({ modelId: "mock/tool" });
   try {
@@ -1241,6 +1464,29 @@ test("异任务帧不推进游标：高序号外来帧被过滤后，低序号�
   } finally {
     await h.stop();
   }
+});
+
+test('实时空正文：正常结束才提示，思考与工具消息不混作最终正文',async()=>{
+  const h=await startHttpHost({modelId:'mock/tool'});
+  try{
+    const page=await h.loadPage(),runId=await startAwaitingRun(h,page),ui=await loadPage(h,page,storedRun(runId));
+    try{
+      const live=ui.sources.at(-1)!;let seq=500;
+      const send=(messageId:string,type:string,extra={})=>live.deliver({seq:seq++,at:'2026-12-30T00:00:00.000Z',event:{type,runId,messageId,...extra}});
+      for(const [id,reason,delta] of [['tool','toolUse',' '],['err','error',''],['length','length',''],['ok','stop','  实际结果\n'],['empty','stop',' \t　']]){
+        send(id!,'message_start');send(id!,'thinking_delta',{delta:'思考内容'});send(id!,'text_delta',{delta});
+        send(id!,'message_end',{stopReason:reason});
+        assert.equal(ui.byId.get('thread')!.querySelectorAll('.empty-reply').length,id==='empty'?1:0);
+      }
+      const thread=ui.byId.get('thread')!,count=thread.children.length,status=ui.statusText();
+      send('empty','message_end',{stopReason:'stop'});send('missing','message_end',{stopReason:'stop'});
+      assert.equal(thread.children.length,count);assert.equal(ui.statusText(),status);
+      assert.equal(thread.querySelectorAll('.empty-reply').length,1);assert.match(ui.threadText(),/实际结果/);assert.doesNotMatch(ui.threadText(),/未收到回复正文/);
+      const empty=thread.children.at(-2)!;assert.equal(empty.querySelector('.body')!.textContent,' \t　');
+      assert.equal(empty.querySelector('.thinking')!.textContent,'思考内容');
+      assert.match(thread.querySelector('.empty-reply')!.textContent,/未收到回复正文.*核实工具结果/);
+    }finally{for(const s of ui.sources)s.close();}
+  }finally{await h.stop();}
 });
 
 test("断流预约后终态到达：清掉重连预约、不残留断流提示，紧接提交 B 也不受影响", async () => {

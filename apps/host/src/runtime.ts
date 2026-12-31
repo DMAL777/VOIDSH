@@ -19,6 +19,7 @@ import type {
   RunStatus,
   SequencedEvent,
   SessionId,
+  StopReason,
   VshErrorCode,
   VshEvent,
 } from "@voidsh/contracts";
@@ -29,7 +30,7 @@ import { PiEngine } from "@voidsh/engine-pi";
 import type { EnginePorts, RunOutcome } from "@voidsh/engine-pi";
 import { ModelGateway } from "@voidsh/model-gateway";
 import type { EgressRecord } from "@voidsh/model-gateway";
-import { FileTools } from "./file-tools.ts";
+import { approvalVersionSummary, FileTools } from "./file-tools.ts";
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -53,12 +54,70 @@ export interface RuntimeConfig {
   systemPrompt?: string;
 }
 
+const PREVIEW_FIELD_LIMIT = 400;
+
+function clipPreviewField(text: string): string {
+  if (text.length <= PREVIEW_FIELD_LIMIT) return text;
+  // P109：过长改首尾各 200 单元；切点落在代理对中间时向内收一位，不拆半。
+  let headEnd = PREVIEW_FIELD_LIMIT / 2;
+  let tailStart = text.length - PREVIEW_FIELD_LIMIT / 2;
+  if (/[\uD800-\uDBFF]/.test(text[headEnd - 1] ?? "") && /[\uDC00-\uDFFF]/.test(text[headEnd] ?? "")) headEnd -= 1;
+  if (/[\uD800-\uDBFF]/.test(text[tailStart - 1] ?? "") && /[\uDC00-\uDFFF]/.test(text[tailStart] ?? "")) tailStart += 1;
+  const head = text.slice(0, headEnd);
+  const tail = text.slice(tailStart);
+  const omitted = text.length - headEnd - tail.length;
+  return `${head}\n已截断，全文共 ${text.length} 个 UTF-16 代码单元，中间省略 ${omitted} 个\n${tail}`;
+}
+
+/** P110：每字段只读一次；仅 own 属性且为字符串才算有值，缺失/非字符串/继承值一律 undefined，不当空串。 */
+function previewField(args: Record<string, unknown>, key: string): string | undefined {
+  if (!Object.hasOwn(args, key)) return undefined;
+  const v = args[key];
+  return typeof v === "string" ? v : undefined;
+}
+
+/** P110 退修：显式空串 → 内容区留空（语义标注挪到首行标题，避免正文伪装标题）；非空且 trim 为空 →「仅含空白，N 字节」（UTF8）+ 原有界预览。 */
+function fieldPreview(value: string | undefined): string {
+  if (value === undefined || value === "") return "";
+  if (value.trim() === "") return `仅含空白，${Buffer.byteLength(value)} 字节\n${clipPreviewField(value)}`;
+  return clipPreviewField(value);
+}
+
+/** 最小审批预览：edit 展示原文与替换文本，write.new/overwrite 展示拟写内容；明确覆盖语义与截断。 */
+function buildAuthorizationPreview(request: AuthorizationRequest, args: Record<string, unknown>, versionLine?: string): string {
+  const target = request.normalizedTarget;
+  const withVersion = (base: string): string => (versionLine === undefined ? base : `${base}\n批准版本：${versionLine}`);
+  switch (request.operation) {
+    // P110 退修：空串语义标注放在首行标题（路径之前），内容区保持空。
+    case "file.edit": {
+      const oldText = previewField(args, "oldText");
+      const newText = previewField(args, "newText");
+      const mark = newText === "" ? "【将删除匹配原文】" : "";
+      return withVersion(`编辑预览${mark} ${target}\n将做唯一字面替换（其余内容不变，覆盖前会保留可恢复副本）：\n--- 原文 ---\n${fieldPreview(oldText)}\n--- 替换后 ---\n${fieldPreview(newText)}`);
+    }
+    case "file.write.overwrite": {
+      const content = previewField(args, "content");
+      const mark = content === "" ? "【将清空整个文件】" : "";
+      return withVersion(`覆盖预览${mark} ${target}\n整个文件将被以下内容替换（覆盖前会保留可恢复副本）：\n${fieldPreview(content)}`);
+    }
+    case "file.write.new": {
+      const content = previewField(args, "content");
+      const mark = content === "" ? "【创建空文件】" : "";
+      return `新建预览${mark} ${target}\n将写入以下内容（文件已存在则拒绝，不会覆盖）：\n${fieldPreview(content)}`;
+    }
+    default:
+      return `授权申请 ${request.operation}（${request.capability}）\n目标：${target}\n（此类操作暂无内容预览）`;
+  }
+}
+
 interface PendingAuthorization {
   request: AuthorizationRequest;
   resolve: (decision: AuthorizationDecision) => void;
   timer: ReturnType<typeof setTimeout>;
   /** 等待方拿到的就是这条 promise：同一请求 id 再次等待时复用它，不再挂第二个 resolver。 */
   promise: Promise<AuthorizationDecision>;
+  /** 申请到达时即生成的预览文本（不存 args 引用）；只随 GET 预览响应返回，绝不入事件/日志/快照。 */
+  preview?: string;
 }
 
 interface ActiveRun {
@@ -104,18 +163,44 @@ export class VshRuntime extends Service {
     this.sessions = new LocalStore(config.storeDir);
     // 强杀后恢复（task-30）：journal 里未收尾的 run 标 failed+明确中断文案（QA 中检），
     // 已完成 run 恢复终态与合成回复事件供旧运行查询；一律不重放授权/工具。
+    // 一次性全局索引（runId → 所属会话 + 真实 stopReason）：遍历 sessions.ids() 一遍建好，
+    // journal 逐条查用，不解析消息 id 字符串；命中还须与 journal 条目同会话才采信。
+    const persistedStop = new Map<RunId, { session: SessionId; stopReason: StopReason | undefined }>();
+    for (const sid of this.sessions.ids()) {
+      for (const msg of this.sessions.history(sid)) {
+        // P123：仅索引 journal 账条归属本会话的助手消息——同 runId 异会话的消息不得遮盖所属会话的 stopReason。
+        if (msg.role === "assistant" && msg.runId !== undefined && this.sessions.runEntry(msg.runId)?.sessionId === sid) {
+          persistedStop.set(msg.runId, { session: sid, stopReason: msg.stopReason });
+        }
+      }
+    }
     for (const [runId, entry] of Object.entries(this.sessions.journal())) {
       this.runs.create(runId, entry.sessionId);
+      const hit = persistedStop.get(runId);
+      const persistedReason = hit?.session === entry.sessionId ? hit.stopReason : undefined;
       const reply = entry.assistantText;
       if (reply !== undefined && reply !== "") {
         // 合成回复事件对：restart 后 old.events 含回复（QA 断言）。
+        // stopReason 不得一律伪造 "stop"（失败/取消轮的回复曾被写成正常完成）：
+        // 优先取持久化助手消息里的真实 stopReason（runtime 收尾时随 outcome 写入 sessions.json）；
+        // 旧记录缺该字段时按终态保守给值——cancelled 记 aborted、failed 记 error、succeeded 才记 stop。
+        const stopReason = persistedReason ?? (entry.status === "cancelled" ? "aborted" : entry.status === "succeeded" ? "stop" : "error");
         const messageId = `${runId}-recovered`;
         this.publish({ type: "message_start", runId, messageId });
         this.publish({ type: "text_delta", runId, messageId, delta: reply });
-        this.publish({ type: "message_end", runId, messageId, stopReason: "stop" });
+        this.publish({ type: "message_end", runId, messageId, stopReason });
       }
       const st = entry.status;
-      if (st === "succeeded" || st === "failed" || st === "cancelled") {
+      // P122 退修：严格白名单 length/error/aborted 三值才改判；toolUse 与磁盘未知值不推断成
+      // 取消，落回原始终态分支。只改内存终态与叙述，不重写旧 journal、不改已合成回复事件。
+      if (st === "succeeded" && (persistedReason === "length" || persistedReason === "error" || persistedReason === "aborted")) {
+        // 基线旧账假成功：journal 说 succeeded、持久化 stopReason 却是 length/error/aborted——
+        // 分别改判 failed+OUTPUT_LIMIT / failed+ENGINE_UNAVAILABLE / cancelled+ENGINE_CANCELLED；
+        // startRun 的历史过滤以注册表 status 为准，改判后残缺回复不会再喂给后续模型。
+        if (persistedReason === "length") this.runs.finish(runId, "failed", "VSH_E_ENGINE_OUTPUT_LIMIT");
+        else if (persistedReason === "error") this.runs.finish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
+        else this.runs.finish(runId, "cancelled", "VSH_E_ENGINE_CANCELLED");
+      } else if (st === "succeeded" || st === "failed" || st === "cancelled") {
         this.runs.finish(runId, st, entry.reason);
       } else {
         this.publish({ type: "notice", runId, level: "warn", code: "VSH_E_ENGINE_UNAVAILABLE", detail: "进程重启，遗留运行已中断，未重放" });
@@ -130,7 +215,8 @@ export class VshRuntime extends Service {
     });
     this.gateway.addConnection(config.connection);
     for (const spec of config.extraConnections ?? []) this.gateway.addConnection(spec);
-    this.files = new FileTools({ roots: config.fileRoots, backupDir: config.backupDir }, (notice) => {
+    // requireApprovalSnapshots：宿主侧覆盖类调用必须带着批准版本快照进执行入口，缺失即拒（P055 fail-closed）。
+    this.files = new FileTools({ roots: config.fileRoots, backupDir: config.backupDir, requireApprovalSnapshots: true }, (notice) => {
       this.publish({ type: "file_change", runId: notice.runId, callId: notice.callId, kind: notice.kind, target: notice.target, bytes: notice.bytes, recoverable: notice.recoverable });
     });
     for (const descriptor of this.files.descriptors()) {
@@ -218,63 +304,107 @@ export class VshRuntime extends Service {
     }
     this.runs.create(runId, session);
     this.publish({ type: "run_started", runId, sessionId: session });
-    this.sessions.recordRunStart(runId, session);
     // 会话历史只读一次，按 runId 用 Map 收集成功轮双方非空文本，再 flatMap 完整对：
     // 成功判据是运行注册表的实际 status（engine-pi failed/cancelled 也可带 finalText，
     // index.ts:287,290,292）；交错运行、空回复不会产出 user,user 或孤条（QA R3）。
     const textOf = (m: ChatMessage): string =>
       m.content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("");
     const byRun = new Map<RunId, { user?: string; assistant?: string }>();
+    // task-5：同 run 同角色出现相互矛盾的非空文本（不同 id 不同文本的追加提问/答复）时整轮不传——
+    // 保留首条、只记矛盾标记，不假定逆序自身一定有错；同文精确重复自然去重。
+    const contradicted = new Set<string>();
+    // P102：与 byRun 同趟记录最后一条带 runId 的 user 消息（非当前轮、不看文本），用于判上一轮状态。
+    let lastUserId: RunId | undefined;
     for (const m of this.sessions.history(session)) {
       if (m.runId === undefined) continue;
+      // P123：journal 有账条且归属另一会话的消息在 lastUserId/byRun 前跳过，不借其终态混入本会话历史；
+      // 无账条（runEntry undefined）保持旧行为。
+      const je = this.sessions.runEntry(m.runId);
+      if (je !== undefined && je.sessionId !== session) continue;
+      if (m.role === "user" && m.runId !== runId) lastUserId = m.runId;
       const text = textOf(m);
-      if (text === "") continue;
+      // P091：纯空白文本视为空跳过（双方同判），否则下游丢弃会造成 user,user；非空原文首尾空白逐字保留。
+      if (text.trim() === "") continue;
       const slot = byRun.get(m.runId) ?? {};
-      if (m.role === "user") slot.user = text;
-      else if (m.role === "assistant") slot.assistant = text;
+      if (m.role === "user") {
+        if (slot.user === undefined) slot.user = text;
+        else if (slot.user !== text) contradicted.add(`${m.runId}\u0000user`);
+      } else if (m.role === "assistant") {
+        if (slot.assistant === undefined) slot.assistant = text;
+        else if (slot.assistant !== text) contradicted.add(`${m.runId}\u0000assistant`);
+      }
       byRun.set(m.runId, slot);
     }
     const history: { role: "user" | "assistant"; text: string }[] = [];
+    // P101：成功轮有有效 user 但缺有效 assistant 时仍跳过不入历史，只统计条数传给引擎提示核实；
+    // 失败/取消轮不参与统计（status 已先行排除）。
+    let missingReplies = 0;
+    let historyGaps = 0; // task-6 F11：矛盾轮/孤答案被跳过——只传条数供固定提示，不含正文、不拼回可疑历史
     for (const [rid, pair] of byRun) {
       if (this.status(rid) !== "succeeded") continue;
-      if (pair.user === undefined || pair.assistant === undefined) continue;
+      // task-5：同 run 同角色文本矛盾的整轮不传（不计缺回复、不动原始账本），其他正常轮不受影响。
+      if (contradicted.has(`${rid}\u0000user`) || contradicted.has(`${rid}\u0000assistant`)) {
+        historyGaps += 1; // F11：矛盾轮
+        continue;
+      }
+      if (pair.assistant === undefined && pair.user !== undefined) missingReplies += 1;
+      if (pair.user === undefined) {
+        if (pair.assistant !== undefined) historyGaps += 1; // F11：孤答案（本轮 user 缺失）
+        continue;
+      }
+      if (pair.assistant === undefined) continue;
       history.push({ role: "user", text: pair.user }, { role: "assistant", text: pair.assistant });
     }
-    this.sessions.append(session, {
-      id: `${runId}-user`,
-      role: "user",
-      runId,
-      content: [{ type: "text", text: prompt }],
-      createdAt: new Date().toISOString(),
-    });
+    // P102：按最后一条带 runId 的 user 消息（同趟收集，历史只读一次）判上一轮注册表状态——
+    // 仅 failed/cancelled 经可选布尔传引擎；无历史/成功/在途不提示，不注入任何失败原文。
+    const lastStatus = lastUserId === undefined ? undefined : this.status(lastUserId);
+    const prevRunBroken = lastStatus === "failed" || lastStatus === "cancelled";
+    // P120：上一轮 succeeded 且有效 user 缺有效 assistant——复用 lastStatus/byRun 判定（无额外遍历），
+    // 与「很久以前缺回复仅有同一计数」区分，经可选布尔传引擎。
+    const lastSlot = lastUserId === undefined ? undefined : byRun.get(lastUserId);
+    const prevReplyMissing = lastStatus === "succeeded" && lastSlot?.user !== undefined && lastSlot?.assistant === undefined;
+    // journal 落盘失败（recordRunStart / 用户消息 append）就地收口：不留 queued 占位、不发模型请求。
+    try {
+      this.sessions.recordRunStart(runId, session);
+      this.sessions.append(session, {
+        id: `${runId}-user`,
+        role: "user",
+        runId,
+        content: [{ type: "text", text: prompt }],
+        createdAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      // journal 落盘失败：abort 这个尚未开跑的 run，收口 failed 终态（不留 queued 占位），原错误上抛给调用方。
+      // 存储码而非引擎码：这不是「进程重启遗留中断」，UI 得如实说保存失败。
+      // 此处 engine.run 还没被调用，模型请求必然未发出。
+      controller.abort();
+      this.runs.finish(runId, "failed", "VSH_E_STORAGE_WRITE_FAILED");
+      throw error;
+    }
 
     this.active.set(runId, { engine, controller, session });
 
     // 运行在后台进行；终态由 finish 唯一确定（终态之后的写入会被 registry 拒收）。
     void engine
-      .run({ runId, sessionId: session, prompt, history, ...(this.config.systemPrompt ? { systemPrompt: this.config.systemPrompt } : {}) }, controller.signal)
+      .run({ runId, sessionId: session, prompt, history, ...(missingReplies > 0 ? { missingReplies } : {}), ...(historyGaps > 0 ? { historyGaps } : {}), ...(prevRunBroken ? { prevRunFailed: true } : {}), ...(prevReplyMissing ? { prevReplyMissing: true } : {}), ...(this.config.systemPrompt ? { systemPrompt: this.config.systemPrompt } : {}) }, controller.signal)
       .then((outcome: RunOutcome) => {
+        // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
+        if (this.status(runId) === "cancelled") return;
         this.settlePendingFor(runId, "denied");
-        // 先持久助手消息、再标记成功：写入失败会落 catch，绝不让用户看到成功却未存（QA 中检）。
-        if (outcome.text) {
-          this.sessions.append(session, {
-            id: `${runId}-assistant`,
-            role: "assistant",
-            runId,
-            content: [{ type: "text", text: outcome.text }],
-            ...(outcome.stopReason ? { stopReason: outcome.stopReason } : {}),
-            createdAt: new Date().toISOString(),
-          });
-        }
-        // journal 持久化先于 runs.finish（QA 中检）：写失败落 catch，绝不报成功却未持久。
-        // finish() 内部会在置终态之前写入 run_finished，这里不再自行发一条，避免双份叙述。
-        this.sessions.recordRunFinish(runId, outcome.status, outcome.reason, outcome.text);
-        this.runs.finish(runId, outcome.status, outcome.reason);
+        // 先持久后收口（QA 中检）；持久失败就地降级存储码，绝不让用户看到成功却未存、绝不外抛。
+        this.persistAndFinish(runId, session, outcome.status, outcome.reason, outcome.text, outcome.stopReason);
       })
       .catch(() => {
         // 兜底：引擎内部已分类错误，走到这里说明有未预期异常，仍必须给出唯一终态。
+        // 引擎拒绝走原码（不是存储故障），journal 写失败不得变成 unhandled rejection。
         this.settlePendingFor(runId, "denied");
-        this.sessions.recordRunFinish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
+        // 已取消不改判：cancel 后引擎拒绝的 run，journal 已记 cancelled，不再覆写。
+        if (this.status(runId) === "cancelled") return;
+        try {
+          this.sessions.recordRunFinish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
+        } catch {
+          // 吞掉：仍要收口终态。
+        }
         this.runs.finish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
       })
       .finally(() => {
@@ -284,6 +414,9 @@ export class VshRuntime extends Service {
         this.auth.revokeAll(runId);
         this.auth.releaseRun(runId);
         this.dispatcher.releaseRun(runId);
+        // P055 终态清理：runs.finish/cancel 不走 changeStatus，批准版本快照在这里统一作废
+        // （取消路径的 capture 中断分支也会就地清一次，这里兜住 succeeded/failed/cancelled 全路径）。
+        this.files.discardApprovalVersions(runId);
       });
 
     return runId;
@@ -305,7 +438,13 @@ export class VshRuntime extends Service {
       this.auth.revokeAll(runId);
       // 以注册表为准：只有它能把未终态的 run 占成 cancelled。
       if (!this.runs.cancel(runId)) return false;
-      this.sessions.recordRunFinish(runId, "cancelled");
+      // journal 入账失败不得挡住断连：控制器与引擎照样 abort，只留一条告警。
+      // reason 必带 VSH_E_ENGINE_CANCELLED：恢复时才能还原取消原因，不然重开只见 cancelled 无来由。
+      try {
+        this.sessions.recordRunFinish(runId, "cancelled", "VSH_E_ENGINE_CANCELLED");
+      } catch {
+        this.ctx.logger.warn(`cancel: journal write failed for ${runId}`);
+      }
       const run = this.active.get(runId);
       if (!run) return true;
       run.controller.abort();
@@ -352,6 +491,18 @@ export class VshRuntime extends Service {
     return [...this.pending.values()].filter((entry) => entry.request.runId === runId).map((entry) => entry.request);
   }
 
+  /**
+   * 审批内存预览：只在请求仍 pending（未决定、未过期）期间可取，其余情形返回 null。
+   * 内容取自引擎随申请递来的 args，仅随 GET 预览响应返回，绝不写入事件、日志或快照。
+   */
+  authorizationPreview(requestId: string): string | null {
+    const entry = this.pending.get(requestId);
+    if (entry === undefined) return null;
+    // 定时器可能滞后：显式判过期，不依赖到期回调已把条目删掉。
+    if (Date.now() >= Date.parse(entry.request.expiresAt)) return null;
+    return entry.preview ?? null;
+  }
+
   dispose(): void {
     // 防重入：显式 dispose 与所属 fiber 释放触发的清理可能都到达，只收口一次。
     if (this.disposed) return;
@@ -387,6 +538,36 @@ export class VshRuntime extends Service {
 
   // ---- 内部接线 ----
 
+  /**
+   * 引擎正常收尾的统一入口（.then 路径）：先持久助手消息与 journal、再封注册表终态。
+   * 持久失败就地降级 failed+存储码（不谎报进程重启）、绝不外抛——then 里抛出会被 .catch
+   * 接住，catch 里同一故障再抛就是 unhandled rejection，run 反而停在非终态。
+   * 取消优先由 registry 保证：cancelRequested 时 finish 拒非 cancelled 终态。
+   */
+  private persistAndFinish(runId: RunId, session: SessionId, status: RunOutcome["status"], reason: VshErrorCode | undefined, text?: string, stopReason?: StopReason): void {
+    try {
+      if (text) {
+        this.sessions.append(session, {
+          id: `${runId}-assistant`,
+          role: "assistant",
+          runId,
+          content: [{ type: "text", text }],
+          ...(stopReason ? { stopReason } : {}),
+          createdAt: new Date().toISOString(),
+        });
+      }
+      this.sessions.recordRunFinish(runId, status, reason, text);
+      this.runs.finish(runId, status, reason);
+    } catch {
+      try {
+        this.sessions.recordRunFinish(runId, "failed", "VSH_E_STORAGE_WRITE_FAILED");
+      } catch {
+        // journal 已不可写：只剩内存叙述收口，不再抛。
+      }
+      this.runs.finish(runId, "failed", "VSH_E_STORAGE_WRITE_FAILED");
+    }
+  }
+
   private enginePorts(runId: RunId, signal: AbortSignal, connectionId: string): EnginePorts {
     // 网关的具体失败码只经这个闭包交给本次 run 的引擎；run 之间互不共享。
     let gatewayFailure: VshErrorCode | undefined;
@@ -399,8 +580,22 @@ export class VshRuntime extends Service {
       }),
       model: this.gateway.buildModel(connectionId),
       toolDescriptors: () => this.dispatcher.descriptors(),
-      prepareAuthorization: (r, callId, tool, args) => this.dispatcher.prepareAuthorization(r, callId, tool, args),
-      requestAuthorization: (request, waitSignal) => this.waitForAuthorization(request, runId, waitSignal),
+      // P055：覆盖类操作在 dispatcher 发布 authorization_required 【之前】预取批准版本快照：
+      // 事件先出、快照后补的窗口里用户可能已经决定，预览与执行绑定都必须赶在事件前就绪。
+      // 快照按 (runId, callId) 绑定到实际请求（见 FileTools.captureApprovalVersion），不依赖 args 引用。
+      prepareAuthorization: async (r, callId, tool, args) => {
+        if (tool === "file.edit" || tool === "file.write.overwrite") {
+          await this.files.captureApprovalVersion(r, callId, args);
+          // 预取是异步的：run 可能在途中被取消。取消后绝不能再发布 authorization_required，
+          // 快照即刻作废；引擎侧 beforeToolCall 在 await 之后复查 signal 并 block（不放行）。
+          if (signal.aborted) {
+            this.files.discardApprovalVersions(r);
+            return null;
+          }
+        }
+        return this.dispatcher.prepareAuthorization(r, callId, tool, args);
+      },
+      requestAuthorization: (request, waitSignal, args) => this.waitForAuthorization(request, runId, waitSignal, args),
       runTool: (r, callId, tool, args, toolSignal) => this.dispatcher.execute(r, callId, tool, args, toolSignal),
       status: (status) => this.changeStatus(runId, status),
       // 引擎递来的就是 policy 生成的真实请求 id（engine-pi 回写 request.id），这里原样入账，绝不拼造。
@@ -438,7 +633,7 @@ export class VshRuntime extends Service {
    * - 同一请求 id 的并发等待复用同一条 promise：不覆盖旧 resolver，也不会出现两次执行；
    * - 已被决定或已过期的请求直接按 denied 收口，能不能执行仍由 policy 的一次性判定把关。
    */
-  private waitForAuthorization(request: AuthorizationRequest, runId: RunId, signal: AbortSignal): Promise<AuthorizationDecision> {
+  private waitForAuthorization(request: AuthorizationRequest, runId: RunId, signal: AbortSignal, args: Record<string, unknown>): Promise<AuthorizationDecision> {
     if (signal.aborted) return Promise.resolve("denied");
     const waiting = this.pending.get(request.id);
     if (waiting) return waiting.promise;
@@ -460,6 +655,14 @@ export class VshRuntime extends Service {
       finish("expired");
     }, this.authTtlMs);
     this.pending.set(request.id, { request, resolve: finish, timer, promise });
+    // 预览文本在入账后立即挂上（存生成后的 string，不存 args 引用）；上面那行 set 的字面量
+    // 被 tests/engine-e2e.test.ts「runtime 授权等待的形状」锁定，不得改动。
+    const entry = this.pending.get(request.id)!;
+    // P055：覆盖类预览附「批准版本」一句话——预取快照按 (runId, callId) 读，与执行侧消费同源。
+    const approvalVersion = request.operation === "file.edit" || request.operation === "file.write.overwrite"
+      ? this.files.peekApprovalVersion(runId, request.callId)
+      : undefined;
+    entry.preview = buildAuthorizationPreview(request, args, approvalVersion === undefined ? undefined : approvalVersionSummary(approvalVersion));
     // 运行被取消时不该让工具钩子永远挂着。监听必须随等待一起拆：
     // 决定之后信号还在（同一个 run 的后续等待会复用这条 signal），留着监听就是每次调用攒一个。
     const handler = (): void => this.settlePendingFor(runId, "denied");

@@ -80,8 +80,9 @@ export class HostHttp {
     if (url.pathname === "/api/runs" && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const body = await readJson(req);
-      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-      if (!prompt) return json(400, { error: "VSH_E_TOOL_FAILED", detail: "缺少 prompt" });
+      // P076：仅 trim 判空；提交、显示与 startRun 一律用原文（tab/末尾空格/空行是代码草稿的一部分）。
+      const prompt = typeof body.prompt === "string" ? body.prompt : "";
+      if (!prompt.trim()) return json(400, { error: "VSH_E_TOOL_FAILED", detail: "缺少 prompt" });
       const session = typeof body.session === "string" ? body.session : "default";
       const connection = typeof body.connection === "string" ? body.connection : undefined;
       try {
@@ -101,7 +102,13 @@ export class HostHttp {
     if (sessionMatch && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const sessionId = decodeURIComponent(sessionMatch[1]!);
-      return json(200, { sessionId, messages: this.runtime.history(sessionId) });
+      // P079：仅响应映射——每条消息带 runId 且运行注册表状态可知时附 runStatus 标量，
+      // 让页面就地区分失败/取消的孤立轮。不改存储、发模内容与权限。
+      const messages = this.runtime.history(sessionId).map((m) => {
+        const st = m.runId !== undefined ? this.runtime.status(m.runId) : undefined;
+        return st === undefined ? m : { ...m, runStatus: st };
+      });
+      return json(200, { sessionId, messages });
     }
     const runMatch = /^\/api\/runs\/([^/]+)$/.exec(url.pathname);
     if (runMatch && req.method === "GET") {
@@ -113,6 +120,12 @@ export class HostHttp {
     if (cancelMatch && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       return json(200, { cancelled: this.runtime.cancel(decodeURIComponent(cancelMatch[1]!)) });
+    }
+    const authPreviewMatch = /^\/api\/authorizations\/([^/]+)\/preview$/.exec(url.pathname);
+    if (authPreviewMatch && req.method === "GET") {
+      if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      // 预览只随本响应返回（json 助手恒带 no-store）；pending 之外恒为 null；绝不写日志/快照，不改决定语义。
+      return json(200, { preview: this.runtime.authorizationPreview(decodeURIComponent(authPreviewMatch[1]!)) });
     }
     const authMatch = /^\/api\/authorizations\/([^/]+)$/.exec(url.pathname);
     if (authMatch && req.method === "POST") {
@@ -385,6 +398,9 @@ function parseCookies(header: string): Map<string, string> {
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  // P057：流级按 UTF8 解码——不设 encoding 时 chunk 是 Buffer，逐块隐式转字符串会把跨 chunk
+  // 边界的多字节字符（如中文）拆坏成替换符；长度守卫保持原样。
+  req.setEncoding("utf8");
   let raw = "";
   for await (const chunk of req) {
     raw += chunk;

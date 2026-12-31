@@ -628,7 +628,8 @@ test("没给 VSH_WORKSPACE_ROOT 时，工作根是主目录下的 .voidsh/m0-wor
   const port = await freePort();
   const { child, log } = spawnArtifactHost(built.outDir, { VSH_PORT: String(port), HOME: fakeHome, USERPROFILE: fakeHome });
   try {
-    const ready = await waitUntil(() => log().includes(`http://127.0.0.1:${port}`), 45_000);
+    // 监听地址与工作根可能分属不同 stdout 块，等到根路径整行结束再断言。
+    const ready = await waitUntil(() => log().includes(`http://127.0.0.1:${port}`) && /允许的文件根：[^\r\n]+\r?\n/.test(log()), 45_000);
     assert.ok(ready, `宿主没起来：${log().slice(-800)}`);
     const declared = /允许的文件根：(.+)/.exec(log())?.[1]?.trim();
     assert.ok(declared, `日志里没有「允许的文件根」行：${log().slice(-400)}`);

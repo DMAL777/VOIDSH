@@ -22,8 +22,9 @@ import path from "node:path";
  * 每个工作区目录的边界配置（依据 DEVELOPMENT.md §2 职责表逐行核对实物后落定）：
  * - external：允许的外部包前缀（空 = 一个都不许）；
  * - node：允许的 node: 内置前缀（空 = 一个都不许）；
- * - nodeSymbols：入站受限区（inboundOnly）里网络模块允许具名导入的符号清单（按原始导出名对照）；
- * - inboundOnly：true = 网络模块只许清单内具名符号与类型（host/tools，主审 R1）；
+ * - nodeSymbols：入站受限区（inboundOnly）里受限模块允许具名导入的符号清单（按原始导出名对照）。
+ *   凡列了符号清单的内置（网络模块，以及 node:module 这类只放行单一纯解析符号的模块）都按此收敛；
+ * - inboundOnly：true = 受限模块只许清单内具名符号与类型（host/tools，主审 R1）；
  * - deps：允许的 @voidsh/* 内部包（依赖矩阵）；
  * - note：放行理由，进违规输出，不接受「先放行再说」。
  */
@@ -33,7 +34,7 @@ export const AREA_CONFIG = {
   "packages/policy": { external: [], node: ["node:crypto"], deps: ["contracts"], note: "策略判定不依赖任何上游实现，零出站；node:crypto 仅用于参数摘要" },
   "packages/engine-pi": { external: ["@earendil-works/"], node: [], deps: ["contracts"], note: "引擎适配层，只准碰 Pi，零出站（出网一律经 model-gateway）" },
   "apps/model-gateway": { external: ["@earendil-works/"], node: ["node:http"], deps: ["contracts"], note: "模型出口独占层；默认导入整模块是出口层的实物形态（index.ts:7），出站经注入的 streamFn" },
-  "apps/host": { external: ["@deepseek-ai/", "@earendil-works/"], node: ["node:crypto", "node:fs", "node:fs/promises", "node:http", "node:os", "node:path", "node:url", "node:process"], nodeSymbols: { "node:http": ["createServer"] }, inboundOnly: true, deps: ["contracts", "core", "policy", "engine-pi", "model-gateway"], note: "组合根，只准入站（createServer 监听回环），零出站" },
+  "apps/host": { external: ["@deepseek-ai/", "@earendil-works/"], node: ["node:crypto", "node:fs", "node:fs/promises", "node:http", "node:module", "node:os", "node:path", "node:url", "node:process"], nodeSymbols: { "node:http": ["createServer"], "node:module": ["stripTypeScriptTypes"] }, inboundOnly: true, deps: ["contracts", "core", "policy", "engine-pi", "model-gateway"], note: "组合根，只准入站（createServer 监听回环；stripTypeScriptTypes 仅做 TS 纯解析，不加载模块），零出站" },
   "apps/web": { external: [], node: [], deps: [], note: "纯浏览器代码，不得引用任何包；出站仅限本机字面量，动态封装为已知边界" },
   tools: { external: [], node: ["node:http", "node:url"], nodeSymbols: { "node:http": ["createServer"], "node:url": ["pathToFileURL"] }, inboundOnly: true, deps: [], note: "本地 mock 夹具，只准实需（createServer 入站监听 + pathToFileURL），零出站" },
 };
@@ -268,9 +269,11 @@ export function analyzeSource({ area, relFile, text, root }) {
       const ok = config.node.includes("*") || config.node.some((prefix) => spec === prefix || spec.startsWith(`${prefix}/`));
       if (!ok) {
         push("R-NODE", spec, `${area} 不允许引用该 node 内置（理由：${config.note}）`);
-      } else if (config.inboundOnly && NETWORK_MODULES.has(spec)) {
+      } else if (config.inboundOnly && (NETWORK_MODULES.has(spec) || config.nodeSymbols?.[spec] !== undefined)) {
+        // 网络模块，或凡声明了具名清单的内置（如 node:module 只放行 stripTypeScriptTypes）：
+        // 动态/命名空间/默认/再导出/清单外具名一律拒，只留清单内具名符号与类型。
         const problem = networkImportViolation(entry, config);
-        if (problem) push("R-NODE", `${spec}：${problem}`, `${area} 网络模块仅放行具名清单与类型（理由：${config.note}）`);
+        if (problem) push("R-NODE", `${spec}：${problem}`, `${area} 受限模块仅放行具名清单与类型（理由：${config.note}）`);
       }
       continue;
     }

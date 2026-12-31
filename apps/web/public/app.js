@@ -36,6 +36,14 @@ let stopIntent = false;
 let canceling = false;
 // storeFailure：恢复记录写不进去要在连接行说明，不能静默丢掉。
 let storeFailure = false;
+// P075：提交失败草稿守护——submitDraft 只保存本次提交的原始未 trim 草稿（仅内存，不落盘）；
+// inputEditVersion 由全局一次性 input 监听计数，失败时据此判断用户提交后是否动过输入框。
+let submitDraft = null;
+let inputEditVersion = 0;
+input.addEventListener("input", () => { inputEditVersion += 1; });
+// P077：会话视图版本——有效提交开始、新建会话、手动切换成功（即使同 ID）都 +1；
+// 启动 restoreConversation 在 await 后写视图前校验版本，旧 GET 迟到即作废，不覆盖新视图。
+let conversationVersion = 0;
 // terminalSeen：任务终态已经入账，取消接口的迟到答复不许再改写状态行。
 let terminalSeen = false;
 
@@ -109,27 +117,33 @@ function clearHint() {
 
 /** 一条 run 内的块级渲染：messageId 对应助手消息，callId 对应工具调用。 */
 const blocks = new Map();
+/** requestId→callId：只从实际收到的 authorization_required 登记，决定事件据此找回工具块。 */
+const callIdByRequest = new Map();
 
+// blocks 键分命名空间：m:messageId / c:callId。两类 id 值域独立，不加前缀时同值会互相查到
+// 结构不同的节点（消息节点没有 .result），查询即崩。
 function messageNode(messageId) {
-  let node = blocks.get(messageId);
+  const key = `m:${messageId}`;
+  let node = blocks.get(key);
   if (!node) {
     node = el("div", "msg");
     node.append(el("div", "who", "助手"));
     node.append(el("div", "body", ""));
-    blocks.set(messageId, node);
+    blocks.set(key, node);
     thread.append(node);
   }
   return node;
 }
 
 function toolNode(callId) {
-  let node = blocks.get(callId);
+  const key = `c:${callId}`;
+  let node = blocks.get(key);
   if (!node) {
     node = el("div", "tool");
     node.append(el("div", "who", "工具调用"));
     node.append(el("pre", "args", ""));
     node.append(el("div", "result", ""));
-    blocks.set(callId, node);
+    blocks.set(key, node);
     thread.append(node);
   }
   return node;
@@ -162,19 +176,44 @@ function render(event) {
     }
     case "message_end":
       if (e.stopReason === "aborted") statusLine.textContent = "已停止";
+      // P093：正常 stop 但正文纯空白只剩空气泡——给已存在的助手节点附独立提示；
+      // 不为缺失节点建气泡、不改正文/思考/状态，节点打标记防重复结束重复提示。
+      if (e.stopReason === "stop") {
+        const node = blocks.get(`m:${e.messageId}`);
+        const body = node?.querySelector(".body");
+        if (node && body && body.textContent.trim() === "" && !node.dataset.emptyReplyNoted) {
+          node.dataset.emptyReplyNoted = "1";
+          thread.append(el("div", "notice warn empty-reply", "提示：本轮未收到回复正文，请先核实工具结果，避免重复操作。"));
+        }
+      }
       break;
     case "tool_requested": {
       const node = toolNode(e.callId);
       node.querySelector(".who").textContent = `工具调用：${e.tool}`;
       node.querySelector(".args").textContent = e.argsSummary || "（无参数）";
-      node.querySelector(".result").textContent = "等待授权…";
+      // 此刻还不知道要不要授权（只读工具根本不申请）：先显示准备中，收到 authorization_required 才改「等待授权」。
+      node.querySelector(".result").textContent = "准备中…";
       break;
     }
-    case "authorization_required":
+    case "authorization_required": {
+      const waitingNode = blocks.get(`c:${e.request.callId}`);
+      if (waitingNode) waitingNode.querySelector(".result").textContent = "等待授权…";
       renderAuthorization(e.request);
       break;
+    }
     case "authorization_decided": {
       setStatusForRequest(e.requestId, e.decision);
+      // 决定落定后同步工具块状态：被拒/过期的调用不会再有 tool_finished（宿主按阻塞处理），
+      // 不补这一步工具块会永远停在「等待授权…」。
+      const callId = callIdByRequest.get(e.requestId);
+      const node = callId ? blocks.get(`c:${callId}`) : undefined;
+      if (node) {
+        node.querySelector(".result").textContent =
+          e.decision === "approved" ? "执行中…"
+            : e.decision === "denied" ? "已拒绝，未执行"
+              : e.decision === "expired" ? "授权已过期，未执行"
+                : "参数已变化，未执行";
+      }
       break;
     }
     case "tool_finished": {
@@ -212,6 +251,7 @@ function renderAuthorization(request) {
   // 卡片按 requestId 归一：已存在就只复用，不再新建第二张。
   const already = authList.querySelector(`[data-request="${request.id}"]`);
   if (already) return already;
+  callIdByRequest.set(request.id, request.callId);
   statusLine.textContent = "等待授权";
   authBox.hidden = false;
   const card = el("div", "auth");
@@ -222,6 +262,9 @@ function renderAuthorization(request) {
   card.append(el("div", "row", `目标：${request.normalizedTarget}`));
   card.append(el("div", "row", `参数摘要：${request.argsDigest}`));
   card.append(el("div", "row", `有效期至：${new Date(request.expiresAt).toLocaleTimeString("zh-CN")}`));
+  // pre 自带保留换行的 UA 样式，不靠内联 style（测试桩的节点没有 style 属性）。
+  const previewBox = el("pre", "row preview", "内容预览：加载中…");
+  card.append(previewBox);
   const actions = el("div", "actions");
   for (const [label, decision, kind] of [["批准", "approved", "primary"], ["拒绝", "denied", "ghost"]]) {
     const button = el("button", kind, label);
@@ -257,6 +300,21 @@ function renderAuthorization(request) {
   }
   card.append(actions);
   authList.append(card);
+  // 预览只在请求 pending 期间可取；决定/过期后宿主返回 null。只用 textContent 展示，绝不注入 HTML。
+  // 迟到应答先复查：卡片已被同 id 新卡替换或已定案（settled）就直接丢弃，不让预览复活一张已决定的卡。
+  const isCurrent = () => authList.querySelector(`[data-request="${request.id}"]`) === card && !card.classList.contains("settled");
+  api(`/api/authorizations/${encodeURIComponent(request.id)}/preview`)
+    .then((reply) => {
+      if (!isCurrent()) return;
+      const text = reply?.preview;
+      previewBox.textContent = typeof text === "string" && text !== ""
+        ? `内容预览：\n${text}`
+        : "内容预览：不可用（已决定或已过期）";
+    })
+    .catch(() => {
+      if (!isCurrent()) return;
+      previewBox.textContent = "内容预览：不可用（获取失败）";
+    });
 }
 
 function finishRun(status, reason) {
@@ -279,6 +337,9 @@ function finishRun(status, reason) {
     VSH_E_POLICY_EXPIRED: "授权已过期",
     VSH_E_TOOL_FAILED: "工具执行失败",
     VSH_E_ENGINE_UNAVAILABLE: "遗留运行中断（进程重启）",
+    VSH_E_ENGINE_OUTPUT_LIMIT: "模型输出达到长度上限，回答被截断；可缩短问题或拆分任务后重试",
+    // 存储故障与「进程重启遗留中断」是两回事：不能共用引擎码，UI 得给用户可操作的排查方向。
+    VSH_E_STORAGE_WRITE_FAILED: "会话保存失败，请检查磁盘空间与目录权限",
   };
   // 终态原因要留着：刷新恢复后也能看出是停止、失败还是中断。
   statusLine.textContent = `${labels[status] ?? status}${reason ? `（${reasons[reason] ?? reason}）` : ""}`;
@@ -434,6 +495,15 @@ function requestStop(id) {
     });
 }
 
+// P075：提交失败时恢复原始草稿——仅当提交后用户没动过输入框（版本未变）且当前为空；
+// 中途清空、输入空白或新文字都不覆盖。不自动重发、不落盘。
+function restoreSubmitDraft() {
+  if (submitDraft !== null && inputEditVersion === submitDraft.version && input.value === "") {
+    input.value = submitDraft.text;
+  }
+  submitDraft = null;
+}
+
 async function submit() {
   // 启动恢复、提交在途、运行中统一挡住重复提交；输入保留，让用户看清还没发出去。
   if (busy) {
@@ -442,8 +512,13 @@ async function submit() {
   }
   // 切换会话在途：禁止提交，避免响应竞态换错身份。
   if (switching) { statusLine.textContent = "正在切换会话，请稍候"; return; }
-  const prompt = input.value.trim();
-  if (!prompt) return;
+  // P076：仅 trim 判空；POST 与气泡显示用原文（首行 tab/末尾空格/空行不破坏）。
+  const prompt = input.value;
+  if (!prompt.trim()) return;
+  // P075：保存本次提交的原始未 trim 草稿（仅内存），version 记录提交时刻的输入编辑计数。
+  submitDraft = { text: input.value, version: inputEditVersion };
+  // P077：有效提交一开始就作废旧的启动恢复——即使本次提交随后失败，迟到的旧 GET 也不得覆盖。
+  conversationVersion += 1;
   busy = true;
   terminalSeen = false;
   // 提交一开始就清掉旧的活动身份：恢复失败残留的编号不得在提交在途时被停止命中。
@@ -452,6 +527,7 @@ async function submit() {
   sendBtn.disabled = true;
   stopBtn.disabled = false;
   blocks.clear();
+  callIdByRequest.clear();
   clearHint();
   thread.append(el("div", "msg user", prompt));
   let body = null;
@@ -463,21 +539,24 @@ async function submit() {
   } catch (error) {
     // 网络异常：不假称已发送、不自动重发，把发送键交还给用户。
     // 停止意图随这次提交一起作废：没有任务编号可兑现，留着会误伤下一次提交。
+    restoreSubmitDraft();
     busy = false;
     stopIntent = false;
-    statusLine.textContent = `发送失败：${describeError(error)}`;
+    statusLine.textContent = `发送失败：${describeError(error)}。重发前请先核实上一条是否已运行，避免重复写入`;
     sendBtn.disabled = false;
     stopBtn.disabled = true;
     return;
   }
   if (!body?.runId) {
+    restoreSubmitDraft();
     busy = false;
     stopIntent = false;
-    statusLine.textContent = "发送失败：宿主没有返回任务编号";
+    statusLine.textContent = "发送失败：宿主没有返回任务编号。重发前请先核实上一条是否已运行，避免重复写入";
     sendBtn.disabled = false;
     stopBtn.disabled = true;
     return;
   }
+  submitDraft = null;
   runId = body.runId;
   lastSeq = 0;
   writeStore(runId);
@@ -501,6 +580,7 @@ sendBtn.addEventListener("click", () => void submit());
 document.getElementById("newSession")?.addEventListener("click", () => {
   if (busy) { statusLine.textContent = "请先停止当前任务，再新建会话"; return; }
   if (switching) { statusLine.textContent = "正在切换会话，请稍候"; return; }
+  conversationVersion += 1; // P077：新建即作废旧的启动恢复
   session = newSessionId();
   try { localStorage.setItem(SESSION_KEY, session); } catch {}
   runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
@@ -514,6 +594,31 @@ const sessionListEl = document.getElementById("sessions");
 function messageText(m) {
   return (m.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
 }
+/** P078：恢复与手动切换共用的历史消息渲染——textContent、角色前缀、截断提示不变；
+ * 复用 msg 气泡风格并加 history-message（CSS 保 pre-wrap，缩进/末尾空格/空行不塌）。 */
+function historyMessageEl(m) {
+  const div = document.createElement("div");
+  div.className = m.role === "assistant" ? "msg history-message" : "msg user history-message";
+  // 截断轮要在消息本身上标注，不能只靠状态行——历史里这条回复就是残缺的，读者需要就地看到。
+  // P079：宿主对每条消息附 runStatus（仅注册表可知时）——失败/取消的孤立轮就地标注，
+  // 不再长得像正常上下文；succeeded 与未知（无 runStatus）行为不变。
+  const roundNote = m.runStatus === "failed" ? "\n（本轮失败，未纳入后续上下文）"
+    : m.runStatus === "cancelled" ? "\n（本轮已取消，未纳入后续上下文）" : "";
+  div.textContent = `${m.role === "assistant" ? "助手" : "我"}：${messageText(m)}${m.stopReason === "length" ? "\n（回复被截断：模型输出达到长度上限）" : ""}${roundNote}`;
+  return div;
+}
+/** P092：批量渲染前先按 runId 收集「有非空白文本的助手回复」；succeeded 且无有效回复的
+ * user 消息就地追加说明——纯空白回复不再假装成有效上下文。原文案、顺序与竞态守卫不变。 */
+function historyMessageEls(msgs) {
+  const validReply = new Set();
+  for (const m of msgs) if (m.role === "assistant" && m.runId && messageText(m).trim() !== "") validReply.add(m.runId);
+  return msgs.map((m) => {
+    const div = historyMessageEl(m);
+    if (m.role === "user" && m.runId && m.runStatus === "succeeded" && !validReply.has(m.runId))
+      div.textContent += "\n（本轮无有效回复，未纳入后续上下文）";
+    return div;
+  });
+}
 // switching：切换会话在途——禁止提交与并发切换，响应竞态不得换错身份（QA 退修）。
 let switching = false;
 async function openSession(id) {
@@ -525,17 +630,17 @@ async function openSession(id) {
     if (!res.ok) { statusLine.textContent = `会话 ${id} 读取失败`; return; }
     const data = await res.json();
     // 成功后才切换身份；清旧 run 缓存（活动身份、续传游标、消息节点）。
+    // P077：切换成功即作废旧恢复——重开同 ID 也要拿到较新快照；失败不 +1，原会话恢复不丢。
+    conversationVersion += 1;
     session = id;
     try { localStorage.setItem(SESSION_KEY, id); } catch {}
     runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
     try { localStorage.removeItem(STORE_KEY); } catch {}
     blocks.clear();
+    callIdByRequest.clear();
     thread.replaceChildren();
-    for (const m of data.messages ?? []) {
-      const div = document.createElement("div");
-      div.textContent = `${m.role === "assistant" ? "助手" : "我"}：${messageText(m)}`;
-      thread.appendChild(div);
-    }
+    // P078：改用共享渲染函数（msg 风格 + history-message 保留空白），文案与截断提示不变。
+    for (const el of historyMessageEls(data.messages ?? [])) thread.appendChild(el);
     statusLine.textContent = `已恢复会话 ${id}，可继续发送`;
   } catch {
     statusLine.textContent = `会话 ${id} 读取失败`;
@@ -549,19 +654,21 @@ async function openSession(id) {
  * （停止/中断原因保留）。空会话不渲染不切换（避免空会话初始页无端切换）。
  */
 async function restoreConversation() {
+  // P077：发起时记下视图版本；await 之后、写视图之前复核——期间发生过有效提交、新建
+  // 或手动切换成功，本响应即过期，直接放弃，不清 thread 也不覆盖新会话。
+  const viewVersion = conversationVersion;
   try {
     const res = await fetch(`/api/sessions/${encodeURIComponent(session)}`);
     if (!res.ok) return;
     const data = await res.json();
+    if (conversationVersion !== viewVersion) return;
     const msgs = data.messages ?? [];
     if (!msgs.length) return;
     blocks.clear();
+    callIdByRequest.clear();
     thread.replaceChildren();
-    for (const m of msgs) {
-      const div = document.createElement("div");
-      div.textContent = `${m.role === "assistant" ? "助手" : "我"}：${messageText(m)}`;
-      thread.appendChild(div);
-    }
+    // P078：改用共享渲染函数，版本保护与清理时序（blocks/callIdByRequest/thread 先清后填）不变。
+    for (const el of historyMessageEls(msgs)) thread.appendChild(el);
   } catch {
     /* 替身/离线环境静默 */
   }

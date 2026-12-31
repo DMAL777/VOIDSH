@@ -1,4 +1,4 @@
-// 独立运行：node tests/s01-accept.mjs auth|history|isolation|interrupt|restart|recovery|write
+// 独立运行：node tests/s01-accept.mjs auth|history|blank|window|isolation|interrupt|restart|recovery|write|readonly
 // write 变异只在独立副本中用 S01_MUTATE=1；history/restart 是 S02/S03 的红测。
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -13,6 +13,7 @@ import {createRequire,registerHooks} from 'node:module';
 const mode=process.argv[2], marker=randomUUID(), answer=randomUUID();
 const seen=[], root=mkdtempSync(join(tmpdir(),'void-s01-'));
 const mock=createServer(async(req,res)=>{
+  req.setEncoding('utf8');
   let body=''; for await(const b of req) body+=b;
   const q=JSON.parse(body);
   seen.push({messages:q.messages,placeholder:req.headers.authorization==='Bearer local-mock-key'});
@@ -38,7 +39,8 @@ const mock=createServer(async(req,res)=>{
   if(mode==='interrupt' && seen.length===3){
     res.write(`data: ${JSON.stringify({id:'partial',created:1700000000,model:q.model,object:'chat.completion.chunk',choices:[{index:0,delta:{role:'assistant',content:'PARTIAL'},finish_reason:null}]})}\n\n`);return;
   }
-  for(const [delta,finish_reason] of [[{role:'assistant',content:answer},null],[{},'stop']])
+  const reply=mode==='blank'?([2,5].includes(seen.length)?' \t\n　':`  ${answer}\n\n`):answer;
+  for(const [delta,finish_reason] of [[{role:'assistant',content:reply},null],[{},'stop']])
     res.write(`data: ${JSON.stringify({id:'chatcmpl-test',created:1700000000,model:q.model,object:'chat.completion.chunk',choices:[{index:0,delta,finish_reason}]})}\n\n`);
   res.end('data: [DONE]\n\n');
 });
@@ -97,6 +99,88 @@ try{
     }
     for(const settings of [valid,{VSH_MOCK_SCENARIOS:'1'}])assert.equal((await host(settings,run=>run(marker))).status,'succeeded');
     assert.deepEqual(seen.map(x=>x.placeholder),[false,true]);
+  }else if(mode==='blank'){
+    const code=`  ${marker}\n\n`,reply=`  ${answer}\n\n`;
+    const verify=(index,expected)=>{
+      const turns=seen[index].messages.filter(m=>m.role!=='system');
+      assert.deepEqual(turns.map(m=>[m.role,typeof m.content==='string'?m.content:m.content.map(b=>b.text).join('')]),expected.map((text,i)=>[i%2?'assistant':'user',text]));
+    };
+    await host(valid,async run=>{
+      for(const q of [code,'blank-turn','next'])assert.equal((await run(q)).status,'succeeded');
+      verify(2,[code,reply,'next']);
+      for(const i of [0,1])assert.doesNotMatch(JSON.stringify(seen[i].messages),/历史轮缺少有效回复/);
+      assert.match(JSON.stringify(seen[2].messages.filter(m=>m.role==='system')),/有 1 个历史轮缺少有效回复，继续前请核实文件现状/);
+    });
+    await host(valid,async(run,api,other)=>{
+      const {messages}=await other('/sessions/web');
+      assert.deepEqual(messages.map(m=>m.content[0].text),[code,reply,'blank-turn',' \t\n　','next',reply]);
+      assert.equal((await run('again')).status,'succeeded');verify(3,[code,reply,'next',reply,'again']);
+      const system=i=>JSON.stringify(seen[i].messages.filter(m=>m.role==='system'));
+      const latest='上一轮缺少有效回复，任务目标或约束可能缺失。先用可用的只读工具确认文件现状，仍不明确时请用户补充，不要盲目写入。';
+      assert.ok(system(2).includes(latest));assert.equal(system(3),system(2).replace('\\n'+latest,''));
+      assert.equal((await run('blank-private-2')).status,'succeeded');
+      assert.doesNotMatch(system(4),/上一轮缺少有效回复/);
+    });
+    await host(valid,async run=>{
+      const system=i=>JSON.stringify(seen[i].messages.filter(m=>m.role==='system'));
+      for(const q of ['中'.repeat(22000),'continue'])assert.equal((await run(q)).status,'succeeded');
+      assert.equal(system(5),system(2).replace('有 1 个历史轮缺少有效回复','有 2 个历史轮缺少有效回复'));
+      assert.doesNotMatch(system(6),/上一轮缺少有效回复/);
+      assert.match(system(5),/有 2 个历史轮缺少有效回复/);
+      assert.match(system(6),/完整历史轮已全部省略（4 轮）/);
+      assert.doesNotMatch(system(6),/部分历史已省略/);
+      assert.match(system(6),/有 2 个历史轮缺少有效回复/);
+      assert.equal(system(6).match(/历史轮缺少有效回复/g)?.length,1);
+      for(const i of [2,3,5,6])assert.doesNotMatch(JSON.stringify(seen[i].messages),/blank-turn|blank-private-2/);
+      verify(6,['continue']);
+      assert.equal((await run('independent','other')).status,'succeeded');verify(7,['independent']);
+      assert.equal(system(7),system(0));
+    });
+  }else if(mode==='window'){
+    const prompts=Array.from({length:34},(_,i)=>`turn-${i}-${marker}`);
+    const exact='中'.repeat(21833)+'a';
+    assert.equal(Buffer.byteLength(exact+answer),65536);
+    await host(valid,async run=>{
+      for(const q of prompts)assert.equal((await run(q)).status,'succeeded');
+      for(const q of [marker,exact,exact+'b','recent'])assert.equal((await run(q,'bytes')).status,'succeeded');
+    });
+    const verify=(index,expected,removed)=>{
+      const messages=seen[index].messages;
+      const turns=messages.filter(m=>m.role!=='system');
+      assert.equal(turns.length,expected.length*2-1,`请求 ${index} 消息数`);
+      for(const [i,text] of expected.entries()){
+        assert.equal(turns[i*2].role,'user');assert.ok(JSON.stringify(turns[i*2].content).includes(text));
+        if(i<expected.length-1){assert.equal(turns[i*2+1].role,'assistant');assert.ok(JSON.stringify(turns[i*2+1].content).includes(answer))}
+      }
+      const system=JSON.stringify(messages.filter(m=>m.role==='system'));
+      assert.match(system,/VoidSH/);
+      if(removed){assert.match(system,/省略/);assert.ok(system.includes(String(removed)))}else assert.doesNotMatch(system,/省略/);
+      if(removed && expected.length===1){
+        assert.ok(system.includes(`完整历史轮已全部省略（${removed} 轮）`));
+        assert.match(system,/只读.*核实.*请用户补充/);assert.doesNotMatch(system,/部分历史已省略/);
+        assert.ok(!system.includes(marker));assert.ok(!system.includes(exact));
+      }else{
+        assert.doesNotMatch(system,/完整历史轮已全部省略/);
+        if(removed)assert.ok(system.includes(`部分历史已省略（${removed} 轮）`));
+      }
+    };
+    verify(32,prompts.slice(0,33),0);verify(33,prompts.slice(1),1);
+    verify(35,[marker,exact],0);
+    verify(36,[exact,exact+'b'],1);verify(37,['recent'],3);
+    await host(valid,async(run,api,other)=>{
+      const {messages}=await other('/sessions/web');
+      assert.deepEqual(messages.map(m=>m.content[0].text),prompts.flatMap(q=>[q,answer]));
+      assert.equal((await run('again')).status,'succeeded');verify(38,[...prompts.slice(2),'again'],2);
+      assert.equal((await run('follow','bytes')).status,'succeeded');verify(39,['recent','follow'],3);
+      assert.equal((await run(exact+'b','single-big')).status,'succeeded');verify(40,[exact+'b'],0);
+    });
+    await host(valid,async(run,api,other)=>{
+      const {messages}=await other('/sessions/single-big');
+      assert.deepEqual(messages.map(m=>m.content[0].text),[exact+'b',answer]);
+      assert.equal((await run('continue','single-big')).status,'succeeded');verify(41,['continue'],1);
+      assert.equal((await run('follow','single-big')).status,'succeeded');verify(42,['continue','follow'],1);
+      assert.equal((await run('clean','fresh')).status,'succeeded');verify(43,['clean'],0);
+    });
   }else if(mode==='history'){
     await host(valid,async run=>{for(const q of [marker,'我说的标记是什么？'])assert.equal((await run(q)).status,'succeeded')});
     assert.equal(seen.length,2);const messages=seen[1].messages.filter(x=>x.role!=='system');
@@ -123,6 +207,15 @@ try{
       assert.equal(old.events.filter(x=>x.event.type==='run_finished').length,1);
       assert.equal(seen.length,4);assert.deepEqual(seen.map(x=>x.messages.filter(m=>m.role!=='system').map(m=>m.role)),[['user'],['user'],['user'],['user']]);
       assert.ok(!/bad-key|disconnect|PARTIAL|cancel/.test(JSON.stringify(seen[3].messages.filter(m=>m.role!=='system'))));
+      assert.doesNotMatch(JSON.stringify(seen[3].messages),/历史轮缺少有效回复/);
+      for(const i of [1,2,3]){
+        const system=JSON.stringify(seen[i].messages.filter(m=>m.role==='system'));
+        assert.match(system,/上一轮失败或取消，不能假定操作已回滚；继续前请核实文件现状/);
+        assert.doesNotMatch(system,/上一轮缺少有效回复/);
+        assert.doesNotMatch(system,/bad-key|disconnect|PARTIAL/);
+      }
+      assert.equal((await run('continue')).status,'succeeded');
+      assert.doesNotMatch(JSON.stringify(seen[4].messages),/不能假定操作已回滚/);
     });
   }else if(mode==='isolation'){
     const other=randomUUID(), follow=randomUUID();
@@ -149,8 +242,13 @@ try{
       assert.deepEqual(messages.slice(0,4).map(m=>m.content[0].text),[marker,answer,second,answer],'重启后历史缺失');
       const old=await api('/'+pendingId);assert.ok(['failed','interrupted'].includes(old.status));assert.deepEqual(old.pending,[]);
       assert.equal((await other('/authorizations/'+approval,{decision:'approved'})).decided,false);
-      assert.equal(seen.length,3,'启动时重放');assert.equal((await run(third)).status,'succeeded');
-      const turns=seen[3].messages.filter(m=>m.role!=='system');assert.equal(turns.length,5);
+      assert.equal(seen.length,3,'启动时重放');
+      assert.equal((await run('independent','other')).status,'succeeded');
+      assert.doesNotMatch(JSON.stringify(seen[3].messages),/不能假定操作已回滚/);
+      assert.equal((await run(third)).status,'succeeded');
+      const turns=seen[4].messages.filter(m=>m.role!=='system');assert.equal(turns.length,5);
+      assert.match(JSON.stringify(seen[4].messages.filter(m=>m.role==='system')),/不能假定操作已回滚/);
+      assert.doesNotMatch(JSON.stringify(seen[4].messages),/pending-qa|never-write-qa|s03\.txt/);
       for(const [i,v] of [marker,answer,second,answer,third].entries())assert.ok(JSON.stringify(turns[i].content).includes(v),'模型历史缺失');
     });
     const fs=await import('node:fs');assert.ok(!fs.existsSync(join(root,'scratch','s03.txt')));
