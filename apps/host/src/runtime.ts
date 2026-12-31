@@ -579,6 +579,7 @@ export class VshRuntime extends Service {
         gatewayFailure = code;
       }),
       model: this.gateway.buildModel(connectionId),
+      validateRawArgs: (tool, raw) => this.dispatcher.validateRawArgs(tool, raw),
       toolDescriptors: () => this.dispatcher.descriptors(),
       // P055：覆盖类操作在 dispatcher 发布 authorization_required 【之前】预取批准版本快照：
       // 事件先出、快照后补的窗口里用户可能已经决定，预览与执行绑定都必须赶在事件前就绪。

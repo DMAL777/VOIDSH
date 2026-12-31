@@ -65,8 +65,6 @@ const OMITTED_READ_TEXT = "已省略…请按需重新读取";
 const SEARCH_LIST_RESULT_BUDGET_BYTES = 32 * 1024;
 const OMITTED_SEARCH_LIST_TEXT = "已省略…请按需重新搜索";
 const SEARCH_LIST_TOOLS: ReadonlySet<string> = new Set(["file.search", "file.list"]);
-// P069：内建 file 工具全集（与 FileTools 描述符一致）——beforeToolCall 只对这七个做原始参数校验。
-const FILE_TOOLS: ReadonlySet<string> = new Set(["file.read", "file.list", "file.search", "file.check", "file.write.new", "file.write.overwrite", "file.edit"]);
 
 function readResultBytes(message: AgentMessage): number {
   if (message.role !== "toolResult") return 0;
@@ -121,6 +119,7 @@ export interface EnginePorts {
   emit(event: VshEvent): void;
   /** 模型出口：由 model-gateway 注入，引擎不感知凭据与端点。 */
   streamFn: StreamFn;
+  validateRawArgs(tool: string, raw: Record<string, unknown>): string | undefined;
   model: Model<"openai-completions">;
   /** 工具清单来自宿主注册表，引擎只声明给模型，不实现工具。 */
   toolDescriptors(): ToolDescriptor[];
@@ -320,41 +319,8 @@ export class PiEngine {
         if (signal.aborted) return { block: true, reason: "运行已取消" };
         const callId = context.toolCall.id as CallId;
         const tool = context.toolCall.name;
-        // P068 第二层：审批预取之前按「原始」参数严校验关键字段——context.args 是 schema 校验/强转后的
-        // 产物（实测 null/42 会被转成字符串混进审批预览），toolCall.arguments 才是模型原始 JSON
-        // （JsonObject，不强转；arguments 非法 JSON 时为 {}，缺字段同样被拒）。固定文案不回显值；
-        // 显式空串是 string、照常放行。宿主 ToolDispatcher 入口另有同口径校验（第一层），此处只保证
-        // 非法参数进不了授权申请与审批预览，不改变权限策略与执行路径。
-        const rawArgs = context.toolCall.arguments as Record<string, unknown>;
-        // P069：七个内建 file 工具在审批预取前校验原始 path 是自有字符串——数字/布尔 path 会被
-        // schema 强转后混进审批与执行（实测 path:42 读成真实文件 '42'）。仅查这七个，其他工具不设限。
-        if (FILE_TOOLS.has(tool) && (!Object.hasOwn(rawArgs, "path") || typeof rawArgs.path !== "string")) {
-          return { block: true, reason: "path 必填且必须是字符串：缺失或非字符串一律拒绝" };
-        }
-        // P071：file.search 只挡「query 非自有字符串」——数字 query 会被 schema 强转成字符串混进
-        // 执行（实测 42 → '42' 照常命中）。字符串本身的诊断（空/NUL/孤立代理项/CR/LF 单行契约）
-        // 全归宿主 file.search 入口，这里不重复干预；位置仍在授权预取之前，权限顺序与单循环不变。
-        if (tool === "file.search" && (!Object.hasOwn(rawArgs, "query") || typeof rawArgs.query !== "string")) {
-          return { block: true, reason: "query 必填且必须是字符串：缺失或非字符串一律拒绝" };
-        }
-        // P073：file.read 可选 offset/limit 在原始 JSON 里给出时必须正安全整数——schema 会把
-        // '2'/true 强转后混进执行（实测读出正文）。缺省不挡；每字段只读一次；位置仍在授权预取前。
-        if (tool === "file.read") {
-          const rawOffset = rawArgs.offset;
-          if (rawOffset !== undefined && (typeof rawOffset !== "number" || !Number.isSafeInteger(rawOffset) || rawOffset < 1)) {
-            return { block: true, reason: "offset 必须是正安全整数行号（1 起始）" };
-          }
-          const rawLimit = rawArgs.limit;
-          if (rawLimit !== undefined && (typeof rawLimit !== "number" || !Number.isSafeInteger(rawLimit) || rawLimit < 1)) {
-            return { block: true, reason: "limit 必须是正安全整数行数" };
-          }
-        }
-        if ((tool === "file.write.new" || tool === "file.write.overwrite") && typeof rawArgs.content !== "string") {
-          return { block: true, reason: "content 必填且必须是字符串（显式空串合法）：缺失或非字符串一律拒绝" };
-        }
-        if (tool === "file.edit" && (typeof rawArgs.oldText !== "string" || typeof rawArgs.newText !== "string")) {
-          return { block: true, reason: "oldText/newText 必填且必须是字符串（newText 显式空串合法）：缺失或非字符串一律拒绝" };
-        }
+        const reason = this.ports.validateRawArgs(tool, context.toolCall.arguments);
+        if (reason) return { block: true, reason };
         const args = (context.args ?? {}) as Record<string, unknown>;
         // 策略事件（tool_requested / authorization_required / authorization_decided）由宿主的
         // ToolDispatcher 唯一发布，这里只做「要不要放行」的控制流，避免同一调用出现双份叙述。

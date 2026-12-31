@@ -34,6 +34,8 @@ export interface DispatchResult {
   denied?: Capability | VshErrorCode;
 }
 
+const FILE_TOOLS: ReadonlySet<string> = new Set(["file.read", "file.list", "file.search", "file.check", "file.write.new", "file.write.overwrite", "file.edit"]);
+
 export class ToolDispatcher {
   private readonly tools = new Map<string, RegisteredTool>();
 
@@ -79,6 +81,33 @@ export class ToolDispatcher {
       parameters,
       capability,
     }));
+  }
+
+  /** 审批前查模型原始参数，防止 schema 强转掩盖非法输入。 */
+  validateRawArgs(tool: string, rawArgs: Record<string, unknown>): string | undefined {
+    if (FILE_TOOLS.has(tool) && (!Object.hasOwn(rawArgs, "path") || typeof rawArgs.path !== "string")) {
+      return "path 必填且必须是字符串：缺失或非字符串一律拒绝";
+    }
+    if (tool === "file.search" && (!Object.hasOwn(rawArgs, "query") || typeof rawArgs.query !== "string")) {
+      return "query 必填且必须是字符串：缺失或非字符串一律拒绝";
+    }
+    if (tool === "file.read") {
+      const rawOffset = rawArgs.offset;
+      if (rawOffset !== undefined && (typeof rawOffset !== "number" || !Number.isSafeInteger(rawOffset) || rawOffset < 1)) {
+        return "offset 必须是正安全整数行号（1 起始）";
+      }
+      const rawLimit = rawArgs.limit;
+      if (rawLimit !== undefined && (typeof rawLimit !== "number" || !Number.isSafeInteger(rawLimit) || rawLimit < 1)) {
+        return "limit 必须是正安全整数行数";
+      }
+    }
+    if ((tool === "file.write.new" || tool === "file.write.overwrite") && typeof rawArgs.content !== "string") {
+      return "content 必填且必须是字符串（显式空串合法）：缺失或非字符串一律拒绝";
+    }
+    if (tool === "file.edit" && (typeof rawArgs.oldText !== "string" || typeof rawArgs.newText !== "string")) {
+      return "oldText/newText 必填且必须是字符串（newText 显式空串合法）：缺失或非字符串一律拒绝";
+    }
+    return undefined;
   }
 
   has(name: string): boolean {

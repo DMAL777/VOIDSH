@@ -141,6 +141,7 @@ async function startHarness(): Promise<Harness> {
         emit: (event: VshEvent) => runs.publish(runId, event),
         streamFn: countingStreamFn,
         model: gateway.buildModel("mock"),
+        validateRawArgs: (tool, raw) => dispatcher.validateRawArgs(tool, raw),
         toolDescriptors: () => {
           descriptorCalls += 1;
           return dispatcher.descriptors();
