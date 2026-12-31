@@ -38,7 +38,7 @@ interface HttpHost {
   stop(): Promise<void>;
 }
 
-async function startHttpHost(options: { modelId?: string } = {}): Promise<HttpHost> {
+async function startHttpHost(options: { modelId?: string; profiles?: boolean } = {}): Promise<HttpHost> {
   const server = createMockServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const mockPort = (server.address() as AddressInfo).port;
@@ -59,6 +59,9 @@ async function startHttpHost(options: { modelId?: string } = {}): Promise<HttpHo
   await ctx.plugin((nested) => {
     runtime = new VshRuntime(nested as never, {
       connection,
+      ...(options.profiles ? { plugins: { initial: 'default', catalog: {}, profiles: {
+        default: { plugins: [] }, chat: { plugins: [], tools: [] },
+      } } } : {}),
       fileRoots: [scratch],
       backupDir: path.join(scratch, ".vsh-backup"),
     });
@@ -2144,5 +2147,29 @@ test("1E：工作区选择只作用于新会话，移除保留会话目录，缺
     assert.deepEqual(page.posts.map(post => JSON.parse(post.body)), [
       {action:"create",path:w.path}, {action:"rename",id:w.id,title:"新版项目"}, {workspaceId:w.id}, {action:"delete",id:w.id},
     ]);
+  } finally { await h.stop(); }
+});
+
+test('Profile：右侧选择器切换宿主能力，失败回退，重载同步其他客户端', async () => {
+  const h = await startHttpHost({ profiles: true });
+  try {
+    await h.runtime.ready;
+    const ui = await loadPage(h, await h.loadPage(), new Map());
+    const select = ui.byId.get('profileSelect')!;
+    assert.equal(select.value, 'default');
+    select.value = 'chat';
+    select.dispatch('change');
+    await ui.settle(30);
+    assert.deepEqual(h.runtime.resourceSnapshot().tools, []);
+    assert.equal(select.value, 'chat');
+    select.value = 'unknown';
+    select.dispatch('change');
+    await ui.settle(30);
+    assert.equal(select.value, 'chat');
+    assert.equal(select.disabled, false);
+    await h.runtime.switchProfile('default');
+    ui.byId.get('reloadResources')!.dispatch('click');
+    await ui.settle(30);
+    assert.equal(select.value, 'default');
   } finally { await h.stop(); }
 });

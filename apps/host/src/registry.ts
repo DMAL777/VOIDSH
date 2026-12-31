@@ -1,3 +1,4 @@
+import type { Context } from "@deepseek-ai/cordis";
 import type { DatabaseSync } from "node:sqlite";
 import type { SessionRepository } from "@voidsh/core";
 import type { EnginePorts, PiEngine } from "@voidsh/engine-pi";
@@ -30,21 +31,73 @@ export interface ServiceFactories {
 }
 export type ServiceOverrides = Partial<ServiceFactories>;
 
-/** 按宿主实例封存工厂。只在装配时覆盖；工厂抛错不静默回退到默认实现。 */
-export class ServiceRegistry {
-  readonly #factories: Readonly<ServiceFactories>;
+/** Cordis 4.3 的 apply 在下一个微任务启动。把同步装配登记在子 Fiber 的
+ * effect 上，连尚未激活就被撤销的子作用域也可以清理。省略 ctx 兼容独立调用。 */
+export function mountBuiltin(ctx: Context | undefined, name: string, setup: () => () => void) {
+  const child = ctx?.plugin({ name: `voidsh-${name}`, apply: () => {} });
+  let cleanup: (() => void) | undefined;
+  const release = () => {
+    const fn = cleanup;
+    cleanup = undefined;
+    fn?.();
+  };
+  try {
+    if (child) child.effect(() => { cleanup = setup(); return release; });
+    else cleanup = setup();
+  } catch (error) {
+    void child?.dispose();
+    throw error;
+  }
+  let closing: Promise<void> | undefined;
+  return () => {
+    if (!closing) {
+      closing = Promise.resolve().then(async () => { await child?.dispose(); });
+      release();
+    }
+    return closing;
+  };
+}
 
-  constructor(defaults: ServiceFactories, overrides: ServiceOverrides = {}) {
+/** 一个工厂对应一个作用域。已取出的工厂句柄在卸载后也不能再构造服务。 */
+export class ServiceRegistry {
+  readonly #factories = new Map<keyof ServiceFactories, ServiceFactories[keyof ServiceFactories]>();
+  readonly #cleanup: Array<() => Promise<void>> = [];
+  #closing?: Promise<void>;
+
+  constructor(defaults: ServiceFactories, overrides: ServiceOverrides = {}, ctx?: Context) {
     const factories = { ...defaults, ...overrides };
-    for (const key of Object.keys(factories)) {
-      if (!Object.hasOwn(defaults, key) || typeof factories[key as keyof ServiceFactories] !== "function") {
+    const keys = Object.keys(factories) as Array<keyof ServiceFactories>;
+    for (const key of keys) {
+      if (!Object.hasOwn(defaults, key) || typeof factories[key] !== "function") {
         throw new TypeError(`invalid service factory: ${key}`);
       }
     }
-    this.#factories = Object.freeze(factories);
+    try {
+      for (const key of keys) {
+        this.#cleanup.push(mountBuiltin(ctx, key, () => {
+          const guarded = new Proxy(factories[key], {
+            apply: (target, receiver, args) => {
+              if (!this.#factories.has(key)) throw new Error(`inactive builtin: ${key}`);
+              return Reflect.apply(target, receiver, args);
+            },
+          });
+          this.#factories.set(key, guarded);
+          return () => { this.#factories.delete(key); };
+        }));
+      }
+    } catch (error) {
+      void this.dispose();
+      throw error;
+    }
   }
 
   get<K extends keyof ServiceFactories>(name: K): ServiceFactories[K] {
-    return this.#factories[name];
+    const factory = this.#factories.get(name);
+    if (!factory) throw new Error(`inactive builtin: ${name}`);
+    return factory as ServiceFactories[K];
+  }
+
+  dispose(): Promise<void> {
+    return this.#closing ??= Promise.all(this.#cleanup.splice(0).reverse().map(fn => fn())).then(() => {});
   }
 }

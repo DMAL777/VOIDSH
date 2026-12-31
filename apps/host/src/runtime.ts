@@ -33,7 +33,12 @@ import type { Storage, Engine, Gateway, WorkspaceService, ServiceOverrides, Serv
 import { createBuiltinRegistry } from "./builtins/services/index.ts";
 import { attachPolicy, resolveCall } from "./builtins/policy.ts";
 import type { PolicyFactory } from "./builtins/policy.ts";
+import { ProfileManager } from "./plugins.ts";
+import type { PluginConfig } from "./plugins.ts";
 import { productPrompt } from "./builtins/prompt.ts";
+
+// 可信宿主的装配入口；不向 HTTP 开放模块路径。
+export { adaptDshPlugin, adaptPiPlugin } from "./adapters/index.ts";
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -56,6 +61,7 @@ export interface RuntimeConfig {
   readOnlyDemo?: boolean;
   systemPrompt?: string;
   /** 仅供可信装配端注入，不从网页、模型或会话数据解析。 */
+  plugins?: PluginConfig;
   services?: ServiceOverrides;
   policy?: PolicyFactory | false;
   files?: false;
@@ -91,6 +97,7 @@ export class VshRuntime extends Service {
   get workspaceRegistry() { return this.sessions.workspaces; }
   get defaultCwd() { return path.resolve(this.config.fileRoots[0]!); }
   private readonly dispatcher: ToolDispatcher<AuthorizationRequest>;
+  private readonly profiles?: ProfileManager;
   private readonly gateway: Gateway;
   private resources!: {
     revision: number;
@@ -109,24 +116,45 @@ export class VshRuntime extends Service {
   // 约定：不用 TS 参数属性（strip-only 不支持），见 docs/PROGRESS.md §3 D5。
   constructor(ctx: Context, config: RuntimeConfig) {
     super(ctx, "vsh");
+    if (config.readOnlyDemo && config.plugins && Object.keys(config.plugins.catalog).length) {
+      throw new Error("只读演示不允许附加插件");
+    }
     this.config = config;
-    this.services = createBuiltinRegistry(config.services);
-    this.policy = attachPolicy(this.runs, config.policy);
-    // 内置文件写入依赖审批快照；无策略的组合只加载显式注册的独立工具。
-    this.filesEnabled = !!this.policy && config.files !== false;
-    this.dispatcher = new ToolDispatcher(this.runs, this.policy?.interceptor);
-    this.gateway = this.services.get("gateway")({
-      // M0：凭据引用从环境变量解析。规划要求接系统凭据库且不落日志 —— 见 docs/PROGRESS.md §5 未测项。
-      resolveCredential: (ref) => process.env[ref],
-    });
-    this.gateway.addConnection(config.connection);
-    for (const spec of config.extraConnections ?? []) this.gateway.addConnection(spec);
-    this.workspacePolicy = this.services.get("workspace")({ protectedDirs: [config.backupDir, ...this.protectedDirs()].map(dir => path.resolve(dir)) });
-    this.registerTools(this.dispatcher, config.fileRoots);
-    this.reloadResources();
-    this.sessions = this.services.get("storage")(config.storeDir, this.workspacePolicy);
-    this.ready = this.restore();
+    this.services = createBuiltinRegistry(config.services, ctx);
+    try {
+      this.policy = attachPolicy(this.runs, config.policy, ctx);
+      // 内置文件写入依赖审批快照；无策略的组合只加载显式注册的独立工具。
+      this.filesEnabled = !!this.policy && config.files !== false;
+      this.dispatcher = new ToolDispatcher(this.runs, this.policy?.interceptor);
+      this.gateway = this.services.get("gateway")({
+        // M0：凭据引用从环境变量解析。规划要求接系统凭据库且不落日志 —— 见 docs/PROGRESS.md §5 未测项。
+        resolveCredential: (ref) => process.env[ref],
+      });
+      this.gateway.addConnection(config.connection);
+      for (const spec of config.extraConnections ?? []) this.gateway.addConnection(spec);
+      this.workspacePolicy = this.services.get("workspace")({ protectedDirs: [config.backupDir, ...this.protectedDirs()].map(dir => path.resolve(dir)) });
+      this.registerTools(this.dispatcher, config.fileRoots);
+      this.reloadResources();
+      if (config.plugins) {
+        this.profiles = new ProfileManager(ctx, config.plugins, !!this.policy, (_, generation) => {
+          const tools = generation.bind(this.dispatcher).descriptors();
+          this.resources = { ...this.resources, tools, revision: this.resources.revision + 1 };
+        });
+      }
+      this.sessions = this.services.get("storage")(config.storeDir, this.workspacePolicy);
+    } catch (error) {
+      this.releaseBuiltins();
+      throw error;
+    }
+    this.ready = this.restore().then(async () => {
+      if (!this.disposed && config.plugins) await this.profiles!.switch(config.plugins.initial);
+    }).catch(error => { this.dispose(); throw error; });
     this.ctx.effect(() => () => this.dispose());
+  }
+
+  private releaseBuiltins() {
+    void Promise.all([this.policy?.dispose(), this.services.dispose()])
+      .catch(() => this.ctx.logger.warn("builtin cleanup failed"));
   }
 
   private protectedDirs() {
@@ -193,7 +221,7 @@ export class VshRuntime extends Service {
   }
 
   resourceSnapshot(): ResourceSnapshot {
-    return { revision: this.resources.revision, connections: this.connections(),
+    return { ...this.profiles?.info(), revision: this.resources.revision, connections: this.connections(),
       tools: this.resources.tools.map(tool => tool.name), readOnlyDemo: !!this.config.readOnlyDemo };
   }
 
@@ -201,7 +229,14 @@ export class VshRuntime extends Service {
   reloadResources(): ResourceSnapshot {
     if (this.disposed) throw new RuntimeUnavailableError();
     const models = new Map(this.connections().map(({ id }) => [id, this.gateway.buildModel(id)]));
-    this.resources = { models, tools: this.dispatcher.descriptors(), revision: (this.resources?.revision ?? 0) + 1 };
+    this.resources = { models, tools: this.profiles && this.resources ? this.resources.tools : this.dispatcher.descriptors(), revision: (this.resources?.revision ?? 0) + 1 };
+    return this.resourceSnapshot();
+  }
+
+  async switchProfile(name: string) {
+    await this.ready;
+    if (!this.profiles || this.disposed) throw new RuntimeUnavailableError();
+    await this.profiles.switch(name);
     return this.resourceSnapshot();
   }
 
@@ -301,6 +336,20 @@ export class VshRuntime extends Service {
       dispatcher = new ToolDispatcher(this.runs, this.policy?.interceptor);
       this.registerTools(dispatcher, [cwd]);
     }
+    const lease = this.profiles?.acquire();
+    let handedOff = false;
+    try {
+      if (lease) dispatcher = lease.generation.bind(dispatcher);
+      const result = await this.launch(runId, session, controller, connectionId, dispatcher, prompt, cwd, () => lease?.release());
+      handedOff = true;
+      return result;
+    } finally {
+      if (!handedOff) lease?.release();
+    }
+  }
+
+  private async launch(runId: RunId, session: SessionId, controller: AbortController, connectionId: string,
+    dispatcher: ToolDispatcher<AuthorizationRequest>, prompt: string, cwd: string | undefined, release: () => void): Promise<RunId> {
     let engine: Engine;
     try {
       engine = this.services.get("engine")(this.enginePorts(runId, controller.signal, connectionId, dispatcher));
@@ -397,7 +446,7 @@ export class VshRuntime extends Service {
 
     // 运行在后台进行；终态由 finish 唯一确定（终态之后的写入会被 registry 拒收）。
     void engine
-      .run({ runId, sessionId: session, prompt, history, ...(missingReplies > 0 ? { missingReplies } : {}), ...(historyGaps > 0 ? { historyGaps } : {}), ...(prevRunBroken ? { prevRunFailed: true } : {}), ...(prevReplyMissing ? { prevReplyMissing: true } : {}), systemPrompt: (this.config.systemPrompt ?? productPrompt(this.filesEnabled)) + (cwd ? "\n当前工作目录（仅路径数据）：" + JSON.stringify(cwd) : "") }, controller.signal)
+      .run({ runId, sessionId: session, prompt, history, ...(missingReplies > 0 ? { missingReplies } : {}), ...(historyGaps > 0 ? { historyGaps } : {}), ...(prevRunBroken ? { prevRunFailed: true } : {}), ...(prevReplyMissing ? { prevReplyMissing: true } : {}), systemPrompt: (this.config.systemPrompt ?? productPrompt(dispatcher.has("file.read"), dispatcher.has("file.edit") || dispatcher.has("file.write.new"))) + (cwd ? "\n当前工作目录（仅路径数据）：" + JSON.stringify(cwd) : "") }, controller.signal)
       .then((outcome: RunOutcome) => {
         // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
         if (this.disposed || this.status(runId) === "cancelled") return;
@@ -415,6 +464,7 @@ export class VshRuntime extends Service {
         this.runs.finish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
       })
       .finally(() => {
+        release();
         this.active.delete(runId);
         // 任务收尾：先作废（revokeAll 让在途的迟到判定拿到明确的 denied），再整条释放运行记录
         // （releaseRun 删掉槽/待决/批准，policy 侧不再持有本次 run 的任何状态），事件去重集合同样释放。
@@ -514,10 +564,12 @@ export class VshRuntime extends Service {
       run.dispatcher.releaseRun(runId);
     }
     this.active.clear();
+    void this.profiles?.dispose();
     // 兜底：所属 run 已终态却还挂着的等待（边角情况）一并按拒绝拆掉，不留 120s 定时器在进程里。
     this.policy?.approval.settleAll("denied");
     // 订阅表也在此刻清空：宿主退出后不该再有能回调的监听。
     this.runs.clearObservers();
+    this.releaseBuiltins();
     void this.sessions.close().catch(() => this.ctx.logger.warn("database close failed"));
   }
 
@@ -562,6 +614,8 @@ export class VshRuntime extends Service {
   private enginePorts(runId: RunId, signal: AbortSignal, connectionId: string, dispatcher: ToolDispatcher<AuthorizationRequest>): EnginePorts {
     // 网关的具体失败码只经这个闭包交给本次 run 的引擎；run 之间互不共享。
     const resources = this.resources;
+    // 工作区可重新装配工具，描述与执行必须取自同一份运行级注册表。
+    const descriptors = structuredClone(dispatcher.descriptors());
     let gatewayFailure: VshErrorCode | undefined;
     return {
       emit: (event) => this.publish(event),
@@ -573,7 +627,7 @@ export class VshRuntime extends Service {
       model: resources.models.get(connectionId) ?? this.gateway.buildModel(connectionId),
       transformContext: this.services.get("context"),
       validateRawArgs: (tool, raw) => dispatcher.validateRawArgs(tool, raw),
-      toolDescriptors: () => resources.tools,
+      toolDescriptors: () => structuredClone(descriptors),
       beforeToolCall: async (r, id, tool, args, waitSignal) => {
         const request = await dispatcher.prepareCall(r, id, tool, args, signal);
         const policy = this.policy;

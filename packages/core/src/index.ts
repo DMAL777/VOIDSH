@@ -2,5 +2,5 @@
 export { ReversibleRegistry } from "./registrations.ts";
 export { RunRegistry } from "./run-registry.ts";
 export { ToolDispatcher } from "./tools.ts";
-export type { DispatchResult, ToolInterceptor, ToolInvocation, RegisteredTool, TargetResolver, ToolExecutor } from "./tools.ts";
+export type { ToolExecutionContext, DispatchResult, ToolInterceptor, ToolInvocation, RegisteredTool, TargetResolver, ToolExecutor } from "./tools.ts";
 export type { SessionRepository, RunJournalEntry } from "./session-repository.ts";

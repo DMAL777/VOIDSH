@@ -1,3 +1,4 @@
+import type { Context } from "@deepseek-ai/cordis";
 import { PiEngine } from "@voidsh/engine-pi";
 import { ModelGateway } from "@voidsh/model-gateway";
 import { FilePolicy } from "@voidsh/policy";
@@ -26,6 +27,6 @@ const defaults: ServiceFactories = {
   files: (config, onChange) => new FileTools(config, onChange),
 };
 
-export function createBuiltinRegistry(overrides: ServiceOverrides = {}): ServiceRegistry {
-  return new ServiceRegistry(defaults, overrides);
+export function createBuiltinRegistry(overrides: ServiceOverrides = {}, ctx?: Context): ServiceRegistry {
+  return new ServiceRegistry(defaults, overrides, ctx);
 }

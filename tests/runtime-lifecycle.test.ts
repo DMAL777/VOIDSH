@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import type { ModelConnectionSpec, SequencedEvent } from "@voidsh/contracts";
-import { VshRuntime } from "../apps/host/src/runtime.ts";
+import { VshRuntime, adaptDshPlugin, adaptPiPlugin } from "../apps/host/src/runtime.ts";
 import { createMockServer } from "../tools/mock-model-server.mjs";
 
 // cordis 只装在 apps/host 下，测试目录解析不到；按主审给的办法用 createRequire 从宿主包解析。
@@ -532,5 +532,166 @@ test("服务替换仅影响本实例，禁用文件工具不影响对话", async
     const id = await h.runtime.startRun("合成对话", "no-files");
     assert.equal(await waitTerminal(h.runtime, id), "succeeded");
     assert.equal(transformed, true);
+  } finally { await h.stop(); }
+});
+
+
+test("Profile：候选失败不污染、动态覆盖可撤销、旧运行保留原工具直到终态", async () => {
+  const closed: string[] = [];
+  let resume!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const observed: string[] = [];
+  let api!: import("../apps/host/src/plugins.ts").PluginAPI;
+  const make = (value: string) => ({ name: "echo", description: value, parameters: { type: "object" },
+    capability: "file.read" as const, async execute() { return { ok: true, content: value }; } });
+  const h = await startHost({ files: false, plugins: {
+    initial: "a", profiles: { a: { plugins: ["echo"] }, bad: { plugins: ["broken"] },
+      chat: { plugins: [], tools: [] }, absent: { plugins: ["missing"] } },
+    catalog: {
+      echo(p) { api = p; p.tool(make("base")); p.onDispose(() => { closed.push("a"); }); },
+      async broken(p) { p.onDispose(() => { closed.push("broken"); }); p.tool(make("bad")); throw new Error("boom"); },
+    },
+  }, services: { engine: ports => ({ abort: resume, async run(input, signal) {
+    await gate;
+    observed.push(ports.toolDescriptors()[0]?.description ?? "empty");
+    const out = await ports.runTool(input.runId, "one", "echo", {}, signal);
+    observed.push(out.ok ? out.content : "blocked");
+    return { status: "succeeded", text: "done" };
+  } }) } });
+  try {
+    const r = h.runtime;
+    await r.ready;
+    const before = r.resourceSnapshot();
+    await assert.rejects(r.switchProfile("bad"));
+    await assert.rejects(r.switchProfile("absent"));
+    assert.deepEqual(r.resourceSnapshot(), before);
+    assert.deepEqual(closed, ["broken"]);
+    const undo = api.tool(make("override"));
+    const id = await r.startRun("one", "pinned");
+    undo(); undo();
+    assert.equal(r.resourceSnapshot().revision, before.revision + 2);
+    const second = await r.startRun("two", "restored");
+    await r.switchProfile("chat");
+    assert.throws(() => api.tool(make("late")));
+    assert.deepEqual(r.reloadResources().tools, []);
+    assert.deepEqual(closed, ["broken"]);
+    resume();
+    await Promise.all([waitTerminal(r, id), waitTerminal(r, second)]);
+    assert.deepEqual(observed.sort(), ["base", "base", "override", "override"]);
+    assert.deepEqual(closed, ["broken", "a"]);
+    observed.length = 0;
+    await waitTerminal(r, await r.startRun("three", "pinned"));
+    assert.deepEqual(observed, ["empty", "blocked"]);
+    await Promise.all([r.switchProfile("a"), r.switchProfile("chat")]);
+    assert.equal(r.resourceSnapshot().profile, "chat");
+  } finally { resume(); await h.stop(); }
+});
+
+
+test("DSH/Pi 适配器：显式名单、逐调用审批、文本投影和卸载", async () => {
+  const def = { description: "合成文本", parameters: { type: "object" } };
+  const calls: string[] = [];
+  const results: string[] = [];
+  let disposed = false;
+  const dsh = adaptDshPlugin({ inject: ["tools"], apply(ctx, config) {
+    ctx.effect(() => () => { disposed = true; });
+    ctx.tools.register({ ...def, name: "render_text",
+      async execute(args, exec) { calls.push(exec.callId); return config.prefix + String(args.value); },
+      output: { schema: { type: "string" }, render: (_, value) => [{ type: "text", text: String(value) }] },
+    });
+  } }, ["render_text"]);
+  const pi = adaptPiPlugin({ default(pi) {
+    pi.registerTool({ ...def, name: "echo_text", async execute(id, args) {
+      calls.push(id); return { content: [{ type: "text", text: String(args.value) }] };
+    } });
+  } }, ["echo_text"]);
+  const h = await startHost({ files: false, plugins: { catalog: { dsh, pi }, initial: "mixed",
+    profiles: { mixed: { plugins: [{ id: "dsh", config: { prefix: "d:" } }, "pi"] }, empty: { plugins: [] } },
+  }, services: { engine: ports => ({ abort() {}, async run({ runId }, signal) {
+    for (const { name } of ports.toolDescriptors()) {
+      const args = { value: "ok" };
+      const blocked = await ports.beforeToolCall(runId, name, name, args, signal);
+      if (!blocked) results.push((await ports.runTool(runId, name, name, args, signal)).content);
+    }
+    return { status: "succeeded", text: "done" };
+  } }) } });
+  try {
+    const r = h.runtime;
+    assert.equal((await settleAuthorizations(r, await r.startRun("拒绝"), "denied")).length, 2);
+    assert.equal(calls.length, 0);
+    assert.equal((await settleAuthorizations(r, await r.startRun("允许"), "approved")).length, 2);
+    assert.deepEqual(calls, ["render_text", "echo_text"]);
+    assert.deepEqual(results, ["d:ok", "ok"]);
+    await r.switchProfile("empty");
+    assert.equal(disposed, true);
+    assert.deepEqual(r.resourceSnapshot().tools, []);
+  } finally { await h.stop(); }
+});
+
+test('Profile：初始化挂起时关闭宿主会主动撤销候选作用域', { timeout: 4000 }, async () => {
+  function latch() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const entered = latch();
+  const released = latch();
+  let count = 0;
+  const h = await startHost({ plugins: { initial: 'base', profiles: {
+    base: { plugins: [] }, next: { plugins: ['slow'] },
+  }, catalog: { async slow(api) {
+    api.onDispose(() => { count++; released.resolve(); });
+    entered.resolve();
+    await released.promise;
+  } } } });
+  try {
+    const change = assert.rejects(h.runtime.switchProfile('next'), /closed/);
+    await entered.promise;
+    h.runtime.dispose();
+    await change;
+    assert.equal(count, 1);
+    assert.equal(h.runtime.resourceSnapshot().profile, 'base');
+  } finally { released.resolve(); await h.stop(); }
+});
+
+test('Profile：无审批策略时拒绝两类适配器，未列名和保留工具不可加载', async () => {
+  const pi = adaptPiPlugin([], []);
+  const dsh = adaptDshPlugin({ apply() {} }, []);
+  const tool = { description: '测试', parameters: { type: 'object' }, async execute() { return { content: [] }; } };
+  const reserved = adaptPiPlugin([{ ...tool, name: 'file.read' }], ['file.read']);
+  const unknown = adaptPiPlugin([{ ...tool, name: 'other' }], []);
+  for (const policy of [false, undefined] as const) {
+    const h = await startHost({ ...(policy === false ? { policy } : {}), plugins: { initial: 'base', catalog: { pi, dsh, reserved, unknown }, profiles: {
+      base: { plugins: [] }, pi: { plugins: ['pi'] }, dsh: { plugins: ['dsh'] },
+      reserved: { plugins: ['reserved'] }, unknown: { plugins: ['unknown'] },
+    } } });
+    try {
+      await h.runtime.ready;
+      const before = h.runtime.resourceSnapshot();
+      for (const id of policy === false ? ['pi', 'dsh'] : ['reserved', 'unknown']) {
+        await assert.rejects(h.runtime.switchProfile(id), policy === false ? /requires policy/ : /reserved|unsupported/);
+        assert.deepEqual(h.runtime.resourceSnapshot(), before);
+      }
+    } finally { await h.stop(); }
+  }
+});
+
+test('Profile：纯对话和只读提示与实际工具一致，描述副本不可反写', async () => {
+  const seen: [string[], string][] = [];
+  const h = await startHost({ plugins: { initial: 'read', catalog: {}, profiles: {
+    read: { plugins: [], tools: ['file.read'] }, chat: { plugins: [], tools: [] },
+  } }, services: { engine: ports => ({ abort() {}, async run(input) {
+    ports.toolDescriptors().splice(0);
+    seen.push([ports.toolDescriptors().map(d => d.name), input.systemPrompt ?? '']);
+    return { status: 'succeeded', text: 'done' };
+  } }) } });
+  try {
+    for (const id of ['read', 'chat']) {
+      await h.runtime.switchProfile(id);
+      await waitTerminal(h.runtime, await h.runtime.startRun(id));
+    }
+    assert.deepEqual(seen.map(s => s[0]), [['file.read'], []]);
+    assert.match(seen[0]![1], /仅可读取/);
+    assert.doesNotMatch(seen[1]![1], /文件|写入/);
   } finally { await h.stop(); }
 });

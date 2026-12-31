@@ -93,6 +93,13 @@ export class HostHttp {
       } catch { return invalid(); }
       return json(200, { workspaces: await this.workspaceList(), ...(workspaceId ? { workspaceId } : {}) } satisfies HttpResponses["workspaces"]);
     }
+    if (url.pathname === "/api/profiles/switch" && req.method === "POST") {
+      if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      const { name } = await readJson(req);
+      if (typeof name !== "string") return json(400, { error: "VSH_E_PROFILE_INVALID" });
+      try { return json(200, await this.runtime.switchProfile(name)); }
+      catch { return json(400, { error: "VSH_E_PROFILE_INVALID" }); }
+    }
     if (url.pathname === "/api/resources/reload" && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       return json(200, this.runtime.reloadResources());

@@ -83,10 +83,36 @@ themeToggleBtn?.addEventListener("click", () => {
   applyTheme();
 });
 
+const profileSelect = document.getElementById("profileSelect");
+let currentProfile;
+function showProfile(snapshot) {
+  if (!profileSelect || !snapshot?.profiles?.length) return;
+  currentProfile = snapshot.profile;
+  profileSelect.replaceChildren(...snapshot.profiles.map(id => {
+    const option = document.createElement("option");
+    option.value = id;
+    option.textContent = new Map([["default", "默认"], ["read", "仅读取"], ["chat", "纯对话"]]).get(id) ?? id;
+    return option;
+  }));
+  profileSelect.value = currentProfile;
+  document.getElementById("profileLabel").hidden = false;
+}
+profileSelect?.addEventListener("change", async () => {
+  profileSelect.disabled = true;
+  try {
+    const result = await api("/api/profiles/switch", { method: "POST", body: JSON.stringify({ name: profileSelect.value }) });
+    showProfile(result);
+    statusLine.textContent = `新任务可用工具：${result.tools.length} 个，在途任务不变`;
+  } catch {
+    profileSelect.value = currentProfile;
+    statusLine.textContent = "未确认能力切换，请重载资源核对";
+  } finally { profileSelect.disabled = false; }
+});
+
 // 受控资源重载：右面板一键让宿主重读模型资源，结果如实回报。
 reloadBtn?.addEventListener("click", async () => {
   try {
-    await api("/api/resources/reload", { method: "POST", body: "{}" });
+    showProfile(await api("/api/resources/reload", { method: "POST", body: "{}" }));
     statusLine.textContent = "模型资源已重载";
   } catch (error) {
     statusLine.textContent = `资源重载失败：${describeError(error)}`;
@@ -991,6 +1017,7 @@ async function boot() {
     body = await api("/api/bootstrap");
     if (!body?.token || !body.initialSessionId) throw new Error("初始化失败");
     token = body.token;
+    showProfile(body);
     if (body.readOnlyDemo) showReadOnlyDemo();
     session = body.initialSessionId;
     defaultCwd = body.defaultCwd ?? "";

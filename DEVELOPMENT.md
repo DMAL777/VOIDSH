@@ -7,7 +7,14 @@
 - Core 只依赖 contracts。保留运行状态、事件顺序、工具注册与调度、通用拦截器和会话仓储契约。审批记录、规则、凭证和等待不属于内核；Pi 只接收调用前钩子的阻塞结果。依赖检查禁止 Core 重新引入 policy。
 - [宿主装配](apps/host/src/runtime.ts)默认启用[审批插件](apps/host/src/builtins/policy.ts)，策略实现仍复用独立的 @voidsh/policy 包。可信创建者可传 `policy: false`，只运行显式注册的工具，同时停用依赖审批快照的内置文件工具。策略启动失败不得回落到无策略。无网页或模型开关，路径保护不随审批停用。
 - [内置服务](apps/host/src/builtins/services/index.ts)按实例提供 Pi、模型网关、上下文、文件工具、工作区和 SQLite 工厂，`services` 可替换，`files: false` 可单独关闭文件工具。默认 SQLite 与工作区共享事务，改存储模型时需配套替换。默认提示词和[审批面板](apps/web/public/builtin-policy.js)在产品侧。
-- 宿主保留生命周期、HTTP 鉴权、会话协调和兼容审批接口。现为启动时静态装配，禁用不等于从产物删除；不支持独立热卸载、第三方隔离或自动加载外部包。
+- 宿主负责生命周期、HTTP 鉴权、会话协调和审批接线。六项内置工厂与审批策略各有 Cordis 子作用域，随宿主释放，已取出的工厂和拦截器随之失效。运行中切换只覆盖工具插件及工具名单，替换存储、网关等服务仍须重建宿主。
+
+## 工具插件与能力切换
+
+1. [注册栈](packages/core/src/registrations.ts)按名称保留覆盖顺序，每次注册返回独立、幂等的撤销函数。宿主在[插件作用域](apps/host/src/plugins.ts)中提供 `tool`、`onDispose`、`ctx` 和配置。插件可动态增删工具，`file.*` 留给内置实现。每轮固定工具描述和调用实现，撤销后仅影响新任务。旧配置最后一个运行结束后按逆序清理。
+2. 可信装配端通过 `RuntimeConfig.plugins` 提供 `catalog`、`profiles` 和 `initial`。配置的 `plugins` 按顺序列出 ID 或 `{ id, config }`，`tools` 省略时不额外过滤，空数组关闭工具。切换串行执行，候选加载失败时回收候选作用域，保留原能力和版本。插件自行产生的外部副作用无法自动回滚。
+3. 启动时用 `VSH_PROFILE` 选择 `default`（默认）、`read`（仅 `file.read`）或 `chat`（纯对话）。右侧面板通过鉴权接口 `POST /api/profiles/switch` 提交 `{ name }`。切换影响本宿主所有会话的新任务，其他页面可点重载资源同步显示，重启按环境变量重新选择。网页不能传入模块路径、实现或权限。
+4. [适配器](apps/host/src/adapters/index.ts)只接入可信预加载模块，须显式列出工具名并启用审批。DSH 支持 `apply`、`ctx.tools.register`、`ctx.effect` 及文本渲染，Pi 支持 `registerTool` 和工具数组。默认策略对 `plugin.invoke` 按次审批。插件和宿主同进程，加载代码本身不受工具审批保护。未提供第三方沙箱、包安装、HMR 或完整上游插件 API。
 
 ## 四个阶段
 

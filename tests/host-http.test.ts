@@ -54,6 +54,7 @@ interface HttpHost {
  */
 async function startHttpHost(
   options: {
+    profiles?: boolean;
     configPortOffset?: number;
     configPort?: number;
     configHost?: string;
@@ -83,6 +84,9 @@ async function startHttpHost(
   await ctx.plugin((nested) => {
     runtime = new VshRuntime(nested as never, {
       connection,
+      ...(options.profiles ? { plugins: { initial: "default", catalog: {}, profiles: {
+        default: { plugins: [] }, chat: { plugins: [], tools: [] },
+      } } } : {}),
       fileRoots: [scratch],
       backupDir: path.join(scratch, ".vsh-backup"),
     });
@@ -1056,6 +1060,22 @@ test("1B：静态配置、创建与资源重载遵守同源和双提交边界", 
     assert.equal((await h.call("/api/sessions/missing/snapshot", { cookie })).status, 404);
     assert.deepEqual(JSON.parse((await h.call(`/api/sessions/${session.id}/snapshot`, { cookie })).body),
       { session, messages: [], runs: [], approvals: [], previews: {} });
+  } finally { await h.stop(); }
+});
+
+test("能力切换：双令牌、预登记名称和服务端过滤", async () => {
+  const h = await startHttpHost({ profiles: true });
+  try {
+    await h.runtime.ready;
+    const { cookie, token } = await h.loadPage();
+    const route = "/api/profiles/switch";
+    const write = { method: "POST", cookie, body: JSON.stringify({ name: "chat", tools: ["file.read"] }) };
+    assert.equal((await h.call(route, write)).status, 401);
+    assert.equal((await h.call(route, { ...write, header: token, body: '{"name":"__proto__"}' })).status, 400);
+    const res = await h.call(route, { ...write, header: token });
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body).tools, []);
+    assert.equal(JSON.parse((await h.call("/api/bootstrap", { cookie })).body).profile, "chat");
   } finally { await h.stop(); }
 });
 

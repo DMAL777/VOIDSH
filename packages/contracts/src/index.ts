@@ -66,6 +66,7 @@ export type VshErrorCode =
   | "VSH_E_FS_OUT_OF_ROOTS"
   | "VSH_E_FS_EXISTS"
   | "VSH_E_FS_VERSION_CONFLICT"
+  | "VSH_E_PROFILE_INVALID"
   | "VSH_E_WORKSPACE_INVALID"
   | "VSH_E_SESSION_NOT_FOUND"
   | "VSH_E_RUN_NOT_FOUND"
@@ -104,7 +105,7 @@ export interface ChatMessage {
 }
 
 /** 能力名。扩展与工具只能引用能力，不能自行声明权限。 */
-export type Capability = "file.read" | "file.write.new" | "file.write.overwrite" | "net.model";
+export type Capability = "plugin.invoke" | "file.read" | "file.write.new" | "file.write.overwrite" | "net.model";
 
 export interface AuthorizationRequest {
   id: RequestId;
@@ -176,6 +177,8 @@ export interface EgressRecord {
 
 export type ConnectionSummary = Pick<ModelConnectionSpec, "id" | "baseUrl" | "modelId" | "credentialRef">;
 export interface ResourceSnapshot {
+  profile?: string;
+  profiles?: string[];
   connections: ConnectionSummary[];
   tools: string[];
   revision: number;

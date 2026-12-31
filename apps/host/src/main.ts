@@ -147,6 +147,15 @@ await ctx.plugin((nested: Context) => {
     connection,
     extraConnections: demoReadonly ? [] : scenarios,
     readOnlyDemo: demoReadonly,
+    plugins: {
+      initial: process.env.VSH_PROFILE || "default",
+      catalog: {},
+      profiles: {
+        default: { plugins: [] },
+        read: { plugins: [], tools: ["file.read"] },
+        chat: { plugins: [], tools: [] },
+      },
+    },
     fileRoots: [scratch],
     backupDir,
     // S03（task-30）：本地会话存储在显式工作根下、工具 fileRoots（scratch）之外。
