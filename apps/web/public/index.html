@@ -3,48 +3,84 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>VoidSH 本机界面（M0 原型）</title>
+<title>VoidSH 本机界面</title>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-<header>
-  <div class="brand">VoidSH <span class="tag">M0 原型</span></div>
-  <div class="conn" id="conn">连接信息加载中…</div>
-</header>
+<div class="app" id="app">
 
-<main>
-  <section class="thread" id="thread" aria-live="polite" aria-label="对话与工具流">
-    <p class="hint">输入任务后回车发送。需要写入文件的动作会先弹出授权请求，参数被改动会重新申请。</p>
-  </section>
+  <div class="backdrop" id="backdrop" hidden></div>
 
-  <section class="authorizations" id="authorizations" hidden>
-    <h2>待授权</h2>
-    <div id="authList"></div>
-  </section>
-</main>
-
-<footer>
-  <div class="composer">
-    <textarea id="input" rows="3" placeholder="例：把一句话写进 notes/mock.txt" autocomplete="off"></textarea>
-    <div class="conn-row">
-      <label for="connSelect">模型连接</label>
-      <select id="connSelect"></select>
-      <span class="hint">拒绝后想改主意？请重新发送修改要求，在新申请上点「批准」。</span>
-    </div>
-    <div class="buttons">
-      <button id="send" type="button">发送</button>
-      <button id="stop" type="button" disabled>停止</button>
-      <button id="newSession" type="button">新会话</button>
-      <div id="sessions" aria-label="会话列表"></div>
+  <div class="sidebar" id="sidebar">
+    <div class="sidebar-inner">
+      <div class="sidebar-head">
+        <span class="brand">VoidSH</span>
+        <button id="newSession" type="button" title="新建会话">＋ 新会话</button>
+      </div>
+      <div class="sidebar-search">
+        <input id="sessionSearch" type="search" placeholder="搜索会话…" autocomplete="off">
+      </div>
+      <div id="sessions" class="session-list" aria-label="会话列表"></div>
     </div>
   </div>
-  <div class="status" id="status">空闲</div>
-  <details class="audit">
-    <summary>出口审计（模型节点的每次请求）</summary>
-    <pre id="egress">（点我刷新）</pre>
-  </details>
-</footer>
 
+  <div class="main">
+    <header class="topbar">
+      <button id="sidebarToggle" class="icon-btn" type="button" title="收起/展开会话栏" aria-label="收起或展开会话栏">
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 3.5h12M2 8h12M2 12.5h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>
+      </button>
+      <div class="conn" id="conn">连接信息加载中…</div>
+      <div class="topbar-spacer"></div>
+      <button id="themeToggle" class="icon-btn" type="button" title="切换深浅色" aria-label="切换深浅色主题">
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="3.5" fill="currentColor"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M13 3l-1.4 1.4M4.4 11.6L3 13" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/></svg>
+      </button>
+      <button id="rightToggle" class="icon-btn" type="button" title="收起/展开右面板" aria-label="收起或展开右面板">
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M10.5 2.5v11" stroke="currentColor" stroke-width="1.3"/></svg>
+        <span id="pendingBadge" class="badge" hidden></span>
+      </button>
+    </header>
+
+    <section class="thread" id="thread" aria-live="polite" aria-label="对话与工具流">
+      <p class="hint">输入任务后回车发送。需要写入文件的动作会先弹出授权请求，参数被改动会重新申请。</p>
+    </section>
+
+    <footer class="composer">
+      <textarea id="input" rows="3" placeholder="例：把一句话写进 notes/mock.txt" autocomplete="off"></textarea>
+      <div class="conn-row">
+        <label for="connSelect">模型连接</label>
+        <select id="connSelect"></select>
+        <span class="hint">拒绝后想改主意？请重新发送修改要求，在新申请上点「批准」。</span>
+        <div class="buttons">
+          <button id="send" class="primary" type="button">发送</button>
+          <button id="stop" type="button" disabled>停止</button>
+        </div>
+      </div>
+    </footer>
+
+    <div class="status" id="status">空闲</div>
+  </div>
+
+  <div class="right-panel" id="rightPanel">
+    <div class="right-panel-head">
+      <span class="panel-title">审批与活动</span>
+      <button id="reloadResources" type="button" title="让宿主重新加载模型资源">重载资源</button>
+      <button id="rightClose" class="icon-btn" type="button" title="收起右面板" aria-label="收起右面板">
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+
+    <section class="authorizations" id="authorizations" hidden>
+      <h2>待授权</h2>
+      <div id="authList"></div>
+    </section>
+
+    <details class="audit" open>
+      <summary>出口审计（模型节点的每次请求）</summary>
+      <pre id="egress">（点我刷新）</pre>
+    </details>
+  </div>
+
+</div>
 <script src="/app.js"></script>
 </body>
 </html>

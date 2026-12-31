@@ -285,11 +285,11 @@ interface Doc {
 }
 
 /** 按 index.html 里真实存在的 id 建 DOM，避免测试自己造一套页面结构。 */
-function buildDocument(token: string): Doc {
+function buildDocument(): Doc {
   const html = readFileSync(path.join(rootDir, "apps", "web", "public", "index.html"), "utf8");
   const byId = new Map<string, Node3>();
   const root = makeNode("body");
-  for (const match of html.matchAll(/<(button|textarea|select|div|span|pre|details|section|p)\b[^>]*id="([^"]+)"/g)) {
+  for (const match of html.matchAll(/<(button|input|textarea|select|div|span|pre|details|section|p)\b[^>]*id="([^"]+)"/g)) {
     const node = makeNode(match[1]!);
     const id = match[2]!;
     node.attrs.set("id", id);
@@ -316,12 +316,6 @@ function buildDocument(token: string): Doc {
       return byId.get(id);
     },
     querySelector(selector: string): Node3 | undefined {
-      if (selector.startsWith("meta[")) {
-        const meta = makeNode("meta");
-        meta.attrs.set("name", "vsh-token");
-        meta.attrs.set("content", token);
-        return meta;
-      }
       return root.querySelector(selector);
     },
   };
@@ -457,7 +451,7 @@ async function loadPage(
   storage: Map<string, string> = new Map(),
   controls: PageControls = {},
 ): Promise<Page> {
-  const { document, byId } = buildDocument(session.token);
+  const { document, byId } = buildDocument();
   const sources: FakeSource[] = [];
   const posts: { path: string; body: string; status: number; response: string }[] = [];
   const attempts: { path: string; body: string }[] = [];
@@ -1043,7 +1037,7 @@ for(const manual of [false,true])test(`历史缺失回复：${manual?'切换':'�
     const ui=await loadPage(h,await h.loadPage(),new Map([['vsh.session',manual?'web-other':id]]),{
       async intercept(to,_,next){
         if(to==='/api/sessions')return {status:200,body:JSON.stringify({sessions:[id]})};
-        if(to.startsWith('/api/sessions/'))return {status:200,body:JSON.stringify({messages:to.endsWith(id)?messages:[]})};
+        if(to.startsWith('/api/sessions/'))return {status:200,body:JSON.stringify({messages:to.replace(/\/snapshot$/, '').endsWith(id)?messages:[]})};
         return next();
       },
     });
@@ -1063,7 +1057,7 @@ for(const manual of [false,true])test(`历史代码空白：${manual?'手动切�
     const ui=await loadPage(h,await h.loadPage(),new Map([['vsh.session',manual?'web-code-two':id]]),{
       async intercept(to,_,next){
         if(to==='/api/sessions')return {status:200,body:JSON.stringify({sessions:[id]})};
-        if(to.startsWith('/api/sessions/'))return {status:200,body:JSON.stringify({messages:to.endsWith(id)?messages:[]})};
+        if(to.startsWith('/api/sessions/'))return {status:200,body:JSON.stringify({messages:to.replace(/\/snapshot$/, '').endsWith(id)?messages:[]})};
         return next();
       },
     });
@@ -1090,7 +1084,7 @@ for(const action of ['idle','new','submit','switch-back','switch-fail','blank'])
     const ui=await loadPage(h,await h.loadPage(),new Map([['vsh.session',id]]),{
       async intercept(to,_,next){
         if(to==='/api/sessions' && _ === undefined)return {status:200,body:JSON.stringify({sessions:[id]})};
-        if(to==='/api/sessions/'+id)return ++reads===1?pending:action==='switch-fail'?{status:503,body:'{}'}:response('较新快照');
+        if(to==='/api/sessions/'+id || to==='/api/sessions/'+id+'/snapshot')return ++reads===1?pending:action==='switch-fail'?{status:503,body:'{}'}:response('较新快照');
         if(to==='/api/runs')return {status:503,body:'{}'};
         return next();
       },
@@ -2015,4 +2009,68 @@ test("恢复空快照后按停止：不得给存储里的旧任务发取消", as
   } finally {
     await h.stop();
   }
+});
+
+
+test("手动打开待审会话：一次快照恢复审批并从末位续传，不重复提交", async () => {
+  const h = await startHttpHost({ modelId: "mock/tool" });
+  try {
+    const page = await h.loadPage();
+    const session = "web-snapshot-test";
+    const id = await h.runtime.startRun("请写入测试文件", session);
+    const request = await waitForPending(h, page, id);
+    const reads: string[] = [];
+    let cursor = 0;
+    const route = `/api/sessions/${session}/snapshot`;
+    const ui = await loadPage(h, page, new Map(), {
+      async intercept(to, _, next) {
+        reads.push(to);
+        const reply = await next();
+        if (to === route) cursor = JSON.parse(reply.body).runs[0].lastSeq;
+        return reply;
+      },
+    });
+    ui.byId.get("sessions")!.children[0]!.dispatch("click");
+    await ui.settle();
+    assert.ok(cursor > 0);
+    assert.equal(reads.filter(path => path === route).length, 1);
+    assert.ok(!reads.includes(`/api/authorizations/${request}/preview`));
+    assert.equal(ui.authCards(request).length, 1);
+    assert.equal(ui.sources[0]?.openedSince[0], cursor);
+    assert.equal(submitAttempts(ui), 0);
+    ui.byId.get("stop")!.dispatch("click");
+    await ui.settle();
+    assert.equal(h.runtime.status(id), "cancelled");
+    assert.equal(ui.authCards(request).filter(card => !card.classList.contains("settled")).length, 0);
+  } finally { await h.stop(); }
+});
+
+
+test("三栏控制：过滤会话、面板开合、主题持久化和授权资源重载", async () => {
+  const h = await startHttpHost();
+  try {
+    const storage = new Map<string, string>();
+    const ui = await loadPage(h, await h.loadPage(), storage, {
+      async intercept(to, _, next) {
+        if (to === "/api/sessions") return { status: 200, body: JSON.stringify({ sessions: ["web-first-one", "web-next-two"] }) };
+        return next();
+      },
+    });
+    const node = (id: string) => ui.byId.get(id)!;
+    node("sessionSearch").value = "NEXT";
+    node("sessionSearch").dispatch("input");
+    assert.equal(node("sessions").children.length, 1);
+    assert.match(node("sessions").children[0]!.textContent, /next/);
+    for (const [panel, button] of [["sidebar", "sidebarToggle"], ["rightPanel", "rightToggle"]] as const) {
+      node(button).dispatch("click");
+      assert.ok(node(panel).classList.contains("collapsed"));
+      node(button).dispatch("click");
+      assert.ok(!node(panel).classList.contains("collapsed"));
+    }
+    node("themeToggle").dispatch("click");
+    assert.match(storage.get("vsh.theme") ?? "", /^(light|dark)$/);
+    node("reloadResources").dispatch("click");
+    await ui.settle();
+    assert.deepEqual(ui.posts.map(post => [post.path, post.status]), [["/api/resources/reload", 200]]);
+  } finally { await h.stop(); }
 });

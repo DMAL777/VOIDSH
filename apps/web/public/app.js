@@ -16,6 +16,101 @@ const connLine = document.getElementById("conn");
 const connSelect = document.getElementById("connSelect");
 const egressBox = document.getElementById("egress");
 
+// ---- 三栏界面控件（task-3）：全部可选查询——测试桩与旧页面缺这些节点时安全降级 ----
+const sidebarEl = document.getElementById("sidebar");
+const sidebarToggleBtn = document.getElementById("sidebarToggle");
+const rightPanelEl = document.getElementById("rightPanel");
+const rightToggleBtn = document.getElementById("rightToggle");
+const rightCloseBtn = document.getElementById("rightClose");
+const themeToggleBtn = document.getElementById("themeToggle");
+const reloadBtn = document.getElementById("reloadResources");
+const searchEl = document.getElementById("sessionSearch");
+const backdropEl = document.getElementById("backdrop");
+const pendingBadgeEl = document.getElementById("pendingBadge");
+
+const isNarrow = () => typeof window !== "undefined" && typeof window.matchMedia === "function"
+  ? window.matchMedia("(max-width: 1040px)").matches : false;
+
+function paintBackdrop() {
+  if (!backdropEl) return;
+  backdropEl.hidden = !(isNarrow() && sidebarEl && !sidebarEl.classList.contains("collapsed"));
+}
+sidebarToggleBtn?.addEventListener("click", () => {
+  sidebarEl?.classList.toggle("collapsed");
+  paintBackdrop();
+});
+backdropEl?.addEventListener("click", () => {
+  sidebarEl?.classList.add("collapsed");
+  paintBackdrop();
+});
+function setRightPanel(open) {
+  rightPanelEl?.classList.toggle("collapsed", !open);
+}
+rightToggleBtn?.addEventListener("click", () => {
+  setRightPanel(!!rightPanelEl && rightPanelEl.classList.contains("collapsed"));
+});
+rightCloseBtn?.addEventListener("click", () => setRightPanel(false));
+window.addEventListener?.("resize", paintBackdrop);
+// 移动端首屏默认收折两栏，避免遮挡对话区；新待审到达时仍会强制展开右面板。
+if (isNarrow()) {
+  sidebarEl?.classList.add("collapsed");
+  rightPanelEl?.classList.add("collapsed");
+}
+paintBackdrop();
+
+// 待审必须可见：有新待授权就展开右面板，并在右面板开关上挂计数角标。
+function updatePendingBadge() {
+  if (!pendingBadgeEl) return;
+  // querySelectorAll 返回 NodeList（测试桩返回数组），真实 DOM 上没有 .filter，先 Array.from。
+  const cards = Array.from(authList ? authList.querySelectorAll(".auth") : []);
+  const pending = cards.filter((card) => !card.classList.contains("settled")).length;
+  pendingBadgeEl.textContent = pending > 0 ? String(pending) : "";
+  pendingBadgeEl.hidden = pending === 0;
+}
+function resetSessionPanels() {
+  authList.replaceChildren();
+  authBox.hidden = true;
+  updatePendingBadge();
+  if (isNarrow()) {
+    sidebarEl?.classList.add("collapsed");
+    setRightPanel(false);
+    paintBackdrop();
+  }
+}
+function revealAuthorizations() {
+  setRightPanel(true);
+  updatePendingBadge();
+}
+
+// 深浅色：auto（跟随系统）→ light → dark 循环；选择持久化，缺存储时只影响本次会话。
+const THEME_KEY = "vsh.theme";
+const themeModes = ["auto", "light", "dark"];
+let themeMode = "auto";
+try { themeMode = themeModes.includes(localStorage.getItem(THEME_KEY)) ? localStorage.getItem(THEME_KEY) : "auto"; } catch { /* 无存储 */ }
+function applyTheme() {
+  const root = document.documentElement;
+  if (!root) return;
+  if (themeMode === "auto") root.removeAttribute("data-theme");
+  else root.setAttribute("data-theme", themeMode);
+  if (themeToggleBtn) themeToggleBtn.title = `深浅色：${themeMode === "auto" ? "跟随系统" : themeMode === "light" ? "浅色" : "深色"}（点击切换）`;
+}
+applyTheme();
+themeToggleBtn?.addEventListener("click", () => {
+  themeMode = themeModes[(themeModes.indexOf(themeMode) + 1) % themeModes.length];
+  try { localStorage.setItem(THEME_KEY, themeMode); } catch { /* 无存储 */ }
+  applyTheme();
+});
+
+// 受控资源重载：右面板一键让宿主重读模型资源，结果如实回报。
+reloadBtn?.addEventListener("click", async () => {
+  try {
+    await api("/api/resources/reload", { method: "POST", body: "{}" });
+    statusLine.textContent = "模型资源已重载";
+  } catch (error) {
+    statusLine.textContent = `资源重载失败：${describeError(error)}`;
+  }
+});
+
 // S04（task-31）：只读演示模式——中文入口提示读取文件；模拟故障连接已由宿主侧排除。
 function showReadOnlyDemo() {
   const inputEl = document.getElementById("input");
@@ -40,7 +135,14 @@ let storeFailure = false;
 // inputEditVersion 由全局一次性 input 监听计数，失败时据此判断用户提交后是否动过输入框。
 let submitDraft = null;
 let inputEditVersion = 0;
-input.addEventListener("input", () => { inputEditVersion += 1; });
+input.addEventListener("input", () => {
+  inputEditVersion += 1;
+  // 自增高：上限 200px（与 CSS max-height 一致）。测试桩节点没有 style 属性，先探测再写。
+  if (input.style) {
+    input.style.height = "auto";
+    input.style.height = `${Math.min(input.scrollHeight || 0, 200)}px`;
+  }
+});
 // P077：会话视图版本——有效提交开始、新建会话、手动切换成功（即使同 ID）都 +1；
 // 启动 restoreConversation 在 await 后写视图前校验版本，旧 GET 迟到即作废，不覆盖新视图。
 let conversationVersion = 0;
@@ -234,9 +336,12 @@ function setStatusForRequest(requestId, decision) {
   card.classList.add("settled");
   card.querySelector(".verdict").textContent = decision === "approved" ? "已批准" : decision === "denied" ? "已拒绝" : decision === "expired" ? "已过期" : "参数已变化";
   card.querySelectorAll("button").forEach((button) => (button.disabled = true));
+  updatePendingBadge();
 }
 
-function renderAuthorization(request) {
+function renderAuthorization(request, previewText) {
+  // previewText：会话快照的 previews[request.id] 已随快照送达（string|null）。
+  // 给了（哪怕 null）就直接展示，不再额外 GET preview；undefined 才走原异步拉取。
   // 快照的 pending 与事件流的 authorization_required 是同一件事的两种投递，
   // 卡片按 requestId 归一：已存在就只复用，不再新建第二张。
   const already = authList.querySelector(`[data-request="${request.id}"]`);
@@ -244,6 +349,7 @@ function renderAuthorization(request) {
   callIdByRequest.set(request.id, request.callId);
   statusLine.textContent = "等待授权";
   authBox.hidden = false;
+  revealAuthorizations();
   const card = el("div", "auth");
   card.dataset.request = request.id;
   card.append(el("div", "verdict", "等待你的决定"));
@@ -293,6 +399,12 @@ function renderAuthorization(request) {
   // 预览只在请求 pending 期间可取；决定/过期后宿主返回 null。只用 textContent 展示，绝不注入 HTML。
   // 迟到应答先复查：卡片已被同 id 新卡替换或已定案（settled）就直接丢弃，不让预览复活一张已决定的卡。
   const isCurrent = () => authList.querySelector(`[data-request="${request.id}"]`) === card && !card.classList.contains("settled");
+  if (previewText !== undefined) {
+    previewBox.textContent = typeof previewText === "string" && previewText !== ""
+      ? `内容预览：\n${previewText}`
+      : "内容预览：不可用（已决定或已过期）";
+    return;
+  }
   api(`/api/authorizations/${encodeURIComponent(request.id)}/preview`)
     .then((reply) => {
       if (!isCurrent()) return;
@@ -585,7 +697,11 @@ document.getElementById("newSession")?.addEventListener("click", async () => {
   runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
   thread.replaceChildren();
   try { localStorage.removeItem(STORE_KEY); } catch {}
+  resetSessionPanels();
   statusLine.textContent = `新会话 ${session} 已就绪`;
+  // 新会话身份立即可见：把新编号插到列表并高亮，不必等下一次刷新。
+  if (!sessionIds.includes(session)) sessionIds = [session, ...sessionIds];
+  renderSessionList();
 });
 
 // ---- S03（task-30）：会话列表与续聊（中文页面可选回、续聊） ----
@@ -625,12 +741,35 @@ async function openSession(id) {
   if (busy) { statusLine.textContent = "请先停止当前任务，再切换会话"; return; }
   switching = true;
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
-    if (!res.ok) { statusLine.textContent = `会话 ${id} 读取失败`; return; }
-    const data = await res.json();
+    // 手动打开优先走快照接口（messages + runs + previews 一次取齐）。
+    // 只在「路由不存在」（404/405，老宿主）或应答缺 messages 数组（形状不对）时回退原
+    // history 接口；其他非 2xx（如 5xx）说明宿主不健康，直接按读取失败处理，不追加第二次请求。
+    let data = null;
+    let fallback = false;
+    try {
+      const snapRes = await fetch(`/api/sessions/${encodeURIComponent(id)}/snapshot`);
+      if (snapRes.ok) {
+        const snap = await snapRes.json();
+        if (snap && Array.isArray(snap.messages)) data = snap;
+        else fallback = true;
+      } else if (snapRes.status === 404 || snapRes.status === 405) {
+        fallback = true;
+      } else {
+        statusLine.textContent = `会话 ${id} 读取失败`;
+        return;
+      }
+    } catch {
+      fallback = true;
+    }
+    if (fallback) {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
+      if (!res.ok) { statusLine.textContent = `会话 ${id} 读取失败`; return; }
+      data = await res.json();
+    }
     // 成功后才切换身份；清旧 run 缓存（活动身份、续传游标、消息节点）。
     // P077：切换成功即作废旧恢复——重开同 ID 也要拿到较新快照；失败不 +1，原会话恢复不丢。
     conversationVersion += 1;
+    resetSessionPanels();
     session = id;
     try { localStorage.setItem(SESSION_KEY, id); } catch {}
     runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
@@ -641,6 +780,33 @@ async function openSession(id) {
     // P078：改用共享渲染函数（msg 风格 + history-message 保留空白），文案与截断提示不变。
     for (const el of historyMessageEls(data.messages ?? [])) thread.appendChild(el);
     statusLine.textContent = `已恢复会话 ${id}，可继续发送`;
+    // 快照里遗留的待审请求也要亮出来（待审必须可见）；事件流里的重复投递按 requestId 归一。
+    // 预览取自快照 previews，一次取齐，不再对每条待审额外 GET preview。
+    for (const run of data.runs ?? []) {
+      for (const request of run.pending ?? []) renderAuthorization(request, (data.previews ?? {})[request.id]);
+    }
+    // 快照里有未完成任务：收养其身份与游标，从末位续传（与刷新恢复同形），不重新提交。
+    // 全部终态就保持空闲，可继续发送。
+    const active = (data.runs ?? []).filter((run) => !["succeeded", "failed", "cancelled"].includes(run.status)).pop();
+    if (active) {
+      runId = active.runId;
+      // 已完成消息由历史提供；尚未结束的流式消息只有事件前缀，续传前先补齐。
+      const unfinished = new Set();
+      for (const { event } of active.events ?? []) {
+        if (event.type === "message_start") unfinished.add(event.messageId);
+        if (event.type === "message_end") unfinished.delete(event.messageId);
+      }
+      for (const item of active.events ?? []) {
+        if (unfinished.has(item.event.messageId)) render(item);
+      }
+      lastSeq = active.lastSeq;
+      writeStore(active.runId);
+      busy = true;
+      stopBtn.disabled = false;
+      sendBtn.disabled = true;
+      openStream(runId, lastSeq);
+      statusLine.textContent = `已恢复会话 ${id}，任务进行中，可停止`;
+    }
   } catch {
     statusLine.textContent = `会话 ${id} 读取失败`;
   } finally {
@@ -678,16 +844,27 @@ async function refreshSessions() {
     const res = await fetch("/api/sessions");
     if (!res.ok) return;
     const data = await res.json();
-    sessionListEl.replaceChildren();
-    for (const id of data.sessions ?? []) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = id;
-      b.addEventListener("click", () => { void openSession(id); });
-      sessionListEl.appendChild(b);
-    }
+    sessionIds = data.sessions ?? [];
   } catch { /* 替身/离线环境静默 */ }
+  renderSessionList();
 }
+/** 会话栏渲染：搜索框按子串过滤（不区分大小写），当前会话高亮。 */
+let sessionIds = [];
+function renderSessionList() {
+  if (!sessionListEl) return;
+  const keyword = (searchEl?.value ?? "").trim().toLowerCase();
+  sessionListEl.replaceChildren();
+  for (const id of sessionIds) {
+    if (keyword && !id.toLowerCase().includes(keyword)) continue;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = id;
+    if (id === session) b.classList.add("active");
+    b.addEventListener("click", () => { void openSession(id); });
+    sessionListEl.appendChild(b);
+  }
+}
+searchEl?.addEventListener("input", renderSessionList);
 void refreshSessions();
 stopBtn.addEventListener("click", () => {
   if (!runId) {
