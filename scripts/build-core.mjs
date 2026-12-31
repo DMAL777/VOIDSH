@@ -63,7 +63,7 @@ const outIndex = args.indexOf("--out");
 // 不给 --out 时用 mkdtempSync 抢一个唯一新目录：本脚本只写全新目录，任何已存在的目录都不读不删。
 ensureDir(path.join(root, ".tmp"));
 const fromMkdtemp = outIndex < 0;
-const outDir = fromMkdtemp ? mkdtempSync(path.join(root, ".tmp", "voidsh-core-")) : path.resolve(root, args[outIndex + 1]);
+let outDir; // 只在缓存未命中时分配新目录
 const probeMissing = args.includes("--probe-missing");
 // --host：构建完成后从这份产物启动宿主（pnpm host 的正确姿势）。没有「产物不存在就改用开发源码」这条路。
 const hostMode = args.includes("--host");
@@ -1055,7 +1055,7 @@ export async function runSmokeInference() {
 }
 `;
 
-// pnpm host 的正确姿势：服务只能由这份刚构建的裁剪产物提供。起不来就非零退出，
+// pnpm host 只启动本次构建或已核对内容的裁剪产物。起不来就非零退出，
 // 绝不留「产物不可用就改用 apps/host 开发源码」这种兜底路径。
 // 必须在 main() 之后调用：那时产物目录、清单与 resolve-hooks.mjs 都已就位。
 // 进程内起宿主而不再 spawn 一层：进程壳会让 kill 只杀掉外壳，把宿主留在端口上（Windows 尤其如此）。
@@ -1065,8 +1065,59 @@ async function launchHost() {
   await import(pathToFileURL(path.join(outDir, HOST_ENTRY)).href);
 }
 
-try {
+// 仅普通 host 启动共享最近一次成功构建；显式输出、探针和测试始终独立构建。
+function fingerprint(base, paths) {
+  const hash = createHash("sha256");
+  function visit(rel) {
+    const file = path.join(base, rel);
+    if (statSync(file).isDirectory()) {
+      for (const entry of readdirSync(file, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.isSymbolicLink()) fail(`缓存目录不接受链接：${entry.name}`);
+        visit(path.join(rel, entry.name));
+      }
+    } else {
+      hash.update(JSON.stringify([rel, sha256(readFileSync(file))]));
+    }
+  }
+  paths.forEach(visit);
+  return hash.digest("hex");
+}
+
+function buildForHost() {
+  const cache = path.join(root, ".tmp", "host-cache.json");
+  const inputs = [LOCK, "pnpm-lock.yaml", "package.json", "scripts/build-core.mjs", ...EXTRA_LOCAL];
+  for (const group of ["apps", "packages"]) {
+    for (const name of readdirSync(path.join(root, group)).sort()) {
+      for (const item of ["package.json", "src"]) {
+        const rel = path.join(group, name, item);
+        if (existsSync(path.join(root, rel))) inputs.push(rel);
+      }
+    }
+  }
+  const key = fingerprint(root, inputs);
+  try {
+    const saved = JSON.parse(readFileSync(cache, "utf8"));
+    if (saved.key === key && typeof saved.dir === "string" && /^voidsh-core-[a-zA-Z0-9]{6}$/.test(saved.dir)) {
+      const dir = path.join(root, ".tmp", saved.dir);
+      if (fsRealpathSync(dir) === dir && fingerprint(dir, ["."]) === saved.output) {
+        outDir = dir;
+        console.log(`[build-core] 复用 ${saved.dir}`);
+        return;
+      }
+    }
+  } catch { /* 首次启动、目录已清理或索引损坏：重新构建。 */ }
+  outDir = mkdtempSync(path.join(root, ".tmp", "voidsh-core-"));
   main();
+  const output = fingerprint(outDir, ["."]);
+  writeFileSync(cache, JSON.stringify({ key, dir: path.basename(outDir), output }));
+}
+
+try {
+  if (hostMode && args.length === 1) buildForHost();
+  else {
+    outDir = fromMkdtemp ? mkdtempSync(path.join(root, ".tmp", "voidsh-core-")) : path.resolve(root, args[outIndex + 1]);
+    main();
+  }
   if (hostMode) await launchHost();
 } catch (error) {
   // 失败留下的半成品会让下次构建被 refusing to overwrite 挡住在门外，这里把本次自己拥有的目录清掉。
