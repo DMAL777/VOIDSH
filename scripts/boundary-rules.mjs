@@ -106,7 +106,7 @@ export function collectBindings(text, fileName) {
         }
         entries.push({
           spec: specLit.kind === "literal" ? specLit.text : null,
-          ...STATIC,
+          ...STATIC, staticImport: true,
           typeOnly: clause.isTypeOnly === true || (allNamedTypeOnly && named.length > 0),
           named,
           hasDefault: !!clause.name,
@@ -262,6 +262,10 @@ export function analyzeSource({ area, relFile, text, root }) {
   for (const entry of collectBindings(text, `${area}/${relFile}`)) {
     const spec = entry.spec;
     if (spec === null) continue; // 含替换模板的说明符不可静态判定（动态形态已在网络模块判定中拦）
+    // 仅 Bash 执行器可静态导入 spawn。其他文件、整模块、再导出及动态导入仍禁止。
+    if (area === 'apps/host' && relFull === 'apps/host/src/builtins/services/bash.ts' &&
+        spec === 'node:child_process' && entry.staticImport && !entry.hasDefault && !entry.hasNamespace &&
+        entry.named.length === 1 && entry.named[0].original === 'spawn') continue;
     if (FORBIDDEN_MODULES.has(spec)) {
       push("R-NEVER", spec, `全局禁止的模块（${entry.dynamic ? "动态导入" : "静态导入"}形态同样命中）`);
     }

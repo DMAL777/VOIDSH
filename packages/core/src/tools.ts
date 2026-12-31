@@ -247,7 +247,7 @@ function clonePlain(value: unknown): unknown {
 }
 
 /** 事件只记录正文类参数长度。 */
-const BODY_PARAM = /^(content|text|body|data|html|markdown|prompt|oldtext|newtext|query)$/i;
+const BODY_PARAM = /^(command|content|text|body|data|html|markdown|prompt|oldtext|newtext|query)$/i;
 
 /** 参数摘要：只保留必要字段，避免把正文写进事件与日志。 */
 export function summarize(args: Record<string, unknown>): string {

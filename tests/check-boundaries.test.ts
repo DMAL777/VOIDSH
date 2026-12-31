@@ -253,3 +253,12 @@ test("真实工作区扫描：check-boundaries CLI 必须通过", () => {
   const out = execFileSync(process.execPath, [path.join(root, "scripts", "check-boundaries.mjs")], { encoding: "utf8" });
   assert.match(out, /架构边界检查通过/);
 });
+test('只有 Bash 执行器可具名静态导入 spawn', () => {
+  const file = 'src/builtins/services/bash.ts';
+  const ok = "import { spawn } from 'node:child_process'";
+  assert.deepEqual(analyze('apps/host', file, ok), []);
+  assert.ok(analyze('apps/host', 'src/runtime.ts', ok).some(v => v.rule === 'R-NEVER'));
+  for (const source of ["import { exec } from 'node:child_process'", "import * as cp from 'node:child_process'", "export { spawn } from 'node:child_process'", "import('node:child_process')"]) {
+    assert.ok(analyze('apps/host', file, source).some(v => v.rule === 'R-NEVER'));
+  }
+});

@@ -753,3 +753,55 @@ test('原生工具自报只读且内部调用，默认仍逐次审批', async ()
     assert.equal(executions, 1);
   } finally { await h.stop(); }
 });
+
+import { bashTool, findBash } from '../apps/host/src/builtins/services/bash.ts';
+const bash = findBash();
+test('Bash 逐次审批、工作目录、命令隐私与配置过滤', { skip: !bash }, async () => {
+  const results: string[] = [];
+  const command = 'printf bash_marker | cat > result.txt; cat result.txt; printenv VSH_TEST_KEY || true';
+  const h = await startHost({ bash: true, plugins: { initial: 'default', catalog: {}, profiles: {
+    default: { plugins: [] }, read: { plugins: [], tools: ['file.read'] }, chat: { plugins: [], tools: [] },
+  } }, services: { engine: ports => ({ abort() {}, async run({ runId }, signal) {
+    const args = { command };
+    if (!await ports.beforeToolCall(runId, 'one', 'bash', args, signal)) {
+      results.push((await ports.runTool(runId, 'one', 'bash', args, signal)).content);
+    }
+    return { status: 'succeeded', text: 'done' };
+  } }) } });
+  try {
+    const r = h.runtime;
+    await r.ready;
+    assert.ok(r.resourceSnapshot().tools.includes('bash'));
+    const denied = await r.startRun('deny');
+    assert.equal((await settleAuthorizations(r, denied, 'denied')).length, 1);
+    assert.throws(() => readFileSync(path.join(h.scratch, 'result.txt')), /ENOENT/);
+    const id = await r.startRun('allow');
+    assert.equal((await settleAuthorizations(r, id, 'approved')).length, 1);
+    assert.equal(readFileSync(path.join(h.scratch, 'result.txt'), 'utf8'), 'bash_marker');
+    assert.match(results[0]!, /bash_marker/);
+    assert.doesNotMatch(results[0]!, /local-mock-key/);
+    assert.doesNotMatch(JSON.stringify(r.since(id, 0)), /bash_marker/);
+    for (const profile of ['read','chat']) {
+      await r.switchProfile(profile);
+      assert.ok(!r.resourceSnapshot().tools.includes('bash'));
+    }
+  } finally { await h.stop(); }
+});
+test('Bash 错误输出、截断、超时与取消', { skip: !bash, timeout: 15000 }, async () => {
+  const tool = bashTool(bash!, process.cwd(), []);
+  const call = (command: string, timeout_ms = 5000, signal = new AbortController().signal) =>
+    tool.execute({ command, timeout_ms }, { runId: 'one', callId: 'two', signal });
+  assert.ok(tool.validate!({command:'pwd', cwd:'other'}));
+  assert.ok(tool.validate!({command:'pwd', timeout_ms:0}));
+  const bad = await call('echo 中文 >&2; exit 7');
+  assert.equal(bad.ok, false);
+  assert.match(bad.content, /退出码 7.*stderr:.*中文/s);
+  const large = await call('printf "%80000s" x');
+  assert.match(large.content, /已截断/);
+  assert.ok(large.content.length < 66000);
+  assert.match((await call('sleep 10', 150)).content, /超时/);
+  const c = new AbortController();
+  const running = call('sleep 10', 5000, c.signal);
+  setTimeout(() => c.abort(), 150);
+  assert.equal((await running).errorCode, 'VSH_E_ENGINE_CANCELLED');
+});

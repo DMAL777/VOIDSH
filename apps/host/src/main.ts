@@ -147,6 +147,7 @@ await ctx.plugin((nested: Context) => {
     connection,
     extraConnections: demoReadonly ? [] : scenarios,
     readOnlyDemo: demoReadonly,
+    bash: process.env.VSH_BASH === '0' ? false : (process.env.VSH_BASH_PATH ?? true),
     plugins: {
       initial: process.env.VSH_PROFILE || "default",
       catalog: {},

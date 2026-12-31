@@ -35,6 +35,7 @@ import { attachPolicy, resolveCall } from "./builtins/policy.ts";
 import type { PolicyFactory } from "./builtins/policy.ts";
 import { ProfileManager } from "./plugins.ts";
 import type { PluginConfig } from "./plugins.ts";
+import { bashTool, findBash } from './builtins/services/bash.ts';
 import { buildHistory } from "./history.ts";
 import { buildSystemPrompt } from "./builtins/prompt.ts";
 
@@ -67,6 +68,8 @@ export interface RuntimeConfig {
   services?: ServiceOverrides;
   policy?: PolicyFactory | false;
   files?: false;
+  /** 嵌入方显式启用，标准宿主默认开启。 */
+  bash?: boolean | string;
   tools?: (dispatcher: ToolDispatcher<AuthorizationRequest>) => void;
 }
 
@@ -95,6 +98,7 @@ export class VshRuntime extends Service {
   private readonly services: ServiceRegistry;
   private readonly workspacePolicy: WorkspaceService;
   private readonly policy: ReturnType<typeof attachPolicy>;
+  private readonly bashPath: string | undefined;
   private readonly filesEnabled: boolean;
   get workspaceRegistry() { return this.sessions.workspaces; }
   get defaultCwd() { return path.resolve(this.config.fileRoots[0]!); }
@@ -125,6 +129,10 @@ export class VshRuntime extends Service {
     this.services = createBuiltinRegistry(config.services, ctx);
     try {
       this.policy = attachPolicy(this.runs, config.policy, ctx);
+      if (!config.readOnlyDemo && (config.bash === true || typeof config.bash === 'string')) {
+        this.bashPath = findBash(typeof config.bash === 'string' ? config.bash : undefined);
+        if (!this.bashPath) ctx.logger.warn('未发现 Bash，已跳过 bash 工具。可设置 VSH_BASH_PATH');
+      }
       this.filesEnabled = config.files !== false;
       this.dispatcher = new ToolDispatcher(this.runs, this.policy?.interceptor);
       this.gateway = this.services.get("gateway")({
@@ -166,6 +174,10 @@ export class VshRuntime extends Service {
   private registerTools(dispatcher: ToolDispatcher<AuthorizationRequest>, roots: string[]) {
     // requireApprovalSnapshots：宿主侧覆盖类调用必须带着批准版本快照进执行入口，缺失即拒（P055 fail-closed）。
     this.config.tools?.(dispatcher);
+    if (this.bashPath) {
+      const connections = [this.config.connection, ...this.config.extraConnections ?? []];
+      dispatcher.register(bashTool(this.bashPath, path.resolve(roots[0]!), connections.map(c => c.credentialRef)));
+    }
     if (!this.filesEnabled) return;
     const files = this.services.get("files")({ roots, protectedDirs: this.protectedDirs(), backupDir: this.config.backupDir, requireApprovalSnapshots: true }, (notice) => {
       this.publish({ type: "file_change", runId: notice.runId, callId: notice.callId, kind: notice.kind, target: notice.target, bytes: notice.bytes, recoverable: notice.recoverable });
