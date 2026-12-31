@@ -97,3 +97,17 @@ function createUiPlugins(store, actions) {
   }
   return { api, dispose };
 }
+
+// 同源网页命令。只公开名称和说明，执行入口由聊天提交统一控制。
+function createSlashCommands() {
+  const entries = new Map();
+  function registerCommand(name, { description, handler }) {
+    if (typeof name !== 'string' || !/^[a-z][a-z0-9_-]*$/.test(name) || entries.has(name) ||
+        typeof description !== 'string' || typeof handler !== 'function') throw new Error('命令名重复或定义无效');
+    const entry = { name, description, handler };
+    entries.set(name, entry);
+    return () => { if (entries.get(name) === entry) entries.delete(name); };
+  }
+  const list = () => Array.from(entries.values(), ({ name, description }) => ({ name, description }));
+  return { registerCommand, list, get: name => entries.get(name) };
+}

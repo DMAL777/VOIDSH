@@ -82,7 +82,9 @@
       </section>
 
       <footer class="composer">
-        <textarea id="input" rows="2" aria-label="任务输入框" placeholder="输入任务，Enter 发送，Shift + Enter 换行" autocomplete="off"></textarea>
+        <div id="slashMenu" class="slash-panel" aria-label="斜杠命令" hidden></div>
+        <div id="slashOutput" class="slash-panel" hidden><button id="slashClose" type="button" aria-label="关闭命令结果">×</button><div id="slashText" role="status"></div></div>
+        <textarea id="input" aria-controls="slashMenu" rows="2" aria-label="任务输入框" placeholder="输入 / 查看命令，Enter 发送，Shift + Enter 换行" autocomplete="off"></textarea>
         <div class="conn-row">
           <label for="connSelect">模型连接</label>
           <select id="connSelect"></select>

@@ -537,3 +537,17 @@ button.primary {
 .ui-slot, .ui-view { display: contents; }
 .ui-view[hidden] { display: none; }
 .compact-list button { padding-block: 4px; }
+
+.composer { position: relative; }
+.slash-panel {
+  position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 3;
+  max-height: min(320px, 38dvh); overflow: auto; overscroll-behavior: contain;
+  border: 1px solid var(--line); border-radius: 12px; padding: 6px;
+  background: var(--panel); color: var(--text); box-shadow: 0 8px 28px #162e5020;
+}
+.slash-panel button { border: 0; background: transparent; color: inherit; cursor: pointer; }
+.slash-item { display: flex; gap: 12px; text-align: left; width: 100%; padding: 9px; border-radius: 7px; font: inherit; }
+.slash-item strong { min-width: 9ch; color: var(--accent); }
+.slash-item.active, .slash-item:hover { background: var(--accent-soft); }
+#slashClose { float: right; font-size: 20px; }
+#slashText { white-space: pre-wrap; overflow-wrap: anywhere; padding: 7px 30px 7px 8px; line-height: 1.65; }

@@ -83,7 +83,9 @@ themeToggleBtn?.addEventListener("click", () => {
 
 const profileSelect = document.getElementById("profileSelect");
 let currentProfile;
+let availableTools = [];
 function showProfile(snapshot) {
+  if (Array.isArray(snapshot?.tools)) availableTools = snapshot.tools;
   if (!profileSelect || !snapshot?.profiles?.length) return;
   currentProfile = snapshot.profile;
   profileSelect.replaceChildren(...snapshot.profiles.map(id => {
@@ -108,14 +110,15 @@ profileSelect?.addEventListener("change", async () => {
 });
 
 // 受控资源重载：右面板一键让宿主重读模型资源，结果如实回报。
-reloadBtn?.addEventListener("click", async () => {
+async function reloadResources() {
   try {
     showProfile(await api("/api/resources/reload", { method: "POST", body: "{}" }));
     status("模型资源已重载");
   } catch (error) {
     status(`资源重载失败：${describeError(error)}`);
   }
-});
+}
+reloadBtn?.addEventListener("click", reloadResources);
 
 let runId = null;
 let lastSeq = 0;
@@ -426,6 +429,58 @@ function restoreSubmitDraft() {
   submitDraft = null;
 }
 
+const commands = createSlashCommands();
+function builtin(name, description, handler, acceptsArgs = false) {
+  commands.registerCommand(name, { description, handler(args) {
+    if (args && !acceptsArgs) throw new Error(`/${name} 不接受参数`);
+    return handler(args);
+  } });
+}
+function selectConnection(id) {
+  if (!state.connections.some(c => c.id === id)) return;
+  state.connection = id;
+  describeConnection();
+  notify('chat');
+}
+builtin('help', '查看所有命令', () => commands.list().map(c => `/${c.name}  ${c.description}`).join('\n'));
+builtin('new', '在所选工作区新建会话', createSession);
+builtin('resume', '列出会话或按 ID 恢复', id => {
+  if (!id) {
+    const { names } = store.snapshots.sessions();
+    return [...names].map(([key, title]) => `${key}  ${title}`).join('\n') || '暂无历史会话';
+  }
+  if (!state.sessionIds.includes(id)) throw new Error('未找到会话，请用 /resume 查看编号');
+  return openSession(id);
+}, true);
+builtin('session', '查看当前会话、目录和模型', () =>
+  [state.session, sessionCwds.get(state.session) || state.defaultCwd, connectionSummary].join('\n'));
+builtin('model', '查看模型或按连接 ID 切换', id => {
+  if (!id) return state.connections.map(c => `${state.connection === c.id ? '●' : '○'} ${c.id}  ${c.modelId}`).join('\n') || '暂无模型连接';
+  if (!state.connections.some(c => c.id === id)) throw new Error('未知连接，请用 /model 查看连接 ID');
+  selectConnection(id);
+  return `当前连接 ${id} · ${connectionSummary}`;
+}, true);
+builtin('tools', '查看当前工具清单', () => availableTools.join(' · ') || '当前未启用工具');
+builtin('reload', '重新加载宿主资源', reloadResources);
+
+let executingCommand = false;
+async function runCommand(text) {
+  const [, name, args] = /^\/(\S*)([\s\S]*)$/.exec(text);
+  const command = commands.get(name || 'help');
+  if (!command || (!name && args.trim())) return status('未知命令，输入 /help 查看命令，使用 // 发送斜杠原文');
+  const version = inputEditVersion, session = state.session;
+  executingCommand = true;
+  try {
+    const result = await command.handler(args.trim(), Object.freeze({ session, connection: state.connection }));
+    if (version !== inputEditVersion) return;
+    state.draft = '';
+    if (typeof result === 'string' && session === state.session) state.commandOutput = result;
+    focusComposer();
+  } catch (error) {
+    status(error instanceof Error ? error.message : '命令执行失败');
+  } finally { executingCommand = false; }
+}
+
 async function submit() {
   if (!token || !state.session) { status("尚未连接宿主，请确认服务已启动后刷新。草稿未发送。"); return; }
   // 启动恢复、提交在途、运行中统一挡住重复提交；输入保留，让用户看清还没发出去。
@@ -436,7 +491,9 @@ async function submit() {
   // 切换会话在途：禁止提交，避免响应竞态换错身份。
   if (switching) { status("正在切换会话，请稍候"); return; }
   // P076：仅 trim 判空；POST 与气泡显示用原文（首行 tab/末尾空格/空行不破坏）。
-  const prompt = state.draft;
+  if (executingCommand) return status('正在执行命令，请稍候');
+  if (state.draft.startsWith('/') && !state.draft.startsWith('//')) return runCommand(state.draft);
+  const prompt = state.draft.startsWith('//') ? state.draft.slice(1) : state.draft;
   if (!prompt.trim()) return;
   // P075：保存本次提交的原始未 trim 草稿（仅内存），version 记录提交时刻的输入编辑计数。
   submitDraft = { text: state.draft, version: inputEditVersion };
@@ -868,18 +925,20 @@ const ui = createUiPlugins(store, {
   },
   sessions: { open: openSession, createSession, search(value) { state.search = value; renderSessionList(); } },
   chat: {
-    submit, stop: stopRun,
-    edit(text) { state.draft = text; inputEditVersion++; notify('chat'); },
-    follow(value) { state.follow = value; },
-    connect(id) {
-      if (!state.connections.some(c => c.id === id)) return;
-      state.connection = id;
-      describeConnection();
+    submit, stop: stopRun, commands: commands.list,
+    choices(name) {
+      if (name === 'model') return state.connections.map(c => ({ value: c.id, description: c.modelId }));
+      if (name === 'resume') return Array.from(store.snapshots.sessions().names, ([value, description]) => ({ value, description }));
+      return [];
     },
+    dismiss() { state.commandOutput = ""; notify("chat"); },
+    edit(text) { state.commandOutput = ""; state.draft = text; inputEditVersion++; notify('chat'); },
+    follow(value) { state.follow = value; },
+    connect: selectConnection,
   },
   approval: { decide: approval.decide },
 });
-window.VoidSH = ui.api;
+window.VoidSH = Object.freeze({ ...ui.api, registerCommand: commands.registerCommand });
 const disposers = ui.api.list().map(({ slot }) => builtinViews.get(slot).setup?.(ui.api, store));
 void refreshSessions();
 boot();

@@ -4,7 +4,7 @@ function createStore() {
     session: '', sessionIds: [], pendingSessions: new Set(), sessionDates: new Map(), titles: new Map(),
     sessionCwds: new Map(), search: '', workspaces: [], selected: '', defaultCwd: '', managing: false,
     note: '', failed: false, ready: false, title: '', path: '',
-    busy: false, draft: '', status: '空闲', connection: '', connections: [], readOnlyDemo: false,
+    busy: false, commandOutput: '', draft: '', status: '空闲', connection: '', connections: [], readOnlyDemo: false,
     follow: true, focus: 0, messages: [], hint: true, approvals: new Map(),
   };
   const blocks = new Map(), calls = new Map(), listeners = new Map();
@@ -39,7 +39,7 @@ function createStore() {
     },
     chat() {
       const { session, busy, draft, status, connection, connections, follow, focus, hint, messages, readOnlyDemo } = state;
-      return { session, busy, draft, status, connection, connections: connections.map(({ id, modelId }) => ({ id, modelId })),
+      return { commandOutput: state.commandOutput, session, busy, draft, status, connection, connections: connections.map(({ id, modelId }) => ({ id, modelId })),
         follow, focus, hint, readOnlyDemo, messages: messages.map(row => ({ ...row })) };
     },
     approval: () => Array.from(state.approvals.values(), row => JSON.parse(JSON.stringify(row))),
@@ -75,6 +75,7 @@ function createStore() {
     return row;
   }
   function history(messages) {
+    state.commandOutput = "";
     blocks.clear();
     calls.clear();
     state.messages = [];

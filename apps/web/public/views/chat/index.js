@@ -77,14 +77,66 @@ function mount({ actions, read, listen, watch }) {
     if (input.value !== read().draft) actions.edit(input.value);
     actions.submit();
   };
+  const menu = document.getElementById('slashMenu'), output = document.getElementById('slashOutput');
+  let matches = [], active = 0, navigated = false;
+  function hideMenu() {
+    navigated = false;
+    matches = [];
+    menu.hidden = true;
+    menu.replaceChildren();
+  }
+  function complete(command) {
+    hideMenu();
+    actions.edit(command.value ? `/${command.name} ${command.value}` : `/${command.name} `);
+    if (!command.value) suggest();
+    input.focus?.();
+  }
+  function highlight() {
+    Array.from(menu.children).forEach((node, index) => node.classList.toggle('active', index === active));
+    menu.children[active]?.scrollIntoView?.({ block: 'nearest' });
+  }
+  function suggest() {
+    hideMenu();
+    const parsed = /^\/([a-z0-9_-]*)(?: ([^\r\n]*))?$/.exec(input.value);
+    if (!parsed) return;
+    const [, name, arg] = parsed;
+    matches = arg === undefined ? actions.commands().filter(c => c.name.startsWith(name))
+      : actions.choices(name).filter(c => c.value.startsWith(arg)).slice(0, 50).map(c => ({ ...c, name }));
+    active = 0;
+    for (const command of matches) {
+      const row = el('button', 'slash-item');
+      row.type = 'button';
+      row.append(el('strong', '', command.value || '/' + command.name), el('span', '', command.description));
+      row.addEventListener('click', () => complete(command));
+      menu.append(row);
+    }
+    menu.hidden = !matches.length;
+    highlight();
+  }
+  listen(document.getElementById('slashClose'), 'click', () => actions.dismiss());
   listen(window, 'resize', fitInput);
-  listen(input, 'input', () => { actions.edit(input.value); fitInput(); });
+  listen(input, 'input', () => { actions.edit(input.value); fitInput(); suggest(); });
   listen(thread, 'scroll', () => actions.follow(thread.scrollHeight - thread.scrollTop - thread.clientHeight < 48));
   listen(select, 'change', () => actions.connect(select.value));
   listen(document.getElementById('send'), 'click', submit);
   listen(document.getElementById('stop'), 'click', () => actions.stop());
   listen(input, 'keydown', event => {
-    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    if (event.isComposing || event.keyCode === 229 || event.shiftKey) return;
+    if (event.key === 'Escape' && (matches.length || !output.hidden)) {
+      event.preventDefault(); hideMenu(); actions.dismiss(); return;
+    }
+    if (matches.length && ['ArrowDown', 'ArrowUp', 'Tab'].includes(event.key)) {
+      event.preventDefault();
+      if (event.key === 'Tab') return complete(matches[active]);
+      active = (active + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length;
+      navigated = true;
+      highlight(); return;
+    }
+    if (event.key !== 'Enter') return;
+    const candidate = matches[active];
+    if (candidate && (candidate.value ? navigated : input.value !== '/' + candidate.name)) {
+      event.preventDefault(); complete(matches[active]); return;
+    }
     event.preventDefault();
     submit();
   });
@@ -142,7 +194,9 @@ function mount({ actions, read, listen, watch }) {
       const hint = thread.querySelector('.hint');
       if (hint) hint.textContent = '只能读取合成目录，不可写入。';
     }
-    if (input.value !== s.draft) { input.value = s.draft; fitInput(); }
+    if (input.value !== s.draft) { hideMenu(); input.value = s.draft; fitInput(); }
+    output.hidden = !s.commandOutput;
+    document.getElementById('slashText').textContent = s.commandOutput;
     document.getElementById('send').disabled = s.busy;
     document.getElementById('stop').disabled = !s.busy;
     document.getElementById('status').textContent = s.status;

@@ -440,6 +440,7 @@ interface ViewContext {
 }
 interface Page {
   plugins: {
+    registerCommand(name: string, spec: { description: string; handler(args: string): string | Promise<string> }): () => void;
     register(plugin: { slot: string; id: string; mount(context: ViewContext): void }): () => void;
     list(): { slot: string; id: string }[];
   };
@@ -2355,5 +2356,51 @@ test('替换聊天时只更新 Store，隐藏节点不收流、不提供数据�
       assert.equal(input.value, '独立草稿');
       assert.equal(page.attempts.length, 0);
     } finally { page.fireWindowEvent('pagehide'); }
+  } finally { await h.stop(); }
+});
+
+
+test('斜杠命令：键盘补全、模型候选、插件撤销和转义发送', async () => {
+  const h = await startHttpHost();
+  try {
+    const page = await loadPage(h, await h.loadPage());
+    const node = (id: string) => page.byId.get(id)!;
+    const input = node('input'), menu = node('slashMenu');
+    const type = (text: string) => { input.value = text; input.dispatch('input'); };
+    const key = (key: string) => input.dispatch('keydown', { key, preventDefault() {} });
+    const send = async (text: string) => { type(text); pressEnter(input); await page.settle(25); };
+    type('/'); assert.equal(menu.children.length, 7);
+    key('ArrowDown'); key('Tab'); assert.equal(input.value, '/new ');
+    type('/mo'); pressEnter(input, { isComposing: true }); assert.equal(input.value, '/mo');
+    key('Tab'); assert.equal(input.value, '/model ');
+    menu.children[0]!.dispatch('click'); assert.equal(input.value, '/model local-mock');
+    pressEnter(input); await page.settle(20); assert.match(node('slashText').textContent, /local-mock/);
+    key('Escape'); assert.ok(node('slashOutput').hidden);
+    await send('/help'); assert.match(node('slashText').textContent, /\/resume/);
+    await send('/model bogus'); assert.equal(input.value, '/model bogus');
+    const spec = { description: '测试', handler: (args: string) => `<b>${args}</b>` };
+    const remove = page.plugins.registerCommand('echo', spec);
+    assert.throws(() => page.plugins.registerCommand('help', spec));
+    await send('/echo 两 个'); assert.equal(node('slashText').textContent, '<b>两 个</b>');
+    remove(); await send('/echo secret'); assert.equal(input.value, '/echo secret');
+    assert.match(page.statusText(), /未知命令/);
+    let done!: (value: string) => void;
+    page.plugins.registerCommand('slow', { description: '等待', handler: () => new Promise<string>(r => { done = r; }) });
+    type('/slow'); pressEnter(input); type('下一条'); done('旧结果'); await page.settle(10);
+    assert.equal(input.value, '下一条'); assert.ok(node('slashOutput').hidden);
+    await send('/session'); const before = node('slashText').textContent.split('\n')[0]!;
+    await send('/new'); await page.settle(80); await send('/session');
+    assert.notEqual(node('slashText').textContent.split('\n')[0], before);
+    const created = node('slashText').textContent.split('\n')[0]!;
+    await send('/resume'); assert.ok(node('slashText').textContent.includes(created));
+    await send('/new'); await page.settle(80);
+    await send('/resume ' + created); await page.settle(80);
+    await send('/session'); assert.equal(node('slashText').textContent.split('\n')[0], created);
+    await send('/tools'); assert.match(node('slashText').textContent, /read/);
+    await send('/reload'); assert.ok(page.attempts.some(a => a.path === '/api/resources/reload'));
+    assert.equal(submitAttempts(page), 0);
+    await send('//help'); assert.equal(submitAttempts(page), 1);
+    assert.equal(JSON.parse(page.attempts.find(a => a.path === '/api/runs')!.body).prompt, '/help');
+    closeStreams(page);
   } finally { await h.stop(); }
 });
