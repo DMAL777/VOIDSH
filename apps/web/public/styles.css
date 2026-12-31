@@ -398,11 +398,11 @@ button.primary {
 .panel-title { font-size: 13px; font-weight: 600; flex: 1; }
 .right-panel-head button { padding: 4px 10px; font-size: 12px; }
 
-#profileLabel:not([hidden]) {
+.view-choice, #profileLabel:not([hidden]) {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 10px 12px; font-size: 13px; border-bottom: 1px solid var(--line);
 }
-#profileSelect {
+#sessionLayout, #profileSelect {
   min-width: 0; max-width: 50%; padding: 5px 8px; font: inherit;
   color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 7px;
 }
@@ -533,3 +533,7 @@ button.primary {
 .workspace-path, #workspaceNote { color: var(--muted); overflow-wrap: anywhere; max-height: 5em; overflow: auto; }
 .workspace-heading { font-size: 12px; font-weight: 600; padding: 7px 8px 2px; overflow-wrap: anywhere; }
 #currentCwd.missing, .workspace-heading.missing, #workspaceNote.missing { color: var(--warn, #d97706); }
+
+.ui-slot, .ui-view { display: contents; }
+.ui-view[hidden] { display: none; }
+.compact-list button { padding-block: 4px; }

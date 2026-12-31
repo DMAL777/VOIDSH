@@ -1,3 +1,4 @@
+(() => {
 /**
  * VoidSH 最薄浏览器界面（M0：输入、流式输出、停止）。
  * 零外部资源：不加载远程脚本、字体、分析（规划 §2 职责表对 apps/web 的硬约束）。
@@ -148,11 +149,9 @@ function fitInput() {
   input.style.height = "auto";
   if (input.value) input.style.height = `${Math.min(input.scrollHeight + 2, 200)}px`;
 }
-input.addEventListener("input", () => { inputEditVersion += 1; fitInput(); });
+
 let followTail = true;
-thread.addEventListener("scroll", () => {
-  followTail = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 48;
-});
+
 function scrollToTail() {
   followTail = true;
   thread.scrollTop = thread.scrollHeight;
@@ -697,15 +696,20 @@ function syncWorkspaces(items, choice = workspaceSelect.value) {
   showSelection();
   showCwd();
 }
-workspaceSelect.addEventListener("change", () => {
+function selectWorkspace(id) {
+  if (id !== undefined) {
+    if (managing || (id && !workspaces.some(w => w.id === id))) return;
+    workspaceSelect.value = id;
+  }
   showSelection();
   note(selectedWorkspace()?.status === "missing-dir" ? "目录不可用，恢复后请刷新" : "仅用于新会话，当前目录不变");
-});
-async function manageWorkspace(action) {
+}
+async function manageWorkspace(action, fields = {}) {
+  if (!['create', 'rename', 'delete'].includes(action)) return;
   if (!token || managing || switching) return;
   const w = selectedWorkspace();
-  const title = workspaceTitle.value.trim();
-  const path = workspaceRoot.value.trim();
+  const title = (fields.title ?? workspaceTitle.value).trim();
+  const path = (fields.path ?? workspaceRoot.value).trim();
   if (action === "create" && !path) return note("请输入已有目录的绝对路径", true);
   if (action !== "create" && !w) return;
   if (action === "rename" && !title) return note("请输入新名称", true);
@@ -726,14 +730,10 @@ async function manageWorkspace(action) {
   } catch (error) { note(describeError(error), true); }
   finally { managing = false; showSelection(); }
 }
-for (const [id, action] of [["workspaceAdd", "create"], ["workspaceRename", "rename"], ["workspaceRemove", "delete"]]) {
-  document.getElementById(id).addEventListener("click", () => void manageWorkspace(action));
-}
-
-sendBtn.addEventListener("click", () => void submit());
+document.getElementById("newSession")?.addEventListener("click", createSession);
 // 中文「新会话」：重置本页身份——随机唯一编号（只存 ID，禁存原文）、清空 thread、恢复状态。
 // busy 期间不重置：停止与失败收尾照常走完。Node 页面替身缺按钮时安全跳过（?.）。
-document.getElementById("newSession")?.addEventListener("click", async () => {
+async function createSession() {
   if (busy) { statusLine.textContent = "请先停止当前任务，再新建会话"; return; }
   if (switching) { statusLine.textContent = "正在切换会话，请稍候"; return; }
   conversationVersion += 1; // P077：新建即作废旧的启动恢复
@@ -763,10 +763,10 @@ document.getElementById("newSession")?.addEventListener("click", async () => {
   // 新会话身份立即可见：把新编号插到列表并高亮，不必等下一次刷新。
   if (!sessionIds.includes(session)) sessionIds = [session, ...sessionIds];
   renderSessionList();
-});
+}
 
 // ---- S03（task-30）：会话列表与续聊（中文页面可选回、续聊） ----
-const sessionListEl = document.getElementById("sessions");
+
 function messageText(m) {
   return (m.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
 }
@@ -911,7 +911,6 @@ async function restoreConversation() {
   }
 }
 async function refreshSessions() {
-  if (!sessionListEl) return;
   try {
     const revision = ++listRevision;
     const res = await fetch("/api/sessions");
@@ -945,41 +944,8 @@ function sessionName(id) {
   const stamp = new Date(date).toLocaleString("zh-CN", { month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit" });
   return titles.get(id) || `会话 · ${stamp} · ${id.slice(-4)}`;
 }
-function renderSessionList() {
-  if (!sessionListEl) return;
-  const keyword = (searchEl?.value ?? "").trim().toLowerCase();
-  sessionListEl.replaceChildren();
-  const ungrouped = new Set(sessionIds);
-  function appendGroup(w, ids) {
-    const matching = ids.filter(id => {
-      if (!ungrouped.delete(id)) return false;
-      return `${sessionName(id)} ${id} ${w?.title ?? ""} ${w?.path ?? ""}`.toLowerCase().includes(keyword);
-    });
-    if (!matching.length && (!w || keyword)) return;
-    if (workspaces.length) {
-      const missing = w?.status === "missing-dir";
-      const heading = el("div", "workspace-heading", w ? `${missing ? "目录不可用 · " : ""}${w.title}` : "未分组");
-      if (missing) heading.classList.add("missing");
-      heading.title = w?.path ?? "";
-      sessionListEl.appendChild(heading);
-    }
-    for (const id of matching) {
-    const name = sessionName(id);
-    const b = document.createElement("button");
-    b.type = "button";
-    b.textContent = pendingSessions.has(id) ? `待审批 · ${name}` : name;
-    b.title = `${name} · ${id}`;
-    if (id === session) b.classList.add("active");
-    b.addEventListener("click", () => { void openSession(id); });
-    sessionListEl.appendChild(b);
-    }
-  }
-  for (const w of workspaces) appendGroup(w, w.sessionIds);
-  appendGroup(null, [...ungrouped]);
-}
-searchEl?.addEventListener("input", renderSessionList);
-void refreshSessions();
-stopBtn.addEventListener("click", () => {
+function renderSessionList() { ui.notify('sessions'); }
+function stopRun() {
   if (!runId) {
     if (busy) {
       stopIntent = true;
@@ -988,16 +954,7 @@ stopBtn.addEventListener("click", () => {
     return;
   }
   requestStop(runId);
-});
-
-// 中文输入法：组合输入过程中的回车（选词、确认候选）不得触发发送。
-// 规划把这条列为 M2 的实测验收项，这里先按 isComposing 与 keyCode 229 双重判断实现。
-input.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" || event.shiftKey) return;
-  if (event.isComposing || event.keyCode === 229) return;
-  event.preventDefault();
-  submit();
-});
+}
 
 document.querySelector(".audit summary")?.addEventListener("click", async () => {
   try {
@@ -1117,7 +1074,8 @@ async function boot() {
 
 // 关闭页面只关流：不发取消、不留连接，也不在页面已卸载后继续重连。
 if (typeof window !== "undefined" && window.addEventListener) {
-  window.addEventListener("pagehide", () => {
+  window.addEventListener("pagehide", event => {
+    if (!event?.persisted) ui.dispose();
     pageClosing = true;
     if (retryTimer !== null) {
       window.clearTimeout(retryTimer);
@@ -1128,4 +1086,47 @@ if (typeof window !== "undefined" && window.addEventListener) {
   });
 }
 
+const ui = createUiPlugins({
+  workspace: { mount: mountWorkspace, port: {
+    read: () => ({ workspaces: workspaceSnapshot(), selected: workspaceSelect.value, defaultCwd, managing, note: workspaceNote.textContent }),
+    actions: { select: selectWorkspace, manage: manageWorkspace, createSession },
+  } },
+  sessions: { mount: mountSessions, port: {
+    read: () => ({ session, sessionIds: [...sessionIds], workspaces: workspaceSnapshot(),
+      names: new Map(sessionIds.map(id => [id, sessionName(id)])), pendingSessions: new Set(pendingSessions) }),
+    actions: { open: openSession, createSession },
+  } },
+  chat: { mount: mountChat, port: {
+    read: () => ({ session, busy, draft: input.value, status: statusLine.textContent, connection: connSelect.value,
+      messages: Array.from(thread.children, node => ({ kind: node.className, text: node.textContent })) }),
+    actions: { submit, stop: stopRun, follow: value => { followTail = value; },
+      edit(text) {
+        if (input.value !== text) input.value = text;
+        inputEditVersion++; fitInput(); ui.notify('chat');
+      } },
+  } },
+  approval: policyPanel.plugin,
+});
+function workspaceSnapshot() { return workspaces.map(w => ({ ...w, sessionIds: [...w.sessionIds] })); }
+window.VoidSH = ui.api;
+const layout = document.getElementById('sessionLayout');
+let removeCompact;
+function changeLayout() {
+  if (layout.value === 'compact') {
+    removeCompact ??= ui.api.register({ slot: 'sessions', id: 'builtin.compact', mount: mountCompact });
+  } else {
+    removeCompact?.();
+    removeCompact = undefined;
+  }
+  try { localStorage.setItem('vsh.sessionLayout', layout.value); } catch {}
+}
+layout.addEventListener('change', changeLayout);
+try {
+  if (localStorage.getItem('vsh.sessionLayout') === 'compact') {
+    layout.value = 'compact';
+    changeLayout();
+  }
+} catch {}
+void refreshSessions();
 boot();
+})();

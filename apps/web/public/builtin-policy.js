@@ -1,5 +1,15 @@
 // 随产品装配的审批面板。页面只传递视图端口，不暴露运行令牌。
 function createPolicyPanel({ blocks, statusLine, rightPanelEl, el, api, describeError, setRightPanel, pendingChanged }) {
+const decisions = new Map();
+let mounted = false;
+function bindButtons(active) {
+  for (const { handlers } of decisions.values()) {
+    for (const { button, decide } of handlers.values()) {
+      if (active) button.addEventListener('click', decide);
+      else button.removeEventListener('click', decide);
+    }
+  }
+}
 const authBox = document.getElementById("authorizations");
 const authList = document.getElementById("authList");
 const pendingBadgeEl = document.getElementById("pendingBadge");
@@ -18,6 +28,8 @@ function updatePendingBadge() {
   if (heading) heading.textContent = pending ? `待授权 · ${pending}` : "审批记录";
 }
 function resetSessionPanels() {
+  if (mounted) bindButtons(false);
+  decisions.clear();
   authList.replaceChildren();
   authBox.hidden = true;
   updatePendingBadge();
@@ -56,11 +68,14 @@ function renderAuthorization(request, previewText) {
   // pre 自带保留换行的 UA 样式，不靠内联 style（测试桩的节点没有 style 属性）。
   const previewBox = el("pre", "row preview", "内容预览：加载中…");
   card.append(previewBox);
+  const handlers = new Map();
+  decisions.set(request.id, { request, card, handlers, previewBox });
   const actions = el("div", "actions");
   for (const [label, decision, kind] of [["批准", "approved", "primary"], ["拒绝", "denied", "ghost"]]) {
     const button = el("button", kind, label);
     button.type = "button";
-    button.addEventListener("click", async () => {
+    const decide = async () => {
+      if (button.disabled || decisions.get(request.id)?.card !== card || card.classList.contains('settled')) return;
       const buttons = actions.querySelectorAll("button");
       for (const b of buttons) b.disabled = true;
       try {
@@ -68,6 +83,7 @@ function renderAuthorization(request, previewText) {
         // 宿主的决定接口恒 200，受理与否在应答体里（apps/host/src/http.ts：{decided}）。
         // decided:false 表示这条决定没被受理（请求不存在、已被决定或已过期），
         // 绝不能就地显示成已批准；最终结果以宿主推来的 authorization_decided 为准。
+        if (decisions.get(request.id)?.card !== card) return;
         if (reply?.decided !== true) {
           if (!card.classList.contains("settled")) {
             statusLine.textContent = "决定未受理：请求可能已被决定或已过期，以事件流为准（可重试）";
@@ -78,15 +94,17 @@ function renderAuthorization(request, previewText) {
         // decided:true 只说明宿主受理了这次决定，最终结果以宿主推来的 authorization_decided 为准。
         // 事件未到时卡片保持等待确认：不就地定案，按钮保持禁用防重复提交。
         // 宿主事件先定案时，迟到的成功应答也不得改写卡片。
-        if (card.classList.contains("settled")) return;
+        if (decisions.get(request.id)?.card !== card || card.classList.contains("settled")) return;
         statusLine.textContent = "决定已提交，等待宿主确认";
       } catch (error) {
         // 迟到的失败同样不得改写已定案的卡片，也不得把按钮重新启用。
-        if (card.classList.contains("settled")) return;
+        if (decisions.get(request.id)?.card !== card || card.classList.contains("settled")) return;
         statusLine.textContent = `决定提交失败：${describeError(error)}（可重试）`;
         for (const b of buttons) b.disabled = false;
       }
-    });
+    };
+    handlers.set(decision, { button, decide });
+    if (mounted) button.addEventListener('click', decide);
     actions.append(button);
   }
   card.append(actions);
@@ -143,5 +161,18 @@ function render(e) {
   }
   return true;
 }
-return { render, renderAuthorization, resetSessionPanels, clear: () => callIdByRequest.clear() };
+const plugin = {
+  mount() {
+    mounted = true; bindButtons(true);
+    return () => { mounted = false; bindButtons(false); };
+  },
+  port: {
+    read: () => Array.from(decisions.values(), ({ request, card, previewBox }) => ({
+      ...request, preview: previewBox.textContent, verdict: card.querySelector('.verdict').textContent,
+      disabled: card.querySelector('button').disabled,
+    })),
+    actions: { decide: (id, decision) => decisions.get(id)?.handlers.get(decision)?.decide() },
+  },
+};
+return { plugin, render, renderAuthorization, resetSessionPanels, clear: () => callIdByRequest.clear() };
 }

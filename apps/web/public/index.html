@@ -17,27 +17,31 @@
         <span class="brand">VoidSH</span>
         <button id="newSession" type="button" title="新建会话">＋ 新会话</button>
       </div>
-      <section class="workspaces" aria-label="工作区">
-        <label for="workspaceSelect">新会话使用的目录</label>
-        <select id="workspaceSelect" disabled></select>
-        <div id="workspacePath" class="workspace-path"></div>
-        <details id="workspaceManager">
-          <summary>添加或管理工作区</summary>
-          <label for="workspaceRoot">已有文件夹的绝对路径</label>
-          <input id="workspaceRoot" autocomplete="off" placeholder="例如 D:\Projects\App">
-          <label for="workspaceTitle">工作区名称（添加时可选）</label>
-          <input id="workspaceTitle" autocomplete="off" placeholder="默认使用文件夹名">
-          <button id="workspaceAdd" type="button">添加</button>
-          <button id="workspaceRename" type="button" disabled>重命名</button>
-          <button id="workspaceRemove" type="button" disabled>移除</button>
-          <p class="hint">管理上方所选工作区。移除只取消分组，不删除文件和会话，也不改变已有会话目录。</p>
-        </details>
-        <div id="workspaceNote" role="status"></div>
-      </section>
-      <div class="sidebar-search">
-        <input id="sessionSearch" type="search" placeholder="搜索会话…" autocomplete="off">
-      </div>
-      <div id="sessions" class="session-list" aria-label="会话列表"></div>
+    <div class="ui-slot" id="workspaceSlot"><div class="ui-view" id="workspaceView">
+        <section class="workspaces" aria-label="工作区">
+          <label for="workspaceSelect">新会话使用的目录</label>
+          <select id="workspaceSelect" disabled></select>
+          <div id="workspacePath" class="workspace-path"></div>
+          <details id="workspaceManager">
+            <summary>添加或管理工作区</summary>
+            <label for="workspaceRoot">已有文件夹的绝对路径</label>
+            <input id="workspaceRoot" autocomplete="off" placeholder="例如 D:\Projects\App">
+            <label for="workspaceTitle">工作区名称（添加时可选）</label>
+            <input id="workspaceTitle" autocomplete="off" placeholder="默认使用文件夹名">
+            <button id="workspaceAdd" type="button">添加</button>
+            <button id="workspaceRename" type="button" disabled>重命名</button>
+            <button id="workspaceRemove" type="button" disabled>移除</button>
+            <p class="hint">管理上方所选工作区。移除只取消分组，不删除文件和会话，也不改变已有会话目录。</p>
+          </details>
+          <div id="workspaceNote" role="status"></div>
+        </section>
+    </div></div>
+    <div class="ui-slot" id="sessionsSlot"><div class="ui-view" id="sessionsView">
+        <div class="sidebar-search">
+          <input id="sessionSearch" type="search" placeholder="搜索会话…" autocomplete="off">
+        </div>
+        <div id="sessions" class="session-list" aria-label="会话列表"></div>
+    </div></div>
     </div>
   </div>
 
@@ -60,24 +64,26 @@
       </button>
     </header>
 
-    <section class="thread" id="thread" aria-live="polite" aria-label="对话与工具流">
-      <p class="hint"><strong>今天想做什么？</strong>从下方输入任务。需要授权时，请核对目标和内容后再决定。</p>
-    </section>
+    <div class="ui-slot" id="chatSlot"><div class="ui-view" id="chatView">
+      <section class="thread" id="thread" aria-live="polite" aria-label="对话与工具流">
+        <p class="hint"><strong>今天想做什么？</strong>从下方输入任务。需要授权时，请核对目标和内容后再决定。</p>
+      </section>
 
-    <footer class="composer">
-      <textarea id="input" rows="2" aria-label="任务输入框" placeholder="输入任务，Enter 发送，Shift + Enter 换行" autocomplete="off"></textarea>
-      <div class="conn-row">
-        <label for="connSelect">模型连接</label>
-        <select id="connSelect"></select>
-        <span class="hint">Shift + Enter 换行</span>
-        <div class="buttons">
-          <button id="send" class="primary" type="button">发送</button>
-          <button id="stop" type="button" disabled>停止</button>
+      <footer class="composer">
+        <textarea id="input" rows="2" aria-label="任务输入框" placeholder="输入任务，Enter 发送，Shift + Enter 换行" autocomplete="off"></textarea>
+        <div class="conn-row">
+          <label for="connSelect">模型连接</label>
+          <select id="connSelect"></select>
+          <span class="hint">Shift + Enter 换行</span>
+          <div class="buttons">
+            <button id="send" class="primary" type="button">发送</button>
+            <button id="stop" type="button" disabled>停止</button>
+          </div>
         </div>
-      </div>
-    </footer>
+      </footer>
 
-    <div class="status" id="status" role="status">空闲</div>
+      <div class="status" id="status" role="status">空闲</div>
+    </div></div>
   </div>
 
   <div class="right-panel" id="rightPanel">
@@ -89,12 +95,18 @@
       </button>
     </div>
 
+    <label class="view-choice">会话列表<select id="sessionLayout">
+      <option value="default">工作区分组</option>
+      <option value="compact">紧凑列表</option>
+    </select></label>
     <label id="profileLabel" hidden>所有会话的新任务<select id="profileSelect"></select></label>
 
-    <section class="authorizations" id="authorizations" hidden>
-      <h2 id="authHeading">待授权</h2>
-      <div id="authList"></div>
-    </section>
+    <div class="ui-slot" id="approvalSlot"><div class="ui-view" id="approvalView">
+      <section class="authorizations" id="authorizations" hidden>
+        <h2 id="authHeading">待授权</h2>
+        <div id="authList"></div>
+      </section>
+    </div></div>
 
     <details class="audit" open>
       <summary>模型请求记录</summary>
@@ -103,6 +115,8 @@
   </div>
 
 </div>
+<script src="/ui-plugins.js"></script>
+<script src="/builtin-views.js"></script>
 <script src="/builtin-policy.js"></script>
 <script src="/app.js"></script>
 </body>

@@ -165,6 +165,7 @@ interface Node3 {
   replaceChildren(...children: Node3[]): void;
   append(...children: Node3[]): void;
   addEventListener(type: string, handler: (event: DomEvent) => unknown): void;
+  removeEventListener(type: string, handler: (event: DomEvent) => unknown): void;
   dispatch(type: string, event?: DomEvent): void;
 }
 
@@ -274,6 +275,9 @@ function makeNode(tag: string): Node3 {
       const list = node.listeners.get(type) ?? [];
       list.push(handler);
       node.listeners.set(type, list);
+    },
+    removeEventListener(type, handler) {
+      node.listeners.set(type, (node.listeners.get(type) ?? []).filter(fn => fn !== handler));
     },
     dispatch(type: string, event: DomEvent = { preventDefault(): void {} }): void {
       for (const handler of node.listeners.get(type) ?? []) void handler(event);
@@ -425,7 +429,18 @@ function eventSourceFactory(h: HttpHost, cookie: string, sink: FakeSource[]): (u
 }
 
 // ------------------------------------------------------------------ 装载页面脚本
+interface ViewContext {
+  root: Node3;
+  listen(node: Node3, event: string, handler: () => void): void;
+  cleanup(fn: () => void): void;
+  read(): unknown;
+  actions: { edit(text: string): void; decide(id: string, decision: string): void };
+}
 interface Page {
+  plugins: {
+    register(plugin: { slot: string; id: string; mount(context: ViewContext): void }): () => void;
+    list(): { slot: string; id: string }[];
+  };
   byId: Map<string, Node3>;
   sources: FakeSource[];
   posts: { path: string; body: string; status: number; response: string }[];
@@ -524,7 +539,7 @@ async function loadPage(
     URL,
     console,
   };
-  const script = ["builtin-policy.js", "app.js"].map(file => readFileSync(path.join(rootDir, "apps", "web", "public", file), "utf8")).join("\n");
+  const script = ["ui-plugins.js", "builtin-views.js", "builtin-policy.js", "app.js"].map(file => readFileSync(path.join(rootDir, "apps", "web", "public", file), "utf8")).join("\n");
   runInNewContext(script, sandbox, { filename: "apps/web/public/app.js" });
   await new Promise((resolve) => setTimeout(resolve, 80));
 
@@ -532,6 +547,7 @@ async function loadPage(
   const authList = byId.get("authList") ?? makeNode("div");
   const thread = byId.get("thread") ?? makeNode("div");
   return {
+    plugins: (window as typeof window & { VoidSH: Page['plugins'] }).VoidSH,
     byId,
     sources,
     posts,
@@ -2171,5 +2187,87 @@ test('Profile：右侧选择器切换宿主能力，失败回退，重载同步�
     ui.byId.get('reloadResources')!.dispatch('click');
     await ui.settle(30);
     assert.equal(select.value, 'default');
+  } finally { await h.stop(); }
+});
+
+test('视图插件：挂载失败回收，乱序撤销，旧动作失效，草稿与监听不重复', async () => {
+  const h = await startHttpHost();
+  try {
+    const page = await loadPage(h, await h.loadPage());
+    const { plugins, byId } = page;
+    assert.equal(plugins.list().length, 4);
+    const send = byId.get('send')!;
+    let cleaned = 0;
+    assert.throws(() => plugins.register({ slot: 'chat', id: 'broken', mount(ctx) {
+      ctx.cleanup(() => cleaned++);
+      ctx.listen(send, 'click', () => assert.fail());
+      throw Error('broken');
+    } }), /broken/);
+    assert.equal(cleaned, 1);
+    assert.equal(send.listeners.get('click')?.length, 1);
+    let first!: ViewContext;
+    const off = plugins.register({ slot: 'chat', id: 'a', mount(ctx) { first = ctx; } });
+    first.actions.edit('未发送的草稿');
+    assert.equal(send.listeners.get('click')?.length, 0);
+    const undo = plugins.register({ slot: 'chat', id: 'b', mount() {} });
+    first.actions.edit('已失效');
+    off(); off(); undo(); undo();
+    assert.equal(byId.get('input')!.value, '未发送的草稿');
+    assert.equal(send.listeners.get('click')?.length, 1);
+    assert.equal(byId.get('chatView')!.hidden, false);
+    const restore = plugins.register({ slot: 'workspace', id: 'w', mount() {} });
+    assert.equal(byId.get('workspaceAdd')!.listeners.get('click')?.length, 0);
+    restore();
+    assert.equal(byId.get('workspaceAdd')!.listeners.get('click')?.length, 1);
+    const dispose = plugins.register({ slot: 'workspace', id: 'onClose', mount(ctx) { ctx.cleanup(() => cleaned++); } });
+    page.fireWindowEvent('pagehide');
+    dispose();
+    assert.equal(cleaned, 2);
+    assert.equal(send.listeners.get('click')?.length, 0);
+    assert.throws(() => plugins.register({ slot: 'chat', id: 'late', mount() {} }), /已关闭/);
+    assert.equal(page.attempts.length, 0);
+  } finally { await h.stop(); }
+});
+
+test('视图插件：紧凑列表响应新建，卸载恢复分组和搜索', async () => {
+  const h = await startHttpHost();
+  try {
+    const page = await loadPage(h, await h.loadPage());
+    const layout = page.byId.get('sessionLayout')!;
+    layout.value = 'compact'; layout.dispatch('change');
+    assert.equal(page.byId.get('sessionsView')!.hidden, true);
+    page.byId.get('newSession')!.dispatch('click');
+    await page.settle();
+    assert.ok(page.byId.get('sessionsSlot')!.querySelector('button.active'));
+    layout.value = 'default'; layout.dispatch('change');
+    assert.ok(page.byId.get('sessions')!.querySelector('button.active'));
+    assert.equal(page.byId.get('sessionSearch')!.listeners.get('input')?.length, 1);
+  } finally { await h.stop(); }
+});
+
+test('视图插件：待审批期间换面板保留同一卡片和流，决定只提交一次', async () => {
+  const h = await startHttpHost({ modelId: 'mock/tool' });
+  try {
+    const user = await h.loadPage();
+    const run = await startAwaitingRun(h, user);
+    const id = await waitForPending(h, user, run);
+    const page = await loadPage(h, user, storedRun(run));
+    const card = page.authCards(id)[0]!;
+    const button = card.querySelector('button')!;
+    const count = page.sources.length;
+    let ctx!: ViewContext;
+    const restore = page.plugins.register({ slot: 'approval', id: 'alt', mount(value) { ctx = value; } });
+    assert.equal((ctx.read() as { id: string }[])[0]?.id, id);
+    button.dispatch('click');
+    assert.equal(page.attempts.length, 0);
+    restore();
+    ctx.actions.decide(id, 'denied');
+    assert.equal(page.sources.length, count);
+    assert.equal(page.authCards(id)[0], card);
+    assert.equal(button.listeners.get('click')?.length, 1);
+    button.dispatch('click'); button.dispatch('click');
+    await page.settle();
+    assert.equal(page.attempts.filter(x => x.path.includes('/authorizations/')).length, 1);
+    for (const source of page.sources) source.close();
   } finally { await h.stop(); }
 });

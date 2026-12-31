@@ -435,7 +435,7 @@ test("未授权探测之后，已有会话仍可读写", async () => {
 test("静态资源不下发令牌：/app.js 与 /styles.css 不带 set-cookie", async () => {
   const h = await startHttpHost();
   try {
-    for (const asset of ["/app.js", "/styles.css"]) {
+    for (const asset of ["/ui-plugins.js", "/builtin-views.js", "/builtin-policy.js", "/app.js", "/styles.css"]) {
       const reply = await h.call(asset);
       assert.equal(reply.status, 200, `${asset} 要能加载`);
       assert.equal(
