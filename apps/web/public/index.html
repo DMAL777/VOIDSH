@@ -17,6 +17,23 @@
         <span class="brand">VoidSH</span>
         <button id="newSession" type="button" title="新建会话">＋ 新会话</button>
       </div>
+      <section class="workspaces" aria-label="工作区">
+        <label for="workspaceSelect">新会话使用的目录</label>
+        <select id="workspaceSelect" disabled></select>
+        <div id="workspacePath" class="workspace-path"></div>
+        <details id="workspaceManager">
+          <summary>添加或管理工作区</summary>
+          <label for="workspaceRoot">已有文件夹的绝对路径</label>
+          <input id="workspaceRoot" autocomplete="off" placeholder="例如 D:\Projects\App">
+          <label for="workspaceTitle">工作区名称（添加时可选）</label>
+          <input id="workspaceTitle" autocomplete="off" placeholder="默认使用文件夹名">
+          <button id="workspaceAdd" type="button">添加</button>
+          <button id="workspaceRename" type="button" disabled>重命名</button>
+          <button id="workspaceRemove" type="button" disabled>移除</button>
+          <p class="hint">管理上方所选工作区。移除只取消分组，不删除文件和会话，也不改变已有会话目录。</p>
+        </details>
+        <div id="workspaceNote" role="status"></div>
+      </section>
       <div class="sidebar-search">
         <input id="sessionSearch" type="search" placeholder="搜索会话…" autocomplete="off">
       </div>
@@ -29,7 +46,10 @@
       <button id="sidebarToggle" class="icon-btn" type="button" title="收起/展开会话栏" aria-label="收起或展开会话栏">
         <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 3.5h12M2 8h12M2 12.5h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>
       </button>
-      <div class="conn" id="conn">连接信息加载中…</div>
+      <div class="session-caption">
+        <div id="currentCwd" aria-live="polite">正在确认当前目录…</div>
+        <div class="conn" id="conn">连接信息加载中…</div>
+      </div>
       <div class="topbar-spacer"></div>
       <button id="themeToggle" class="icon-btn" type="button" title="切换深浅色" aria-label="切换深浅色主题">
         <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="3.5" fill="currentColor"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M13 3l-1.4 1.4M4.4 11.6L3 13" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/></svg>

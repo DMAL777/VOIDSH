@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request as httpRequest, type ServerResponse } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, realpathSync, renameSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -1086,5 +1086,50 @@ test("1B：快照隔离会话、携带待审预览，按游标续传至取消后
     assert.deepEqual(final.previews, {});
     assert.equal(final.approvals[0].decision, "denied");
     assert.equal(final.runs[0].status, "cancelled");
+  } finally { await h.stop(); }
+});
+
+test('1E：并发会话按创建目录审批和执行，移除注册不改变 cwd，失效不回退', async () => {
+  const h = await startHttpHost({ modelId: 'mock/tool' });
+  try {
+    const { cookie, token } = await h.loadPage();
+    const post = (url: string, body: object) => h.call('/api/' + url, { method: 'POST', cookie, header: token, body: JSON.stringify(body) });
+    const bootstrap = async () => JSON.parse((await h.call('/api/bootstrap', { cookie })).body);
+    const root = realpathSync.native((await bootstrap()).defaultCwd);
+    assert.equal((await h.call('/api/workspaces', { method: 'POST', cookie })).status, 401);
+    assert.equal((await post('sessions', { workspaceId: 'missing' })).status, 400);
+    const secret = path.join(root, '.ssh');
+    mkdirSync(secret);
+    assert.equal((await post('workspaces', { action: 'create', path: secret })).status, 400);
+    const rows = await Promise.all(['甲','乙'].map(async name => {
+      const cwd = path.join(root, name);
+      mkdirSync(path.join(cwd, 'notes'), { recursive: true });
+      const { workspaceId } = JSON.parse((await post('workspaces', { action: 'create', path: cwd })).body);
+      assert.ok(workspaceId);
+      const { session } = JSON.parse((await post('sessions', { workspaceId })).body);
+      assert.equal(session.cwd, cwd);
+      return { cwd, workspaceId, session: session.id };
+    }));
+    const [a,b] = [rows[0]!,rows[1]!];
+    assert.equal((await post('runs', { session: a.session, workspaceId: b.workspaceId, prompt: '改目录' })).status, 400);
+    assert.equal((await post('workspaces', { action: 'rename', id: a.workspaceId, title: '项目' })).status, 200);
+    assert.ok((await bootstrap()).workspaces.some((w: {title:string}) => w.title === '项目'));
+    assert.equal((await post('workspaces', { action: 'delete', id: a.workspaceId })).status, 200);
+    await Promise.all(rows.map(async ({cwd, session}, index) => {
+      const run = await h.runtime.startRun('写入', session);
+      for (let i=0; i<150 && !h.runtime.pendingAuthorizations(run).length; i++) await new Promise(r=>setTimeout(r,20));
+      const request = h.runtime.pendingAuthorizations(run)[0]!;
+      const dest = path.join(cwd, 'notes', 'mock.txt');
+      assert.equal(request.normalizedTarget, dest);
+      assert.ok(h.runtime.decide(request.id, index === 0 ? 'approved' : 'denied'));
+      const stream = await openStream(h, `/api/runs/${run}/events?since=0`, { cookie });
+      assert.ok((await stream.settle(4000)).ended);
+      if (!index) assert.match(readFileSync(dest, 'utf8'), /来自模拟节点/);
+      else assert.ok(!existsSync(dest));
+    }));
+    renameSync(b.cwd, b.cwd + '-old');
+    assert.equal((await bootstrap()).workspaces[0].status, 'missing-dir');
+    assert.equal((await post('sessions', {workspaceId:b.workspaceId})).status, 400);
+    assert.equal(JSON.parse((await post('runs', {session:b.session, prompt:'继续'})).body).error, 'VSH_E_WORKSPACE_INVALID');
   } finally { await h.stop(); }
 });

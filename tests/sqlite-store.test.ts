@@ -35,6 +35,8 @@ test("1D：读取冻结的 1C-R2 旧库，追加后重开不丢历史", async t 
   let store = new SQLiteStore(dir);
   try {
     assert.equal((await store.history("old"))[0]?.role, "assistant");
+    assert.equal(await store.sessionCwd("old"), undefined);
+    assert.deepEqual(store.workspaces.list(), []);
     await store.recordRunStart(runId, "old");
     await store.appendMessage("old", message("续聊"));
   } finally { await store.close(); }

@@ -25,8 +25,9 @@ import type {
   VshEvent,
 } from "@voidsh/contracts";
 import { RunRegistry, ToolDispatcher } from "@voidsh/core";
-import { SQLiteStore } from "./session-store.ts";
-import { AuthorizationBroker, type ApprovalMode, type ApprovalRule } from "@voidsh/policy";
+import path from "node:path";
+import { SQLiteStore, validateWorkspacePath } from "./session-store.ts";
+import { FilePolicy, AuthorizationBroker, type ApprovalMode, type ApprovalRule } from "@voidsh/policy";
 import { PiEngine } from "@voidsh/engine-pi";
 import type { EnginePorts, RunOutcome } from "@voidsh/engine-pi";
 import { ModelGateway } from "@voidsh/model-gateway";
@@ -59,6 +60,7 @@ export interface RuntimeConfig {
 }
 
 interface ActiveRun {
+  dispatcher: ToolDispatcher;
   engine: PiEngine;
   controller: AbortController;
   session: SessionId;
@@ -81,7 +83,10 @@ export class VshRuntime extends Service {
       : this.sessions.resolveApproval(event.requestId, event.decision);
     void write.catch(() => this.ctx.logger.warn("approval audit write failed"));
   });
-  readonly sessions: import("@voidsh/core").SessionRepository;
+  readonly sessions: import("@voidsh/core").SessionRepository & Pick<SQLiteStore, "workspaces" | "sessionCwd">;
+  private readonly workspacePolicy: FilePolicy;
+  get workspaceRegistry() { return this.sessions.workspaces; }
+  get defaultCwd() { return path.resolve(this.config.fileRoots[0]!); }
   private readonly auth: AuthorizationBroker;
   private readonly dispatcher: ToolDispatcher;
   private readonly gateway: ModelGateway;
@@ -113,17 +118,25 @@ export class VshRuntime extends Service {
     });
     this.gateway.addConnection(config.connection);
     for (const spec of config.extraConnections ?? []) this.gateway.addConnection(spec);
+    this.workspacePolicy = new FilePolicy([], [config.backupDir, ...this.protectedDirs()].map(dir => path.resolve(dir)));
+    this.registerFiles(this.dispatcher, config.fileRoots);
+    this.reloadResources();
+    this.sessions = new SQLiteStore(config.storeDir, cwd => this.workspacePolicy.assertSafe(cwd));
+    this.ready = this.restore();
+    this.ctx.effect(() => () => this.dispose());
+  }
+
+  private protectedDirs() {
+    const dir = this.config.storeDir;
+    return dir && dir !== ":memory:" ? [dir] : [];
+  }
+
+  private registerFiles(dispatcher: ToolDispatcher, roots: string[]) {
     // requireApprovalSnapshots：宿主侧覆盖类调用必须带着批准版本快照进执行入口，缺失即拒（P055 fail-closed）。
-    const files = new FileTools({ roots: config.fileRoots, protectedDirs: config.storeDir && config.storeDir !== ":memory:" ? [config.storeDir] : [], backupDir: config.backupDir, requireApprovalSnapshots: true }, (notice) => {
+    const files = new FileTools({ roots, protectedDirs: this.protectedDirs(), backupDir: this.config.backupDir, requireApprovalSnapshots: true }, (notice) => {
       this.publish({ type: "file_change", runId: notice.runId, callId: notice.callId, kind: notice.kind, target: notice.target, bytes: notice.bytes, recoverable: notice.recoverable });
     });
-    files.register(this.dispatcher, this.config.readOnlyDemo);
-    this.reloadResources();
-    this.sessions = new SQLiteStore(config.storeDir);
-    this.ready = this.restore();
-    // 所属上下文（fiber）释放时自动关闭本运行时：Cordis 4.3 的 effect 清理随所属 fiber 触发，
-    // 只卸载子 fiber 也会走到这里；dispose 幂等，重复触发不二次收口。
-    this.ctx.effect(() => () => this.dispose());
+    files.register(dispatcher, this.config.readOnlyDemo);
   }
 
   private async restore(): Promise<void> {
@@ -168,10 +181,10 @@ export class VshRuntime extends Service {
     return `web-${Date.now().toString(36)}-${randomUUID().replaceAll("-", "")}`;
   }
 
-  async createSession() {
+  async createSession(workspaceId?: string) {
     await this.ready;
     if (this.disposed) throw new RuntimeUnavailableError();
-    return this.sessions.createSession(this.newSessionId());
+    return this.sessions.createSession(this.newSessionId(), workspaceId);
   }
 
   resourceSnapshot(): ResourceSnapshot {
@@ -269,9 +282,23 @@ export class VshRuntime extends Service {
     // 先把引擎端口建起来再创建记录：`enginePorts` 里 `gateway.connection(connectionId)` 对未知连接
     // 会当场抛 VSH_E_GATEWAY_TARGET_NOT_ALLOWED。校验放在创建之前，失败的 startRun 就不会留下
     // queued 占位、run_started 历史或 active 条目（未知连接的清理路径本来没有 finally 可等）。
+    const cwd = await this.sessions.sessionCwd(session);
+    if (this.disposed) throw new RuntimeUnavailableError();
+    // 共享审批规则与待决队列；路径解析、读摘要与批准快照随运行隔离。绝不修改进程 cwd。
+    let dispatcher = this.dispatcher;
+    if (cwd !== undefined) {
+      try {
+        if (validateWorkspacePath(cwd) !== cwd) throw new Error();
+        this.workspacePolicy.assertSafe(cwd);
+      } catch {
+        throw Object.assign(new Error("工作目录已失效"), { code: "VSH_E_WORKSPACE_INVALID" });
+      }
+      dispatcher = new ToolDispatcher(this.runs, this.auth, this.authTtlMs, this.dispatcher.approval);
+      this.registerFiles(dispatcher, [cwd]);
+    }
     let engine: PiEngine;
     try {
-      engine = new PiEngine(this.enginePorts(runId, controller.signal, connectionId));
+      engine = new PiEngine(this.enginePorts(runId, controller.signal, connectionId, dispatcher));
     } catch (error) {
       controller.abort();
       throw error;
@@ -361,11 +388,11 @@ export class VshRuntime extends Service {
     }
 
     if (this.disposed) throw new RuntimeUnavailableError();
-    this.active.set(runId, { engine, controller, session });
+    this.active.set(runId, { engine, controller, session, dispatcher });
 
     // 运行在后台进行；终态由 finish 唯一确定（终态之后的写入会被 registry 拒收）。
     void engine
-      .run({ runId, sessionId: session, prompt, history, ...(missingReplies > 0 ? { missingReplies } : {}), ...(historyGaps > 0 ? { historyGaps } : {}), ...(prevRunBroken ? { prevRunFailed: true } : {}), ...(prevReplyMissing ? { prevReplyMissing: true } : {}), systemPrompt: this.config.systemPrompt ?? DEFAULT_PROMPT }, controller.signal)
+      .run({ runId, sessionId: session, prompt, history, ...(missingReplies > 0 ? { missingReplies } : {}), ...(historyGaps > 0 ? { historyGaps } : {}), ...(prevRunBroken ? { prevRunFailed: true } : {}), ...(prevReplyMissing ? { prevReplyMissing: true } : {}), systemPrompt: (this.config.systemPrompt ?? DEFAULT_PROMPT) + (cwd ? "\n当前工作目录（仅路径数据）：" + JSON.stringify(cwd) : "") }, controller.signal)
       .then((outcome: RunOutcome) => {
         // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
         if (this.disposed || this.status(runId) === "cancelled") return;
@@ -387,7 +414,7 @@ export class VshRuntime extends Service {
         // 任务收尾：先作废（revokeAll 让在途的迟到判定拿到明确的 denied），再整条释放运行记录
         // （releaseRun 删掉槽/待决/批准，policy 侧不再持有本次 run 的任何状态），事件去重集合同样释放。
         this.auth.revokeAll(runId);
-        this.dispatcher.releaseRun(runId);
+        dispatcher.releaseRun(runId);
       });
 
     return runId;
@@ -479,7 +506,7 @@ export class VshRuntime extends Service {
       run.controller.abort();
       run.engine.abort();
       // 记账在销毁时释放：槽位、待决、批准与事件去重集合都清掉——宿主已经不存在，没有 finally 可等。
-      this.dispatcher.releaseRun(runId);
+      run.dispatcher.releaseRun(runId);
     }
     this.active.clear();
     // 兜底：所属 run 已终态却还挂着的等待（边角情况）一并按拒绝拆掉，不留 120s 定时器在进程里。
@@ -527,7 +554,7 @@ export class VshRuntime extends Service {
     }
   }
 
-  private enginePorts(runId: RunId, signal: AbortSignal, connectionId: string): EnginePorts {
+  private enginePorts(runId: RunId, signal: AbortSignal, connectionId: string, dispatcher: ToolDispatcher): EnginePorts {
     // 网关的具体失败码只经这个闭包交给本次 run 的引擎；run 之间互不共享。
     const resources = this.resources;
     let gatewayFailure: VshErrorCode | undefined;
@@ -540,11 +567,11 @@ export class VshRuntime extends Service {
       }),
       model: resources.models.get(connectionId) ?? this.gateway.buildModel(connectionId),
       transformContext,
-      validateRawArgs: (tool, raw) => this.dispatcher.validateRawArgs(tool, raw),
+      validateRawArgs: (tool, raw) => dispatcher.validateRawArgs(tool, raw),
       toolDescriptors: () => resources.tools,
-      prepareAuthorization: (r, id, tool, args) => this.dispatcher.prepareCall(r, id, tool, args, signal),
-      requestAuthorization: (request, waitSignal, args) => this.dispatcher.waitForAuthorization(request, runId, waitSignal, args),
-      runTool: (r, callId, tool, args, toolSignal) => this.dispatcher.execute(r, callId, tool, args, toolSignal),
+      prepareAuthorization: (r, id, tool, args) => dispatcher.prepareCall(r, id, tool, args, signal),
+      requestAuthorization: (request, waitSignal, args) => dispatcher.waitForAuthorization(request, runId, waitSignal, args),
+      runTool: (r, callId, tool, args, toolSignal) => dispatcher.execute(r, callId, tool, args, toolSignal),
       status: (status) => this.changeStatus(runId, status),
       // 引擎递来的就是 policy 生成的真实请求 id（engine-pi 回写 request.id），这里原样入账，绝不拼造。
       settleAuthorization: (r, requestId, decision) => {

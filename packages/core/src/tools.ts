@@ -49,9 +49,9 @@ export class ToolDispatcher {
   private readonly tools = new Map<string, RegisteredTool>();
 
   private readonly runs: RunRegistry;
-  constructor(runs: RunRegistry, auth: AuthorizationBroker, ttlMs = 120_000) {
+  constructor(runs: RunRegistry, auth: AuthorizationBroker, ttlMs = 120_000, approval?: ApprovalService) {
     this.runs = runs;
-    this.approval = new ApprovalService(runs, auth, ttlMs);
+    this.approval = approval ?? new ApprovalService(runs, auth, ttlMs);
   }
 
   onRelease(cleanup: (runId: RunId) => void): void {

@@ -532,7 +532,7 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
   const finallyBody = body(".finally(() => {", "    });");
 
   // 取消：去重集合留到 finally，但批准必须作废、在途等待必须收干净、重入必须挡住。
-  assert.ok(!cancelBody.includes("this.dispatcher.releaseRun"), "取消不得提前释放事件去重集合");
+  assert.ok(!cancelBody.includes(".releaseRun("), "取消不得提前释放事件去重集合");
   for (const needed of [
     'this.dispatcher.approval.settlePendingFor(runId, "denied");',
     "this.auth.revokeAll(runId);",
@@ -548,7 +548,9 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
   ];
   for (const [where, scope] of releaseSites) {
     assert.ok(core.includes("this.auth.releaseRun(runId);"));
-    assert.ok(scope.includes("this.dispatcher.releaseRun(runId);"), `${where}未释放运行状态`);
+    // 1E 必须释放这次运行的调度器，不能只释放默认工作区。
+    const owner = where === "完成" ? "dispatcher" : "run.dispatcher";
+    assert.ok(scope.split("\n").some(line => line.trim() === `${owner}.releaseRun(runId);`), `${where}未释放运行状态`);
   }
   assert.ok(disposeBody.includes("this.runs.markUnfinishedInterrupted()"), "dispose 必须把未收尾的 run 标中断");
   assert.ok(

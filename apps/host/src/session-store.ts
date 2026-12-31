@@ -7,8 +7,16 @@ import type {
 } from "@voidsh/contracts";
 import type { RunJournalEntry, SessionRepository } from "@voidsh/core";
 
+import { SQLiteWorkspaces } from "./workspace.ts";
+import type { WorkspaceRegistry } from "./workspace.ts";
+export { validateWorkspacePath } from "./workspace.ts";
+
+const selectSessions = `SELECT s.*, w.cwd FROM sessions s
+  LEFT JOIN session_workspaces w ON w.session_id=s.id`;
+
 function metadata(row: Record<string, unknown>): SessionMetadata {
-  return { id: String(row.id), createdAt: String(row.createdAt), updatedAt: String(row.updatedAt) };
+  return { id: String(row.id), createdAt: String(row.createdAt), updatedAt: String(row.updatedAt),
+    ...(typeof row.cwd === "string" ? { cwd: row.cwd } : {}) };
 }
 
 const schema = `
@@ -62,29 +70,42 @@ function databasePath(dir: string): string {
 export class SQLiteStore implements SessionRepository {
   private readonly db: DatabaseSync;
 
-  constructor(dir = ":memory:") {
+  private readonly registry: SQLiteWorkspaces;
+  get workspaces(): WorkspaceRegistry { return this.registry; }
+
+  constructor(dir = ":memory:", validate?: (canonicalPath: string) => void) {
     this.db = new DatabaseSync(databasePath(dir));
     try {
       this.db.exec(schema);
+      this.registry = new SQLiteWorkspaces(this.db, validate);
     } catch (error) {
       this.db.close();
       throw error;
     }
   }
 
-  async createSession(id: SessionId): Promise<SessionMetadata> {
+  async createSession(id: SessionId, workspaceId?: string): Promise<SessionMetadata> {
     const now = new Date().toISOString();
-    this.db.prepare("INSERT INTO sessions VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING").run(id, now, now);
+    if (workspaceId === undefined) {
+      this.db.prepare("INSERT INTO sessions(id,createdAt,updatedAt) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING").run(id, now, now);
+    } else {
+      this.registry.createSession(id, workspaceId, now);
+    }
     return (await this.getSession(id))!;
   }
 
+  async sessionCwd(id: SessionId): Promise<string | undefined> {
+    const cwd = this.db.prepare("SELECT cwd FROM session_workspaces WHERE session_id=?").get(id)?.cwd;
+    return typeof cwd === "string" ? cwd : undefined;
+  }
+
   async listSessions(): Promise<SessionMetadata[]> {
-    return this.db.prepare("SELECT * FROM sessions ORDER BY updatedAt DESC, rowid DESC").all()
+    return this.db.prepare(`${selectSessions} ORDER BY s.updatedAt DESC, s.rowid DESC`).all()
       .map(metadata);
   }
 
   async getSession(id: SessionId): Promise<SessionMetadata | undefined> {
-    const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id);
+    const row = this.db.prepare(`${selectSessions} WHERE s.id=?`).get(id);
     return row && metadata(row);
   }
 

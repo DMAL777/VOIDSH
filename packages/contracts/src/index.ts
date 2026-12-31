@@ -12,7 +12,17 @@ export type CallId = string;
 export type RequestId = string;
 export type Seq = number;
 
+export interface WorkspaceSummary {
+  id: string;
+  path: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  sessionIds: readonly SessionId[];
+  status: "ok" | "missing-dir";
+}
 export interface SessionMetadata {
+  readonly cwd?: string;
   id: SessionId;
   createdAt: string;
   updatedAt: string;
@@ -56,6 +66,7 @@ export type VshErrorCode =
   | "VSH_E_FS_OUT_OF_ROOTS"
   | "VSH_E_FS_EXISTS"
   | "VSH_E_FS_VERSION_CONFLICT"
+  | "VSH_E_WORKSPACE_INVALID"
   | "VSH_E_SESSION_NOT_FOUND"
   | "VSH_E_RUN_NOT_FOUND"
   | "VSH_E_LATE_WRITE_REJECTED"
@@ -174,6 +185,8 @@ export interface BootstrapResponse extends ResourceSnapshot {
   token: string;
   port: number;
   initialSessionId: SessionId;
+  defaultCwd: string;
+  workspaces: WorkspaceSummary[];
   /** 仅列待审会话标识，不携带预览、正文或决定。 */
   pendingSessions?: SessionId[];
 }
@@ -207,8 +220,9 @@ export interface HttpResponses {
   connections: { connections: ConnectionSummary[] };
   reload: ResourceSnapshot;
   egress: { egress: readonly EgressRecord[] };
+  workspaces: { workspaces: WorkspaceSummary[]; workspaceId?: string };
   createSession: { session: SessionMetadata };
-  sessions: { sessions: SessionId[]; metadata: SessionMetadata[] };
+  sessions: { sessions: SessionId[]; metadata: SessionMetadata[]; workspaces: WorkspaceSummary[] };
   history: { sessionId: SessionId; messages: HistoryMessage[] };
   snapshot: SessionSnapshot;
   startRun: { runId: RunId };

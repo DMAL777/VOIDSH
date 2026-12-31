@@ -14,7 +14,7 @@ export interface RunJournalEntry {
 
 /** 审批记录只用于审计；运行中的授权和事件流不从仓储恢复。 */
 export interface SessionRepository {
-  createSession(id: SessionId): Promise<SessionMetadata>;
+  createSession(id: SessionId, workspaceId?: string): Promise<SessionMetadata>;
   listSessions(): Promise<SessionMetadata[]>;
   getSession(id: SessionId): Promise<SessionMetadata | undefined>;
   touchSession(id: SessionId): Promise<void>;

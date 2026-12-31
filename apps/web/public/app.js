@@ -206,6 +206,7 @@ function describeError(error) {
   const labels = {
     VSH_E_HOST_UNAUTHENTICATED: "本地会话已失效，刷新页面重新取得令牌",
     VSH_E_HOST_ORIGIN_REJECTED: "请求来源被宿主拒绝",
+    VSH_E_WORKSPACE_INVALID: "工作区目录无效或不可用，请核对目录并刷新",
     VSH_E_RUN_NOT_FOUND: "这个任务已经不在宿主里了",
   };
   const label = labels[error?.code];
@@ -755,6 +756,82 @@ async function submit() {
   }
 }
 
+// 选择器只决定下一次新建会话的目标；当前会话目录始终来自宿主。
+const workspaceSelect = document.getElementById("workspaceSelect");
+const workspaceNote = document.getElementById("workspaceNote");
+const workspaceRoot = document.getElementById("workspaceRoot");
+const workspaceTitle = document.getElementById("workspaceTitle");
+const cwdEl = document.getElementById("currentCwd");
+const sessionCwds = new Map();
+let workspaces = [], defaultCwd = "", managing = false, listRevision = 0;
+const selectedWorkspace = () => workspaces.find(w => w.id === workspaceSelect.value);
+function note(text, failed = false) {
+  workspaceNote.textContent = text;
+  workspaceNote.classList.toggle("missing", failed);
+}
+function showCwd() {
+  const group = workspaces.find(w => w.sessionIds.includes(session));
+  const cwd = sessionCwds.get(session) || group?.path || defaultCwd;
+  const missing = workspaces.some(w => w.path === cwd && w.status === "missing-dir");
+  cwdEl.title = cwd;
+  cwdEl.textContent = `${missing ? "目录不可用" : "当前目录"} · ${cwd || "未指定"}`;
+  cwdEl.classList.toggle("missing", missing);
+}
+function showSelection() {
+  const w = selectedWorkspace();
+  workspaceSelect.disabled = managing || !token;
+  workspaceSelect.title = w?.path || defaultCwd;
+  document.getElementById("workspacePath").textContent = workspaceSelect.title;
+  document.getElementById("workspaceRename").disabled = managing || !w;
+  document.getElementById("workspaceRemove").disabled = managing || !w;
+  document.getElementById("workspaceAdd").disabled = managing || !token;
+  document.getElementById("newSession").disabled = managing || !token || w?.status === "missing-dir";
+}
+function syncWorkspaces(items, choice = workspaceSelect.value) {
+  if (Array.isArray(items)) workspaces = items;
+  workspaceSelect.replaceChildren();
+  for (const w of [null, ...workspaces]) {
+    const option = el("option", "", w ? `${w.status === "missing-dir" ? "不可用 · " : ""}${w.title} — ${w.path}` : "默认目录");
+    option.value = w?.id ?? "";
+    workspaceSelect.appendChild(option);
+  }
+  workspaceSelect.value = workspaces.some(w => w.id === choice) ? choice : "";
+  showSelection();
+  showCwd();
+}
+workspaceSelect.addEventListener("change", () => {
+  showSelection();
+  note(selectedWorkspace()?.status === "missing-dir" ? "目录不可用，恢复后请刷新" : "仅用于新会话，当前目录不变");
+});
+async function manageWorkspace(action) {
+  if (!token || managing || switching) return;
+  const w = selectedWorkspace();
+  const title = workspaceTitle.value.trim();
+  const path = workspaceRoot.value.trim();
+  if (action === "create" && !path) return note("请输入已有目录的绝对路径", true);
+  if (action !== "create" && !w) return;
+  if (action === "rename" && !title) return note("请输入新名称", true);
+  if (action === "delete" && !window.confirm(`移除工作区「${w.title}」？\n${w.path}\n仅取消分组，不删除目录和会话。`)) return;
+  const payload = action === "create" ? { action, path, title: title || undefined }
+    : { action, id: w.id, title: action === "rename" ? title : undefined };
+  managing = true;
+  showSelection();
+  try {
+    const result = await api("/api/workspaces", { method: "POST", body: JSON.stringify(payload) });
+    if (!Array.isArray(result?.workspaces)) throw new Error("未收到工作区列表");
+    listRevision++;
+    syncWorkspaces(result.workspaces, action === "delete" ? "" : result.workspaceId ?? w?.id);
+    renderSessionList();
+    workspaceTitle.value = "";
+    if (action === "create") workspaceRoot.value = "";
+    note(action === "create" ? "已选中，点击「新会话」开始" : action === "delete" ? "已移除，原会话和目录保留" : "已重命名");
+  } catch (error) { note(describeError(error), true); }
+  finally { managing = false; showSelection(); }
+}
+for (const [id, action] of [["workspaceAdd", "create"], ["workspaceRename", "rename"], ["workspaceRemove", "delete"]]) {
+  document.getElementById(id).addEventListener("click", () => void manageWorkspace(action));
+}
+
 sendBtn.addEventListener("click", () => void submit());
 // 中文「新会话」：重置本页身份——随机唯一编号（只存 ID，禁存原文）、清空 thread、恢复状态。
 // busy 期间不重置：停止与失败收尾照常走完。Node 页面替身缺按钮时安全跳过（?.）。
@@ -764,10 +841,16 @@ document.getElementById("newSession")?.addEventListener("click", async () => {
   conversationVersion += 1; // P077：新建即作废旧的启动恢复
   switching = true;
   try {
-    const result = await api("/api/sessions", { method: "POST", body: "{}" });
+    const w = selectedWorkspace();
+    if (managing || w?.status === "missing-dir") return note("暂时无法新建，请检查工作区", true);
+    const result = await api("/api/sessions", { method: "POST", body: JSON.stringify({ workspaceId: w?.id }) });
     if (!result?.session?.id) throw new Error("未取得会话编号");
     session = result.session.id;
+    listRevision++;
     sessionDates.set(session, result.session.createdAt);
+    sessionCwds.set(session, result.session.cwd || w?.path || defaultCwd);
+    if (w && !w.sessionIds.includes(session)) w.sessionIds.unshift(session);
+    showCwd();
   } catch (error) {
     statusLine.textContent = `新建失败：${describeError(error)}`;
     return;
@@ -856,6 +939,8 @@ async function openSession(id) {
     conversationVersion += 1;
     resetSessionPanels();
     session = id;
+    if (data.session?.cwd) sessionCwds.set(id, data.session.cwd);
+    showCwd();
     try { localStorage.setItem(SESSION_KEY, id); } catch {}
     runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
     try { localStorage.removeItem(STORE_KEY); } catch {}
@@ -930,10 +1015,14 @@ async function restoreConversation() {
 async function refreshSessions() {
   if (!sessionListEl) return;
   try {
+    const revision = ++listRevision;
     const res = await fetch("/api/sessions");
     if (!res.ok) return;
     const data = await res.json();
+    if (revision !== listRevision) return;
     sessionIds = data.sessions ?? [];
+    for (const row of data.metadata ?? []) if (row.cwd) sessionCwds.set(row.id, row.cwd);
+    syncWorkspaces(data.workspaces);
     for (const row of data.metadata ?? []) sessionDates.set(row.id, row.createdAt);
   } catch { /* 替身/离线环境静默 */ }
   renderSessionList();
@@ -962,9 +1051,22 @@ function renderSessionList() {
   if (!sessionListEl) return;
   const keyword = (searchEl?.value ?? "").trim().toLowerCase();
   sessionListEl.replaceChildren();
-  for (const id of sessionIds) {
+  const ungrouped = new Set(sessionIds);
+  function appendGroup(w, ids) {
+    const matching = ids.filter(id => {
+      if (!ungrouped.delete(id)) return false;
+      return `${sessionName(id)} ${id} ${w?.title ?? ""} ${w?.path ?? ""}`.toLowerCase().includes(keyword);
+    });
+    if (!matching.length && (!w || keyword)) return;
+    if (workspaces.length) {
+      const missing = w?.status === "missing-dir";
+      const heading = el("div", "workspace-heading", w ? `${missing ? "目录不可用 · " : ""}${w.title}` : "未分组");
+      if (missing) heading.classList.add("missing");
+      heading.title = w?.path ?? "";
+      sessionListEl.appendChild(heading);
+    }
+    for (const id of matching) {
     const name = sessionName(id);
-    if (keyword && !`${name} ${id}`.toLowerCase().includes(keyword)) continue;
     const b = document.createElement("button");
     b.type = "button";
     b.textContent = pendingSessions.has(id) ? `待审批 · ${name}` : name;
@@ -972,7 +1074,10 @@ function renderSessionList() {
     if (id === session) b.classList.add("active");
     b.addEventListener("click", () => { void openSession(id); });
     sessionListEl.appendChild(b);
+    }
   }
+  for (const w of workspaces) appendGroup(w, w.sessionIds);
+  appendGroup(null, [...ungrouped]);
 }
 searchEl?.addEventListener("input", renderSessionList);
 void refreshSessions();
@@ -1016,6 +1121,8 @@ async function boot() {
     token = body.token;
     if (body.readOnlyDemo) showReadOnlyDemo();
     session = body.initialSessionId;
+    defaultCwd = body.defaultCwd ?? "";
+    syncWorkspaces(body.workspaces);
     try {
       const stored = localStorage.getItem(SESSION_KEY);
       if (stored && /^web-[a-z0-9]+-[a-z0-9]+$/i.test(stored)) {
@@ -1044,6 +1151,7 @@ async function boot() {
   }
   connSelect.addEventListener("change", describeConnection);
   describeConnection();
+  showCwd();
   for (const id of body.pendingSessions ?? []) pendingSessions.add(id);
   renderSessionList();
 

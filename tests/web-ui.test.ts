@@ -498,6 +498,7 @@ async function loadPage(
     };
   };
   const window = {
+    confirm: () => true,
     localStorage: local,
     fetch: fetchImpl,
     EventSource: eventSourceFactory(h, session.cookie, sources),
@@ -2102,5 +2103,46 @@ test("无缓存浏览器自动恢复唯一待审，既不重发也不替用户�
       assert.equal(submitAttempts(ui), 0);
       assert.equal(h.runtime.status(id), "awaiting_authorization");
     } finally { closeStreams(ui); }
+  } finally { await h.stop(); }
+});
+
+
+test("1E：工作区选择只作用于新会话，移除保留会话目录，缺失目录不能新建", async () => {
+  const h = await startHttpHost();
+  try {
+    const missing = { id: "lost", title: "失效项目", path: "/lost", status: "missing-dir", sessionIds: [] };
+    const w = { id: "w", title: "项目一", path: "/project", status: "ok", sessionIds: [] };
+    const page = await loadPage(h, await h.loadPage(), new Map(), {
+      async intercept(to, body, next) {
+        const reply = (data: unknown) => ({ status: 200, body: JSON.stringify(data) });
+        if (to === "/api/bootstrap") return reply({ ...JSON.parse((await next()).body), defaultCwd: "/default", workspaces: [missing] });
+        if (to === "/api/sessions") return body ? reply({session:{id:"web-test-w",cwd:w.path}}) : reply({sessions:[], workspaces:[missing]});
+        if (to === "/api/workspaces") {
+          const request = JSON.parse(body!);
+          if (request.action === "rename") w.title = request.title;
+          return reply({workspaceId:w.id, workspaces: request.action === "delete" ? [missing] : [w, missing]});
+        }
+        return next();
+      },
+    });
+    const node = (id: string) => page.byId.get(id)!;
+    async function click(id: string) { node(id).dispatch("click"); await page.settle(20); }
+    node("workspaceSelect").value = "lost";
+    node("workspaceSelect").dispatch("change");
+    assert.equal(node("newSession").disabled, true);
+    node("workspaceRoot").value = w.path;
+    await click("workspaceAdd");
+    assert.match(node("currentCwd").textContent, /default/);
+    node("workspaceTitle").value = "新版项目";
+    await click("workspaceRename");
+    await click("newSession");
+    assert.match(node("currentCwd").textContent, /project/);
+    assert.equal(node("sessions").children[0]!.textContent, "新版项目");
+    await click("workspaceRemove");
+    assert.equal(node("sessions").children.at(-2)?.textContent, "未分组");
+    assert.match(node("currentCwd").textContent, /project/);
+    assert.deepEqual(page.posts.map(post => JSON.parse(post.body)), [
+      {action:"create",path:w.path}, {action:"rename",id:w.id,title:"新版项目"}, {workspaceId:w.id}, {action:"delete",id:w.id},
+    ]);
   } finally { await h.stop(); }
 });

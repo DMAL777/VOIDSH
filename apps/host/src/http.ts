@@ -71,7 +71,26 @@ export class HostHttp {
         .map(run => run.sessionId))];
       return json(200, { ...this.runtime.resourceSnapshot(), token: this.token,
         ...(pendingSessions.length ? { pendingSessions } : {}),
+        defaultCwd: this.runtime.defaultCwd, workspaces: await this.workspaceList(),
         port: Number(url.port || this.config.port), initialSessionId: this.runtime.newSessionId() } satisfies HttpResponses["bootstrap"]);
+    }
+    if (url.pathname === "/api/workspaces" && req.method === "POST") {
+      if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
+      const { action, path, title, id } = await readJson(req);
+      const registry = this.runtime.workspaceRegistry;
+      const invalid = () => json(400, { error: "VSH_E_WORKSPACE_INVALID" });
+      if (title !== undefined && (typeof title !== "string" || !title.trim() || title.length > 128)) return invalid();
+      let workspaceId: string | undefined;
+      try {
+        if (action === "create" && typeof path === "string") {
+          workspaceId = (await registry.create(path, title?.trim())).id;
+        } else if (action === "rename" && typeof id === "string" && typeof title === "string") {
+          const workspace = registry.get(id);
+          if (!workspace) return invalid();
+          await workspace.setTitle(title.trim());
+        } else if (action !== "delete" || typeof id !== "string" || !await registry.delete(id)) return invalid();
+      } catch { return invalid(); }
+      return json(200, { workspaces: await this.workspaceList(), ...(workspaceId ? { workspaceId } : {}) } satisfies HttpResponses["workspaces"]);
     }
     if (url.pathname === "/api/resources/reload" && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
@@ -79,7 +98,17 @@ export class HostHttp {
     }
     if (url.pathname === "/api/sessions" && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
-      return json(201, { session: await this.runtime.createSession() });
+      const body = await readJson(req, true);
+      if (!body) return json(400, { error: "VSH_E_WORKSPACE_INVALID" });
+      const { workspaceId, cwd } = body;
+      if (cwd !== undefined || (workspaceId !== undefined && (typeof workspaceId !== "string" || !workspaceId))) {
+        return json(400, { error: "VSH_E_WORKSPACE_INVALID" });
+      }
+      try { return json(201, { session: await this.runtime.createSession(workspaceId) }); }
+      catch (error) {
+        if (workspaceId === undefined) throw error;
+        return json(400, { error: "VSH_E_WORKSPACE_INVALID" });
+      }
     }
     const snapshot = /^\/api\/sessions\/([^/]+)\/snapshot$/.exec(url.pathname);
     if (snapshot && req.method === "GET") {
@@ -104,6 +133,7 @@ export class HostHttp {
     if (url.pathname === "/api/runs" && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const body: Partial<StartRunRequest> = await readJson(req);
+      if ("workspaceId" in body || "cwd" in body) return json(400, { error: "VSH_E_WORKSPACE_INVALID" });
       // P076：仅 trim 判空；提交、显示与 startRun 一律用原文（tab/末尾空格/空行是代码草稿的一部分）。
       const prompt = typeof body.prompt === "string" ? body.prompt : "";
       if (!prompt.trim()) return json(400, { error: "VSH_E_TOOL_FAILED", detail: "缺少 prompt" });
@@ -121,7 +151,7 @@ export class HostHttp {
     if (url.pathname === "/api/sessions" && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const metadata = await this.runtime.sessions.listSessions();
-      return json(200, { sessions: metadata.map(s => s.id), metadata });
+      return json(200, { sessions: metadata.map(s => s.id), metadata, workspaces: await this.workspaceList() });
     }
     const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
     if (sessionMatch && req.method === "GET") {
@@ -187,6 +217,13 @@ export class HostHttp {
 
   private cookieToken(req: IncomingMessage): string | undefined {
     return parseCookies(req.headers.cookie ?? "").get(TOKEN_COOKIE);
+  }
+
+  private workspaceList() {
+    return Promise.all(this.runtime.workspaceRegistry.list().map(async ws => ({
+      id: ws.id, title: ws.title, path: ws.path, createdAt: ws.createdAt, updatedAt: ws.updatedAt,
+      sessionIds: ws.sessionIds, status: await ws.status(),
+    })));
   }
 
   private session(_req: IncomingMessage, res: ServerResponse, _url: URL, json: (s: number, b: HttpResponses["session"]) => void): void {
@@ -412,19 +449,20 @@ function parseCookies(header: string): Map<string, string> {
   return map;
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+function readJson(req: IncomingMessage): Promise<Record<string, unknown>>;
+function readJson(req: IncomingMessage, strict: true): Promise<Record<string, unknown> | null>;
+async function readJson(req: IncomingMessage, strict = false): Promise<Record<string, unknown> | null> {
   // P057：流级按 UTF8 解码——不设 encoding 时 chunk 是 Buffer，逐块隐式转字符串会把跨 chunk
   // 边界的多字节字符（如中文）拆坏成替换符；长度守卫保持原样。
   req.setEncoding("utf8");
   let raw = "";
   for await (const chunk of req) {
     raw += chunk;
-    if (raw.length > 256 * 1024) break; // 本地接口也不接受无界请求体
+    if (raw.length > 256 * 1024) return strict ? null : {};
   }
   try {
     const parsed: unknown = raw ? JSON.parse(raw) : {};
-    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+  } catch { /* 会话创建不能把损坏的工作区选择降级为默认目录。 */ }
+  return strict ? null : {};
 }
