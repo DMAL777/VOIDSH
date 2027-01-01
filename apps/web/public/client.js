@@ -1,6 +1,10 @@
 // 同源通信边界。写请求从当前页面取令牌，事件流使用同源 Cookie。
 function createHostClient(getToken) {
   const routes = {
+    plugins:'/api/plugins',
+    actions:id=>`/api/sessions/${encodeURIComponent(id)}/actions`,
+    context:id=>`/api/sessions/${encodeURIComponent(id)}/context`,
+    diagnostics:id=>`/api/sessions/${encodeURIComponent(id)}/diagnostics`,
     bootstrap: '/api/bootstrap',
     connections: '/api/connections',
     legacySession: '/api/session',

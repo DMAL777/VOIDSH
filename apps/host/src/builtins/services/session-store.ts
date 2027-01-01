@@ -101,6 +101,13 @@ const schema = `
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS session_branches (
+    child TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    parent TEXT REFERENCES sessions(id) ON DELETE SET NULL, message_id TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS retry_claims (
+    original TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE, replacement TEXT
+  );
   CREATE TABLE IF NOT EXISTS compactions (
     seq INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, payload TEXT NOT NULL
   );
@@ -301,6 +308,37 @@ export class SQLiteStore implements SessionRepository {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  branchLinks(){
+    return this.db.prepare('SELECT child AS id,parent FROM session_branches').all().map(r=>({id:String(r.id),parent:r.parent===null?null:String(r.parent)}));
+  }
+  // 只在新会话中建立独立的文字快照，不继承权限、工具事件、队列和附件访问权。
+  branchText(parent:string,child:string,messageId:string,pairs:{question:string;answer:string}[]){
+    const now=new Date().toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`INSERT INTO sessions(id,createdAt,updatedAt,title,group_workspace_id)
+        SELECT ?,?,?,substr('分支 · '||coalesce(title,id),1,128),group_workspace_id FROM sessions WHERE id=?`).run(child,now,now,parent);
+      this.db.prepare(`INSERT INTO session_workspaces(session_id,cwd,workspace_id,position)
+        SELECT ?,cwd,workspace_id,position FROM session_workspaces WHERE session_id=?`).run(child,parent);
+      this.db.prepare('INSERT INTO session_branches(child,parent,message_id) VALUES(?,?,?)').run(child,parent,messageId);
+      const turn=this.db.prepare("INSERT INTO runs(run_id,session_id,status,reply) VALUES(?,?,'succeeded',?)");
+      const append=this.db.prepare('INSERT INTO messages(session_id,payload) VALUES(?,?)');
+      pairs.forEach(({question,answer},i)=>{
+        const runId=`branch-${child}-${i}`;
+        turn.run(runId,child,answer);
+        for(const [role,text] of [['user',question],['assistant',answer]]) append.run(child,JSON.stringify({id:`${runId}-${role}`,runId,role,createdAt:now,content:[{type:'text',text}]}));
+      });
+      this.db.exec('COMMIT');
+    } catch(error){this.db.exec('ROLLBACK');throw error;}
+  }
+  claimRetry(original:string){
+    return this.db.prepare('INSERT OR IGNORE INTO retry_claims(original) VALUES(?)').run(original).changes===1;
+  }
+  retryResult(original:string,replacement?:string){
+    if(replacement) this.db.prepare('UPDATE retry_claims SET replacement=? WHERE original=?').run(replacement,original);
+    return this.db.prepare('SELECT replacement FROM retry_claims WHERE original=?').get(original)?.replacement as string|null|undefined;
   }
 
   referencedUploads(): Set<string> {

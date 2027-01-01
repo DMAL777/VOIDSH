@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VoidSH 本机界面</title>
 <link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/agent-panels.css">
 <link rel="stylesheet" href="/settings.css">
 <link rel="stylesheet" href="/picker.css">
 </head>
@@ -197,6 +198,7 @@
         </div>
         <div id="slashMenu" class="slash-panel" aria-label="斜杠命令" hidden></div>
         <div id="slashOutput" class="slash-panel" hidden><button id="slashClose" type="button" aria-label="关闭命令结果">×</button><div id="slashText" role="status"></div></div>
+        <section id="piForm" aria-label="插件提问（不授予工具权限）" hidden></section>
         <div id="attachments" class="attachment-strip" aria-label="待发送附件" hidden></div>
         <input id="attachInput" type="file" multiple hidden>
         <textarea id="input" aria-controls="slashMenu" rows="2" aria-label="任务输入框" placeholder="输入 / 查看命令，Enter 发送，Shift + Enter 换行（支持粘贴或拖拽图片、表格和文件）" autocomplete="off"></textarea>
@@ -268,6 +270,11 @@
     <!-- /view:approval -->
     </div>
 
+    <details class="audit" id="pluginsBox"><summary>插件与工具来源</summary><div id="pluginPanel"></div></details>
+    <details class="audit" id="actionsBox"><summary>历史分支与失败重试</summary><div id="actionsPanel"></div></details>
+    <details class="audit" id="usageBox"><summary>上下文估算与压缩</summary><div id="usagePanel"></div></details>
+    <details class="audit" id="logBox"><summary>排障记录 · 已脱敏</summary><div id="logPanel"></div></details>
+    <details class="audit" open><summary>工具详情 · 摘要与文件改动</summary><div id="toolDetails"></div></details>
     <details class="audit" open>
       <summary>模型请求记录</summary>
       <pre id="egress">展开标题可刷新记录</pre>
@@ -278,6 +285,12 @@
 <script src="/ui-plugins.js"></script>
 <script src="/store.js"></script>
 <script src="/client.js"></script>
+<script src="/plugin-panel.js"></script>
+<script src="/history-actions.js"></script>
+<script src="/diagnostic-panel.js"></script>
+<script src="/usage-panel.js"></script>
+<script src="/pi-form.js"></script>
+<script src="/tool-details.js"></script>
 <script src="/theme.js"></script>
 <!-- view:workspace -->
 <script src="/views/workspace/index.js"></script>

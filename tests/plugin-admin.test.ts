@@ -1,0 +1,24 @@
+import {createRequire} from 'node:module';
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {ProfileManager,type HostPlugin} from '../apps/host/src/plugins.ts';
+const {Context}=createRequire(new URL('../apps/host/package.json',import.meta.url))('@deepseek-ai/cordis') as {Context:new()=>ConstructorParameters<typeof ProfileManager>[0]};
+test('Cordis 管理端口仅暴露声明字段，热改、旧版本拒绝、回退和停用',async t=>{
+ const ctx=new Context();
+ const p:HostPlugin=api=>{if(api.config.size===3)throw Error('rejected');};
+ p.settings={size:{min:1,max:4,initial:1}};
+ const manager=new ProfileManager(ctx,{initial:'a',profiles:{a:{plugins:[{id:'sample',config:{private:'secret'}}]}},catalog:{sample:p}},true,()=>{});
+ t.after(async()=>{await manager.dispose();await ctx.fiber.dispose();});
+ await manager.switch('a');
+ const admin=ctx.get('vshPluginAdmin',false)!;
+ const input={id:'sample',enabled:true,version:admin.describe([]).version,config:{size:2}};
+ await admin.configure(input);
+ assert.deepEqual(admin.describe([]).items[0]?.config,{size:2});
+ await assert.rejects(admin.configure(input));
+ input.version=admin.describe([]).version;
+ await assert.rejects(admin.configure({...input,config:{size:3}}));
+ assert.equal(admin.describe([]).items[0]?.error,true);
+ assert.equal(admin.describe([]).items[0]?.config.size,2);
+ await admin.configure({...input,enabled:false});
+ assert.equal(admin.describe([]).items[0]?.enabled,false);
+});

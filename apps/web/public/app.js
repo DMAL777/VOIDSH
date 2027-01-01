@@ -53,17 +53,111 @@ window.addEventListener("resize", () => {
 });
 showPanels(!narrow, !narrow);
 
+const usageBox=document.getElementById('usageBox'),logBox=document.getElementById('logBox');
+const actionsBox=document.getElementById('actionsBox');
+let inspectionVersion=0;
+async function inspectSession(){
+  const version=++inspectionVersion,session=state.session,connection=state.connection;
+  const valid=()=>version===inspectionVersion && session===state.session && connection===state.connection;
+  const usage=document.getElementById('usagePanel'),logs=document.getElementById('logPanel');
+  usage?.replaceChildren(); logs?.replaceChildren();
+  if(!session||!token) { document.getElementById('actionsPanel')?.replaceChildren();return; }
+  const actions=document.getElementById('actionsPanel');
+  actions?.replaceChildren();
+  if(actionsBox?.open && actions) api(routes.actions(session)).then(data=>{
+    if(!valid()) return;
+    showHistoryActions(actions,data,async req=>{
+      if(!valid()||switching||executingCommand||state.busy) throw Error('请刷新会话并在空闲时操作');
+      if(req.action==='open') return openSession(req.id);
+      if(req.action==='retry'&&!connection) throw Error('请先选择模型');
+      const result=await api(routes.actions(session),{method:'POST',body:JSON.stringify({...req,connection})});
+      if(result.destination) drafts.set(result.destination,result.draft);
+      if(session===state.session&&!state.busy) await openSession(result.destination??session);
+      else await refreshSessions();
+    });
+  }).catch(e=>{if(valid()) actions.textContent=describeError(e);});
+  if(logBox?.open && logs) api(routes.diagnostics(session)).then(data=>{
+    if(valid()) showDiagnostics(logs,data);
+  }).catch(e=>{if(valid()) logs.textContent=describeError(e);});
+  if(!usageBox?.open || !usage) return;
+  try {
+    const data=await api(routes.context(session)+'?connection='+encodeURIComponent(connection??''));
+    if(valid()) showUsage(usage,data,async action=>{
+      if(!valid()||state.busy||executingCommand||switching) throw Error('请在空闲时重试');
+      executingCommand=true;
+      try {
+        const result=await commands.get('compact').handler(action==='undo'?'undo':'');
+        if(session===state.session) status(result.text);
+      } finally {executingCommand=false;}
+      if(valid()) await inspectSession();
+    });
+  } catch(e){if(valid()) usage.textContent=describeError(e);}
+}
+for(const box of [usageBox,logBox,actionsBox]) box?.addEventListener('toggle',inspectSession);
+const toolRoot = document.getElementById('toolDetails');
+const toolDetails = toolRoot && typeof createToolDetails === 'function' ? createToolDetails(toolRoot) : null;
+const piRoot = document.getElementById('piForm');
+let piEpoch = 0, piPending = false, piActive = null;
+const piForm = piRoot && typeof createPiForm === 'function' ? createPiForm(piRoot, async (q,value) => {
+  if (q.sessionId !== state.session || q.id !== piActive?.id) return;
+  const epoch = ++piEpoch;
+  try {
+    await api(routes.piAnswer(q.sessionId,q.id), {method:'POST',body:JSON.stringify({value})});
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    if (piEpoch === epoch) status('这条插件提问已过期');
+  }
+  if (piEpoch === epoch) showPi(null);
+}) : null;
+function showPi(q) {
+  if (!piForm) return;
+  piActive=q;
+  piForm.show(q);
+  piRoot.hidden=!q;
+}
+async function refreshPi() {
+  const session=state.session, epoch=piEpoch;
+  if (!piForm || !session || !token || pageClosing || piPending) return;
+  piPending=true;
+  try {
+    const {requests}=await api(routes.piRequests(session));
+    if (session===state.session && epoch===piEpoch && !pageClosing) showPi(requests.find(q=>q.sessionId===session) ?? null);
+  } catch (error) {
+    if (epoch===piEpoch && (executingCommand || piActive)) status('插件提问读取失败：'+describeError(error));
+  } finally { piPending=false; }
+}
 function resetSessionPanels() {
+  piEpoch++;
+  showPi(null);
+  toolDetails?.reset();
+  void inspectSession();
   state.approvals.clear();
   notify('approval');
   closeDrawers();
 }
 
 installTheme(themeToggleBtn);
+const pluginsBox=document.getElementById('pluginsBox');
+let pluginEpoch=0;
+async function refreshPlugins(){
+  const root=document.getElementById('pluginPanel'),epoch=++pluginEpoch;
+  if(!root||!pluginsBox?.open||!token) return;
+  try {
+    const data=await api(routes.plugins);
+    if(epoch!==pluginEpoch)return;
+    showPlugins(root,data,async input=>{
+      const result=await api(routes.plugins,{method:'POST',body:JSON.stringify(input)});
+      availableTools=result.otherTools.concat(result.items.flatMap(p=>p.tools));
+      await refreshPlugins();
+    });
+  }catch(e){root.textContent=describeError(e);}
+}
+pluginsBox?.addEventListener('toggle',refreshPlugins);
 const profileSelect = document.getElementById("profileSelect");
 let currentProfile;
 let availableTools = [];
 function showProfile(snapshot) {
+  void refreshPlugins();
   if (Array.isArray(snapshot?.tools)) availableTools = snapshot.tools;
   if (!profileSelect || !snapshot?.profiles?.length) return;
   currentProfile = snapshot.profile;
@@ -216,6 +310,7 @@ function render({ event }, replay = false) {
     if (!replay) void refreshQueue();
     return;
   }
+  toolDetails?.accept(event);
   store.event(event);
   if (event.type === 'authorization_required') requestApproval(event.request);
   if (event.type === 'run_finished') finishRun(event.status, event.reason);
@@ -225,6 +320,7 @@ function finishRun(outcome, reason) {
   if (state.queueReady && (state.queue.length || state.queueSaving || queueOwner.serial)) void refreshQueue();
   state.queueReady = false;
   state.runningSessions.delete(state.session);
+  void inspectSession();
   const receipt = outcome === 'cancelled' && stopReceipt?.id === runId ? stopReceipt : null;
   terminalSeen = true;
   state.busy = false;
@@ -525,6 +621,7 @@ function updateConnections({ connections, defaultId, selected }, initial = false
 function selectConnection(id) {
   if (!state.connections.some(c => c.id === id)) return;
   state.connection = id;
+  void inspectSession();
   rememberModel(id);
   describeConnection();
   if (state.status.includes('当前模型已不可用')) status('已切换模型');
@@ -571,7 +668,7 @@ async function runCommand(text) {
     focusComposer();
   } catch (error) {
     status(error instanceof Error ? error.message : '命令执行失败');
-  } finally { executingCommand = false; }
+  } finally { executingCommand = false; void inspectSession(); }
 }
 
 async function submit(mode = 'steer') {
@@ -1077,7 +1174,9 @@ function enterSession(id, fresh = false) {
   state.session = id;
   resetSessionPanels();
   resetQueue(null);
+  void refreshPi();
   restoreModel(fresh);
+  void inspectSession();
   try {
     window.sessionStorage.removeItem(STORE_KEY);
     window.sessionStorage.setItem(SESSION_KEY, id);
@@ -1181,6 +1280,7 @@ async function openSession(id) {
     // 快照里遗留的待审请求也要亮出来（待审必须可见）；事件流里的重复投递按 requestId 归一。
     // 预览取自快照 previews，一次取齐，不再对每条待审额外 GET preview。
     for (const run of data.runs ?? []) {
+      if (toolDetails) for (const item of run.events ?? []) toolDetails.accept(item.event);
       for (const request of run.pending ?? []) requestApproval(request, (data.previews ?? {})[request.id]);
     }
     if ((data.runs ?? []).some(run => run.pending?.length)) pendingSessions.add(id);
@@ -1418,6 +1518,9 @@ async function boot() {
 // 关闭页面只关流：不发取消、不留连接，也不在页面已卸载后继续重连。
 if (typeof window !== "undefined" && window.addEventListener) {
   // 仅有后台运行时刷新清单，避免为每个会话常驻连接。
+  const piTimer=piForm && window.setInterval?.(()=>{
+    if (state.busy || executingCommand || piActive) void refreshPi();
+  }, 650);
   let polling = false;
   const timer = window.setInterval?.(async () => {
     if (polling || pageClosing || ![...state.runningSessions].some(id => id !== state.session)) return;
@@ -1426,7 +1529,7 @@ if (typeof window !== "undefined" && window.addEventListener) {
   }, 2000);
   window.addEventListener('focus', () => { if (state.ready && !pageClosing) void refreshSessions(); });
   window.addEventListener("pagehide", event => {
-    if (!event?.persisted) window.clearInterval?.(timer);
+    if (!event?.persisted) { window.clearInterval?.(timer); if(piTimer) window.clearInterval?.(piTimer); }
     if (!event?.persisted) {
       for (const cleanup of disposers) cleanup?.();
       ui.dispose();

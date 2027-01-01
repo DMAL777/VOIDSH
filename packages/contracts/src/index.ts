@@ -309,6 +309,9 @@ export interface ModelMetadata {
 // 原生网页不依赖编译器。客户端路由表由回归测试逐项与此处比对。
 export const API_PATHS = {
   bootstrap:'/api/bootstrap', profiles:'/api/profiles/switch', reload:'/api/resources/reload',
+  plugins:'/api/plugins',
+  actions:'/api/sessions/:id/actions',
+  context:'/api/sessions/:id/context', diagnostics:'/api/sessions/:id/diagnostics',
   piCommand:'/api/pi/command', piRequests:'/api/sessions/:id/pi/requests',
   piAnswer:'/api/sessions/:id/pi/requests/:request', runs:'/api/runs', run:'/api/runs/:id',
   queue:'/api/runs/:id/queue', cancel:'/api/runs/:id/cancel', events:'/api/runs/:id/events',
@@ -335,6 +338,8 @@ export type QueueChange = {session:SessionId} & (
   | {action:'remove';id:string;revision:number});
 /** 写入体。上传及删除的 session、name 走查询参数，文件本体为二进制流。 */
 export interface HttpRequests {
+  actions:{action:'branch';messageId:string}|{action:'retry';runId:string;confirmed:true;connection:string};
+  plugins:{id:string;enabled:boolean;version:number;config:Record<string,boolean|number>};
   startRun:StartRunRequest;
   createSession:{workspaceId?:string};
   manageSession:{action:'rename';title:string}|{action:'move';workspaceId:string|null}|{action:'delete'};
@@ -353,6 +358,10 @@ export interface HttpRequests {
   reload:Record<string,never>; cancel:Record<string,never>;
 }
 export interface HttpResponses {
+  actions:{destination:string;draft:string}|{runId:string}|{branches:{id:string;parent:string|null}[];choices:{messageId:string;preview:string}[];retry:null|{runId:string;tools:number;changes:number;preview:string}};
+  context:{tokens:number;window:number|null;source:'configured'|'unknown';canUndo:boolean};
+  diagnostics:{entries:{scope:'host'|'plugin'|'tool';run:number;code:string}[]};
+  plugins:{version:number;items:{id:string;enabled:boolean;error:boolean;tools:string[];config:Record<string,boolean|number>}[];otherTools:string[]};
   removeAttachment:{ok:true};
   switchProfile:ResourceSnapshot;
   piRequests:{requests:PiUIRequest[]};

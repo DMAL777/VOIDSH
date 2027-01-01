@@ -30,12 +30,19 @@ const EXTRA_LOCAL = [
   "apps/web/public/ui-plugins.js",
   "apps/web/public/store.js",
   "apps/web/public/client.js",
+  "apps/web/public/plugin-panel.js",
+  "apps/web/public/history-actions.js",
+  "apps/web/public/diagnostic-panel.js",
+  "apps/web/public/usage-panel.js",
+  "apps/web/public/pi-form.js",
+  "apps/web/public/tool-details.js",
   "apps/web/public/theme.js",
   ...["workspace", "sessions", "chat", "approval", "settings"]
     .map(name => `apps/web/public/views/${name}/index.js`)
     .filter(file => existsSync(path.join(root, file))),
   "apps/web/public/app.js",
   "apps/web/public/styles.css",
+  "apps/web/public/agent-panels.css",
   "tests/engine-e2e.test.ts",
 ];
 // 真实宿主入口在产物内的相对路径（模块级：--host 模式要在 main 之外用它）。

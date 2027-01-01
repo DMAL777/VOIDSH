@@ -2,7 +2,7 @@ import type { Context, Plugin } from "@deepseek-ai/cordis";
 import type { ServiceFactories } from './registry.ts';
 import { ReversibleRegistry } from "@voidsh/core";
 import type { RegisteredTool, ToolDispatcher } from "@voidsh/core";
-import type { AuthorizationRequest, RunId, RunStatus, SequencedEvent, SessionId } from "@voidsh/contracts";
+import type { HttpRequests, HttpResponses, AuthorizationRequest, RunId, RunStatus, SequencedEvent, SessionId } from "@voidsh/contracts";
 
 export type BeforeRun = Readonly<{ runId: RunId; sessionId: SessionId; prompt: string }>;
 export type AfterRun = Readonly<{ runId: RunId; sessionId: SessionId; status: RunStatus }>;
@@ -29,6 +29,8 @@ export interface PluginAPI {
 }
 export type HostPlugin = {
   (api: PluginAPI): void | Cleanup | Promise<void | Cleanup>;
+  /** 仅由代码显式声明可在网页修改的非敏感项。 */
+  settings?: Record<string,boolean|{min:number;max:number;initial:number}>;
   inject?: readonly `voidsh:${keyof ServiceFactories}`[];
 };
 
@@ -144,6 +146,7 @@ class Hooks {
 
 /** 一代 Profile 有独立的注册表。只有发布后的当前代能通知宿主；旧代由运行引用保活。 */
 class Generation {
+  readonly owners=new Map<string,string>();
   readonly tools = new ReversibleRegistry<Tool>();
   readonly hooks = new Hooks();
   readonly scopes: Cleanup[] = [];
@@ -171,6 +174,9 @@ class Generation {
   }
 }
 
+declare module '@deepseek-ai/cordis' {
+  interface Context { 'vshPluginAdmin': Pick<ProfileManager,'configure'|'describe'> }
+}
 export class ProfileManager {
   private current = new Generation();
   private mounting: Generation | undefined;
@@ -195,6 +201,54 @@ export class ProfileManager {
     this.trusted = new Set(trusted);
     this.profiles = new Map(Object.entries(structuredClone(config.profiles)));
     if (![...this.profiles.keys()].every(valid) || !this.profiles.has(config.initial)) throw new Error('invalid profile');
+    this.releaseAdmin=ctx.provide('vshPluginAdmin',{describe:tools=>this.describe(tools),configure:input=>this.configure(input)});
+  }
+
+  private releaseAdmin?:()=>unknown;
+  private version=0;
+  private readonly disabled=new Set<string>();
+  private readonly failed=new Set<string>();
+  private key(name:string,id:string){return name+'/'+id;}
+  describe(tools:string[]):HttpResponses['plugins'] {
+    const name=this.name,items:HttpResponses['plugins']['items']=[];
+    if(name) for(const entry of this.profiles.get(name)!.plugins){
+      const {id,config}=typeof entry==='string'?{id:entry,config:{}}:entry;
+      const key=this.key(name,id), values:Record<string,boolean|number>={};
+      for(const [field,spec] of Object.entries(this.catalog.get(id)?.settings??{})){
+        const v=config?.[field];
+        values[field]=typeof spec==='boolean'?(typeof v==='boolean'?v:spec):(typeof v==='number'?v:spec.initial);
+      }
+      items.push({id,enabled:!this.disabled.has(key),error:this.failed.has(key),tools:tools.filter(t=>this.current.owners.get(t)===id),config:values});
+    }
+    return {version:this.version,items,otherTools:tools.filter(t=>!this.current.owners.has(t))};
+  }
+  configure(input:HttpRequests['plugins']){
+    const work=this.queue.then(async()=>{
+      const name=this.name;
+      if(!name||this.closed||input.version!==this.version||typeof input.enabled!=='boolean'||!input.config||typeof input.config!=='object'||Array.isArray(input.config)) throw Error('invalid configuration');
+      const original=this.profiles.get(name)!;
+      const profile=structuredClone(original);
+      const index=profile.plugins.findIndex(p=>(typeof p==='string'?p:p.id)===input.id);
+      const old=profile.plugins[index];
+      if(!old) throw Error('not in active profile');
+      const specs=this.catalog.get(input.id)?.settings??{};
+      const config={...(typeof old==='string'?{}:old.config)};
+      for(const [field,value] of Object.entries(input.config)){
+        const spec=Object.hasOwn(specs,field)?specs[field]:undefined;
+        if(spec===undefined||!valid(field)||field==='__proto__'||(typeof spec==='boolean'?typeof value!=='boolean':typeof value!=='number'||!Number.isFinite(value)||value<spec.min||value>spec.max)) throw Error('invalid configuration');
+        config[field]=value;
+      }
+      profile.plugins[index]={id:input.id,config};
+      const key=this.key(name,input.id),disabled=new Set(this.disabled);
+      if(input.enabled) disabled.delete(key); else disabled.add(key);
+      try {await this.replace(name,profile,disabled);}
+      catch(e){this.failed.add(key);throw e;}
+      this.profiles.set(name,profile);
+      if(input.enabled)this.disabled.delete(key);else this.disabled.add(key);
+      this.failed.delete(key);
+    });
+    this.queue=work.catch(()=>{});
+    return work;
   }
 
   info() { return { profile: this.name, profiles: [...this.profiles.keys()] }; }
@@ -224,8 +278,7 @@ export class ProfileManager {
     return task;
   }
 
-  private async replace(name: string) {
-    const profile = this.profiles.get(name);
+  private async replace(name: string,profile=this.profiles.get(name),disabled=this.disabled) {
     if (this.closed || !profile) throw new Error('profile unavailable');
     const ids = new Set<string>();
     const plan = profile.plugins.map(entry => {
@@ -239,6 +292,7 @@ export class ProfileManager {
     this.mounting = next;
     try {
       for (const { id, plugin, config } of plan) {
+        if(disabled.has(this.key(name,id))) continue;
         if (this.closed) throw new Error('closed');
         const inject = [...(plugin.inject ?? [])];
         if (inject.length && !this.trusted.has(id)) throw new Error('trusted plugin required');
@@ -263,6 +317,7 @@ export class ProfileManager {
     const old = this.current;
     this.current = next;
     this.name = name;
+    this.version++;
     await old.retire(this.warn);
   }
 
@@ -311,8 +366,9 @@ export class ProfileManager {
           entry.isExternal = () => true;
         }
         const undo = gen.tools.register(entry.name, entry);
+        gen.owners.set(entry.name,id);
         let live = true;
-        const remove = () => { if (live) { live = false; cleanups.delete(remove); undo(); update(); } };
+        const remove = () => { if (live) { live = false; cleanups.delete(remove); gen.owners.delete(entry.name); undo(); update(); } };
         cleanups.add(remove);
         update();
         return remove;
@@ -322,6 +378,7 @@ export class ProfileManager {
 
   dispose() {
     this.closed = true;
+    this.releaseAdmin?.();
     return Promise.all([this.mounting?.retire(this.warn), this.current.retire(this.warn)]);
   }
 }

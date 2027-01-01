@@ -1,0 +1,66 @@
+/* Wave4 slot2：右栏审计面板与 #piForm 插件提问区。
+   全部选择器局部限定在 #rightPanel / #piForm 内，只复用 styles.css 的变量，深浅色自动跟随。 */
+
+#rightPanel details.audit { border-top: 1px solid var(--line); }
+#rightPanel details.audit > summary {
+  cursor: pointer; padding: 8px 12px; color: var(--muted);
+  font: 600 11px/1.3 var(--font-mono); letter-spacing: 0.12em; text-transform: uppercase;
+}
+#rightPanel details.audit > summary:hover { color: var(--text); background: var(--panel); }
+#rightPanel details.audit[open] > summary { color: var(--text); }
+
+#rightPanel #actionsPanel,
+#rightPanel #usagePanel,
+#rightPanel #logPanel,
+#rightPanel #pluginPanel,
+#rightPanel #toolDetails {
+  max-height: 32dvh; overflow-y: auto; overscroll-behavior: contain;
+  padding: 4px 12px 10px; color: var(--text);
+  font: 12px/1.55 var(--font-sans); overflow-wrap: anywhere;
+}
+
+#rightPanel .tool-card { margin: 6px 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-md); }
+#rightPanel .tool-card > summary { cursor: pointer; padding: 6px 10px; color: var(--muted); font: 600 11px/1.3 var(--font-mono); }
+#rightPanel .tool-card-body { padding: 6px 10px 8px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+
+#rightPanel .hist-branch {
+  display: block; width: 100%; margin: 2px 0; padding: 5px 8px; text-align: left;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: var(--radius-md); font: 12px/1.45 var(--font-sans); cursor: pointer;
+}
+#rightPanel .hist-branch:hover:not(:disabled) { background: var(--panel-hover); }
+#rightPanel .hist-branch:disabled { color: var(--dim); cursor: default; }
+#rightPanel .hist-branch-children { margin: 0 0 2px 14px; padding-left: 8px; border-left: 1px solid var(--line); }
+#rightPanel .hist-btn {
+  padding: 4px 10px; background: var(--accent-soft); color: var(--accent);
+  border: 1px solid var(--line-strong); border-radius: var(--radius-md);
+  font: 600 11px/1.3 var(--font-mono); cursor: pointer;
+}
+#rightPanel .hist-btn:hover:not(:disabled) { background: var(--accent); color: var(--accent-fg); }
+#rightPanel .hist-choice { margin: 4px 0; }
+#rightPanel .hist-choice-preview { color: var(--dim); font: 11px/1.5 var(--font-mono); overflow-wrap: anywhere; }
+#rightPanel .hist-warn { margin: 4px 0; padding: 5px 8px; background: var(--warn-soft); color: var(--warn); border-radius: var(--radius-md); font-size: 12px; overflow-wrap: anywhere; }
+#rightPanel .diag-line { color: var(--dim); font: 11px/1.5 var(--font-mono); overflow-wrap: anywhere; }
+
+#piForm:not([hidden]) { padding: 10px 12px; background: var(--bg-elevated); border-top: 1px solid var(--line); }
+#piForm .pi-form { display: grid; gap: 8px; min-width: 0; }
+#piForm .pi-form-title { color: var(--text); font: 600 12px/1.3 var(--font-sans); }
+#piForm .pi-form-message,
+#piForm .pi-form-error { padding: 6px 8px; border-radius: var(--radius-md); font-size: 12px; overflow-wrap: anywhere; }
+#piForm .pi-form-message { color: var(--muted); background: var(--panel-2); }
+#piForm .pi-form-error { color: var(--err); background: var(--err-soft); }
+#piForm textarea.pi-form-field,
+#piForm select.pi-form-select,
+#piForm input.pi-form-field {
+  box-sizing: border-box; width: 100%; padding: 6px 8px;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--line-strong); border-radius: var(--radius-md);
+  font: 12px/1.5 var(--font-sans);
+}
+#piForm textarea.pi-form-field { min-height: 64px; resize: vertical; font-family: var(--font-mono); }
+#piForm button {
+  justify-self: start; padding: 6px 14px; background: var(--accent); color: var(--accent-fg);
+  border: 0; border-radius: var(--radius-md); font: 600 12px/1 var(--font-sans); cursor: pointer;
+}
+#piForm button:hover:not(:disabled) { opacity: 0.88; }
+#piForm button:disabled { color: var(--dim); background: var(--panel-2); cursor: default; }

@@ -7,6 +7,8 @@
  * - 事件流按 runId + since 续传，刷新页面不会重复提交任务；
  * - 静态资源只映射白名单文件名，不做通用目录服务。
  */
+import {historyActions} from './history-actions.ts';
+import {SessionDiagnostics,contextReport} from './session-inspection.ts';
 import { SettingsError } from './builtins/services/providers.ts';
 import { pickDirectory, revealDirectory } from "./builtins/services/os-shell.ts";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -22,6 +24,7 @@ export interface HostHttpConfig {
   host: string;
   port: number;
   webRoot: string;
+  pluginAdmin?:Pick<import('./plugins.ts').ProfileManager,'describe'|'configure'>;
 }
 
 function matchPath(template:string, pathname:string, capture='([^/]+)') {
@@ -34,6 +37,12 @@ const STATIC: Record<string, string> = {
   "/ui-plugins.js": "ui-plugins.js",
   "/store.js": "store.js",
   "/client.js": "client.js",
+  "/plugin-panel.js": "plugin-panel.js",
+  "/history-actions.js": "history-actions.js",
+  "/diagnostic-panel.js": "diagnostic-panel.js",
+  "/usage-panel.js": "usage-panel.js",
+  "/pi-form.js": "pi-form.js",
+  "/tool-details.js": "tool-details.js",
   "/theme.js": "theme.js",
   ...Object.fromEntries(VIEWS.map(name =>
     [`/views/${name}/index.js`, `views/${name}/index.js`])),
@@ -41,12 +50,14 @@ const STATIC: Record<string, string> = {
   "/settings.css": "settings.css",
   "/picker.css": "picker.css",
   "/styles.css": "styles.css",
+  "/agent-panels.css": "agent-panels.css",
 };
 
 const TOKEN_COOKIE = "vsh_session";
 const TOKEN_HEADER = "x-vsh-token";
 
 export class HostHttp {
+  private readonly diagnostics=new SessionDiagnostics();
   private token = randomBytes(24).toString("base64url");
 
   private readonly runtime: VshRuntime;
@@ -150,6 +161,38 @@ export class HostHttp {
         ...(duplicate ? { duplicate: true } : {}),
       } satisfies HttpResponses["workspaces"]);
     }
+    if(url.pathname===API_PATHS.plugins && (req.method==='GET'||req.method==='POST')){
+      const write=req.method==='POST';
+      if(!(write?this.authorized(req):this.authorizedRead(req)))return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
+      const admin=this.config.pluginAdmin;
+      if(write){
+        if(!admin)return json(403,{error:'VSH_E_PROFILE_INVALID'});
+        const data=await readJson(req,true);
+        if(!data||typeof data.id!=='string'||typeof data.enabled!=='boolean'||typeof data.version!=='number'||!data.config||typeof data.config!=='object')return json(400,{error:'VSH_E_PROFILE_INVALID'});
+        try {await admin.configure({id:data.id,enabled:data.enabled,version:data.version,config:data.config as Record<string,boolean|number>});}
+        catch{return json(409,{error:'VSH_E_PROFILE_INVALID',detail:'版本冲突、配置无效或加载失败，原实例保留，请重新展开面板'});}
+      }
+      const tools=this.runtime.resourceSnapshot().tools;
+      return json(200,admin?.describe(tools)??{version:0,items:[],otherTools:tools});
+    }
+    const actions=matchPath(API_PATHS.actions,url.pathname,'([a-zA-Z0-9_-]{1,128})');
+    if(actions && (req.method==='GET'||req.method==='POST')){
+      const write=req.method==='POST';
+      if(!(write?this.authorized(req):this.authorizedRead(req))) return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
+      const body=write?await readJson(req,true):undefined;
+      if(write&&!body) return json(400,{error:'VSH_E_SESSION_INVALID'});
+      const result=await historyActions(this.runtime,actions[1]!,body??undefined);
+      if(result) return json(200,result);
+      return json(409,{error:'VSH_E_ACTION_UNAVAILABLE',detail:'请刷新会话核对任务状态，勿重复执行'});
+    }
+    const context=matchPath(API_PATHS.context,url.pathname,'([a-zA-Z0-9_-]{1,128})');
+    const logs=matchPath(API_PATHS.diagnostics,url.pathname,'([a-zA-Z0-9_-]{1,128})');
+    if(req.method==='GET' && (context||logs)){
+      if(!this.authorizedRead(req)) return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
+      if(context) return json(200,await contextReport(this.runtime,context[1]!,url.searchParams.get('connection')??''));
+      const id=logs![1]!;
+      return json(200,this.diagnostics.report(id,(await this.runtime.sessionSnapshot(id))?.runs??[]));
+    }
     const interaction = matchPath(API_PATHS.piRequests, url.pathname, '([a-zA-Z0-9_-]{1,128})') ??
       matchPath(API_PATHS.piAnswer, url.pathname, '([a-zA-Z0-9_-]{1,128})');
     if (interaction) {
@@ -174,7 +217,7 @@ export class HostHttp {
       if (typeof session !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(session) || typeof name !== 'string' ||
           typeof args !== 'string' || args.length > 16384) return json(400, { error: 'VSH_E_TOOL_FAILED' });
       try { return json(200, await this.runtime.piCommandResult(session, name, args, typeof connection === 'string' && connection ? connection : undefined)); }
-      catch { return json(400, { error: 'VSH_E_TOOL_FAILED' }); }
+      catch { this.diagnostics.pluginFailure(session); return json(400, { error: 'VSH_E_TOOL_FAILED' }); }
     }
     if (url.pathname === API_PATHS.profiles && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
@@ -357,7 +400,7 @@ export class HostHttp {
             if (!await this.runtime.sessions.getSession(sessionId)) return false;
             if (this.runtime.piRequests(sessionId).length) throw Object.assign(new Error('等待插件回答'),{code:'VSH_E_SESSION_BUSY'});
             await this.runtime.sessions.deleteSession(sessionId);
-            this.runtime.forgetPiSession(sessionId);
+            this.runtime.forgetPiSession(sessionId); this.diagnostics.clear(sessionId);
             // 删除已提交。引用查询失败或目录不可用时保留原件，不能误报会话删除失败。
             try {
               const refs=this.runtime.sessions.referencedUploads?.();
