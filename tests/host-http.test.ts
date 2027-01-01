@@ -436,6 +436,25 @@ test("未授权探测之后，已有会话仍可读写", async () => {
 });
 
 // D1 缺陷二：令牌下发面过宽——非首页静态资源也在设 Cookie。
+test('同会话同时提交仅一条入账，另一会话可并行，启动失败不遗留锁', async t => {
+  const host = await startHttpHost({modelId:'mock/idle-timeout'});
+  t.after(() => host.stop());
+  const {cookie,token:header} = await host.loadPage();
+  const send = (session:string,connection='local-mock') => host.call('/api/runs',{
+    method:'POST',cookie,header,body:JSON.stringify({session,prompt:'一次提交',connection}),
+  });
+  assert.equal((await send('same','unknown')).status,400);
+  const pair = await Promise.all([send('same'),send('same')]);
+  assert.deepEqual(pair.map(r=>r.status).sort(),[202,409]);
+  assert.equal(JSON.parse(pair.find(r=>r.status===409)!.body).error,'VSH_E_SESSION_BUSY');
+  assert.equal((await send('other')).status,202);
+  assert.equal((await send('same')).status,409);
+  assert.equal((await host.runtime.historyWithStatus('same')).filter(m=>m.role==='user').length,1);
+  const runId = JSON.parse(pair.find(r=>r.status===202)!.body).runId;
+  assert.equal((await host.call(`/api/runs/${runId}/cancel`,{cookie,header,method:'POST',body:'{}'})).status,200);
+  assert.equal((await send('same')).status,202);
+});
+
 test("静态资源不下发令牌：/app.js 与 /styles.css 不带 set-cookie", async () => {
   const h = await startHttpHost();
   try {

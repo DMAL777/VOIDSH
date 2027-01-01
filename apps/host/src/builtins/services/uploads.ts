@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, unlink, writeFile, lstat } from 'node:fs/promises';
+import { mkdir, open, readFile, unlink, readdir, lstat } from 'node:fs/promises';
+import { UPLOAD_LIMITS } from '@voidsh/contracts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,11 @@ function imageType(b: Buffer): AllowedImageMimeType | undefined {
   if (b.subarray(0,3).toString('hex') === 'ffd8ff') return 'image/jpeg';
   if (/^GIF8[79]a/.test(b.toString('latin1',0,6))) return 'image/gif';
   if (b.toString('latin1',0,4)==='RIFF' && b.toString('latin1',8,12)==='WEBP') return 'image/webp';
+}
+
+export class UploadLimitError extends Error {
+  readonly status: number;
+  constructor(message:string, status=413) { super(message); this.status=status; }
 }
 
 // 仅宿主产生文件名。浏览器和模型均不能传入磁盘路径。
@@ -32,11 +38,52 @@ export class UploadStore {
     if (!this.root || !idPattern.test(id)) throw Error('附件编号无效');
     return path.join(this.root,id);
   }
+  private active=0;
+  private used=0;
+  private ready:Promise<void>|undefined;
+  private sessions=new Map<string,Set<string>>();
+
+  // 启动直到用户消息入库锁定所选附件，删除会话直到回收完成独占会话。
+  acquire(session:string, key='exclusive') {
+    const locks=this.sessions.get(session) ?? new Set<string>();
+    if (locks.has(key) || locks.has('exclusive') || (key==='exclusive' && locks.size)) return;
+    locks.add(key);
+    this.sessions.set(session,locks);
+    return () => {
+      locks.delete(key);
+      if (!locks.size) this.sessions.delete(session);
+    };
+  }
+  private async checkRoot() {
+    const dir=await lstat(this.root!);
+    if (!dir.isDirectory() || dir.isSymbolicLink()) throw Error('附件目录无效');
+  }
+  private async inventory() {
+    await this.checkRoot();
+    let bytes=0;
+    for (const id of await readdir(this.root!)) {
+      if (!idPattern.test(id)) continue;
+      const stat=await lstat(this.file(id));
+      if (stat.isFile()) bytes+=stat.size;
+    }
+    this.used=bytes;
+  }
+  private initialize() {
+    return this.ready ??= this.inventory().catch(error=>{ this.ready=undefined; throw error; });
+  }
   async save(stream:AsyncIterable<Buffer>, name:string, session:string):Promise<Upload> {
+    if (this.active>=UPLOAD_LIMITS.maxConcurrent) throw new UploadLimitError('并发上传已满，请稍后重试',429);
+    const release=this.acquire(session,randomUUID());
+    if (!release) throw new UploadLimitError('会话忙，请稍后重试',409);
+    this.active++;
+    try { return await this.write(stream,name,session); }
+    finally { this.active--; release(); }
+  }
+  private async write(stream:AsyncIterable<Buffer>, name:string, session:string):Promise<Upload> {
     this.root ??= mkdtempSync(path.join(tmpdir(),'vsh-upload-'));
     await mkdir(this.root,{recursive:true,mode:0o700});
-    const dir = await lstat(this.root);
-    if (!dir.isDirectory() || dir.isSymbolicLink()) throw Error('附件目录无效');
+    await this.checkRoot();
+    await this.initialize();
     const id = randomUUID(), file = this.file(id);
     const handle = await open(file,'wx',0o600);
     let bytes=0, head=Buffer.alloc(0);
@@ -44,30 +91,63 @@ export class UploadStore {
       try {
         for await (const chunk of stream) {
           if (head.length<12) head=Buffer.concat([head,chunk.subarray(0,12-head.length)]);
+          const size=bytes+chunk.length;
+          if (size>UPLOAD_LIMITS.maxBytes) throw new UploadLimitError('单个附件最多 64 MiB');
+          if (size>UPLOAD_LIMITS.maxImageBytes && imageType(head)) throw new UploadLimitError('图片最多 32 MiB');
+          // 每块先同步预占再异步落盘，不能依赖 Content-Length。
+          if (this.used+chunk.length>UPLOAD_LIMITS.maxTotalBytes) throw new UploadLimitError('附件存储总量超过 512 MiB');
+          this.used+=chunk.length;
+          bytes=size;
           await handle.writeFile(chunk);
-          bytes+=chunk.length;
         }
       } finally { await handle.close(); }
       const mimeType=imageType(head) ?? 'application/octet-stream';
       const item:Upload={kind:'upload',id,name,bytes,mimeType};
-      await writeFile(file+'.json', JSON.stringify({session,item}), {flag:'wx',mode:0o600});
+      const meta=await open(file+'.json','wx',0o600);
+      try {
+        try { await meta.writeFile(JSON.stringify({session,item})); }
+        finally { await meta.close(); }
+      } catch(error) { await unlink(file+'.json').catch(()=>{}); throw error; }
       return item;
-    } catch(error) { await unlink(file).catch(()=>{}); throw error; }
+    } catch(error) {
+      await unlink(file).then(()=>{ this.used-=bytes; },()=>{});
+      throw error;
+    }
   }
   async lookup(id:string, session?:string):Promise<Upload> {
     const file=this.file(id);
+    await this.checkRoot();
+    const meta=await lstat(file+'.json');
+    if (!meta.isFile() || meta.nlink!==1 || meta.size>65536) throw Error('附件元数据无效');
     const {session:owner,item}=JSON.parse(await readFile(file+'.json','utf8'));
     const info=await lstat(file);
-    if (!info.isFile() || info.size!==item.bytes || item.id!==id || (session!==undefined && owner!==session)) throw Error('附件不可用');
+    if (!info.isFile() || info.nlink!==1 || info.size!==item.bytes || item.id!==id || item.kind!=='upload' ||
+        typeof item.name!=='string' || !['application/octet-stream','image/png','image/jpeg','image/webp','image/gif'].includes(item.mimeType) ||
+        (session!==undefined && owner!==session)) throw Error('附件不可用');
     return item;
   }
-  async remove(id:string) {
+  async remove(id:string, session:string, referenced:ReadonlySet<string>) {
+    if (referenced.has(id)) throw new UploadLimitError('已发送的附件不能移除',409);
+    const item=await this.lookup(id,session);
+    await this.initialize();
     const file=this.file(id);
-    await unlink(file+'.json');
     await unlink(file);
+    this.used-=item.bytes;
+    await unlink(file+'.json');
+  }
+  async collect(session:string, referenced:ReadonlySet<string>) {
+    if (!this.root) return;
+    await this.checkRoot();
+    for (const id of await readdir(this.root)) {
+      if (!idPattern.test(id) || referenced.has(id)) continue;
+      // 所属会话不符、元数据损坏或文件被替换均保留，不根据文件名猜测归属。
+      await this.remove(id,session,referenced).catch(()=>{});
+    }
   }
   async image(item:Upload) {
-    return {type:'image' as const,mimeType:item.mimeType as AllowedImageMimeType,data:await readFile(this.file(item.id),'base64')};
+    const stored=await this.lookup(item.id);
+    if (!stored.mimeType.startsWith('image/') || stored.bytes>UPLOAD_LIMITS.maxImageBytes) throw new UploadLimitError('图片不可用或超过 32 MiB');
+    return {type:'image' as const,mimeType:stored.mimeType as AllowedImageMimeType,data:await readFile(this.file(item.id),'base64')};
   }
   async openImage(id:string) {
     const item=await this.lookup(id);
@@ -109,6 +189,7 @@ export class UploadStore {
     } finally { await handle.close(); }
   }
   tool(files:Upload[], session:string, images:Map<string,Awaited<ReturnType<UploadStore['image']>>>):RegisteredTool<AuthorizationRequest> {
+    let imageBytes=0;
     function resolve(id:unknown) {
       const exact=files.find(f=>f.id===id);
       if (exact) return exact;
@@ -131,9 +212,13 @@ export class UploadStore {
           const item=await this.lookup(ref.id,session);
           if (mode==='raw') return {ok:true,content:await this.raw(item,Number(start),Number(length))};
           if (item.mimeType.startsWith('image/')) {
-            const image=await this.image(item);
-            ctx.signal.throwIfAborted();
-            images.set(ctx.callId,image);
+            if (imageBytes+item.bytes>UPLOAD_LIMITS.maxImageBytes) return {ok:false,content:'本轮图片读取已超出 32 MiB，请使用 raw 分页读取'};
+            imageBytes+=item.bytes;
+            try {
+              const image=await this.image(item);
+              ctx.signal.throwIfAborted();
+              images.set(ctx.callId,image);
+            } catch(error) { imageBytes-=item.bytes; throw error; }
             return {ok:true,content:'图片附件：'+item.name+'（原图以视觉内容提供）'};
           }
           try { return {ok:true,content:await this.page(item,Number(start),Number(sheet))}; }

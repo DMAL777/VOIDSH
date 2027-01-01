@@ -295,6 +295,13 @@ export class VshRuntime extends Service {
   changeQueue(runId: RunId, request: Record<string,unknown>) {
     this.orchestrator.changeQueue(runId,request);
   }
+  withIdleSession<T>(session:SessionId, operation:()=>Promise<T>) {
+    return this.orchestrator.withIdleSession(session,operation);
+  }
+  forgetPiSession(session:SessionId) { this.pi.forgetSession(session); }
+  piRequests(session:SessionId) { return this.pi.listRequests(session); }
+  answerPiRequest(session:SessionId,id:string,value:unknown) { return this.pi.answerRequest(session,id,value); }
+  cancelCleanup(runId:RunId) {return this.orchestrator.cancelCleanup(runId);}
   cancel(runId:RunId) {return this.orchestrator.cancel(runId);}
   // ---- 授权 ----
   setApprovalPolicy(sessionId: SessionId, mode: ApprovalMode): void {

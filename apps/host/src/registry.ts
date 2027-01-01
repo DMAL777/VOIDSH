@@ -1,4 +1,4 @@
-import type { Context } from "@deepseek-ai/cordis";
+import { Context } from "@deepseek-ai/cordis";
 import type { DatabaseSync } from "node:sqlite";
 import type { SessionRepository } from "@voidsh/core";
 import type { EnginePorts, PiEngine } from "@voidsh/engine-pi";
@@ -7,7 +7,7 @@ import type { FileChangeNotice, FileToolConfig, FileTools } from "./builtins/ser
 import type { SessionWorkspaces, SQLiteStore } from "./builtins/services/session-store.ts";
 
 // 仅声明宿主消费的结构；替换件不必继承内置类，也不需要实现其私有状态。
-export type Storage = SessionRepository & Partial<Pick<SQLiteStore, "readProviders" | "writeProviders" | "readQueue" | "writeQueue" | "latestCompact" | "saveCompact" | "undoCompact" | "pendingCompact" | "acceptCompact" | "rejectCompact" |
+export type Storage = SessionRepository & Partial<Pick<SQLiteStore, "referencedUploads" | "readPiMetadata" | "writePiMetadata" | "readProviders" | "writeProviders" | "readQueue" | "writeQueue" | "latestCompact" | "saveCompact" | "undoCompact" | "pendingCompact" | "acceptCompact" | "rejectCompact" |
   "appendRunEvent" | "readRunEvents" | "readToolTraces" | "readRun" | "readSessionRuns" | "renameSession" | "moveSessionGroup">> & { recoverInterrupted?(): ReadonlySet<string> } & Pick<SQLiteStore,
   "workspaces" | "sessionCwd" | "saveApproval" | "resolveApproval" | "listApprovals">;
 export type Gateway = Pick<ModelGateway,
@@ -60,31 +60,34 @@ export function mountBuiltin(ctx: Context | undefined, name: string, setup: () =
   };
 }
 
-/** 一个工厂对应一个作用域。已取出的工厂句柄在卸载后也不能再构造服务。 */
-export class ServiceRegistry {
-  readonly #factories = new Map<keyof ServiceFactories, ServiceFactories[keyof ServiceFactories]>();
-  readonly #cleanup: Array<() => Promise<void>> = [];
-  #closing?: Promise<void>;
+type BuiltinServices = { [K in keyof ServiceFactories as `voidsh:${K}`]: ServiceFactories[K] };
+declare module '@deepseek-ai/cordis' {
+  interface Context extends BuiltinServices {}
+}
 
-  constructor(defaults: ServiceFactories, overrides: ServiceOverrides = {}, ctx?: Context) {
+/** 宿主同步取得工厂，其他插件用 inject: ['voidsh:engine'] 等声明依赖。 */
+export class ServiceRegistry {
+  readonly #owner: Context;
+  #closing?: Promise<void>;
+  #active = true;
+
+  constructor(defaults: ServiceFactories, overrides: ServiceOverrides = {}, ctx = new Context()) {
     const factories = { ...defaults, ...overrides };
     const keys = Object.keys(factories) as Array<keyof ServiceFactories>;
     for (const key of keys) {
-      if (!Object.hasOwn(defaults, key) || typeof factories[key] !== "function") {
+      if (!Object.hasOwn(defaults, key) || typeof factories[key] !== 'function') {
         throw new TypeError(`invalid service factory: ${key}`);
       }
     }
+    this.#owner = ctx.plugin({ name: 'voidsh-services', apply: () => {} }).ctx;
+    this.#owner.effect(() => () => { this.#active = false; });
     try {
       for (const key of keys) {
-        this.#cleanup.push(mountBuiltin(ctx, key, () => {
-          const guarded = new Proxy(factories[key], {
-            apply: (target, receiver, args) => {
-              if (!this.#factories.has(key)) throw new Error(`inactive builtin: ${key}`);
-              return Reflect.apply(target, receiver, args);
-            },
-          });
-          this.#factories.set(key, guarded);
-          return () => { this.#factories.delete(key); };
+        this.#owner.provide(`voidsh:${key}`, new Proxy(factories[key], {
+          apply: (target, receiver, args) => {
+            if (!this.#active) throw new Error(`inactive builtin: ${key}`);
+            return Reflect.apply(target, receiver, args);
+          },
         }));
       }
     } catch (error) {
@@ -94,12 +97,14 @@ export class ServiceRegistry {
   }
 
   get<K extends keyof ServiceFactories>(name: K): ServiceFactories[K] {
-    const factory = this.#factories.get(name);
-    if (!factory) throw new Error(`inactive builtin: ${name}`);
+    // 构造期 provider 尚未 ACTIVE，只有同步装配入口允许提前读取。
+    const factory = this.#owner.get(`voidsh:${name}`, false);
+    if (!this.#active || !factory) throw new Error(`inactive builtin: ${name}`);
     return factory as ServiceFactories[K];
   }
 
   dispose(): Promise<void> {
-    return this.#closing ??= Promise.all(this.#cleanup.splice(0).reverse().map(fn => fn())).then(() => {});
+    this.#active = false;
+    return this.#closing ??= Promise.resolve(this.#owner.fiber.dispose());
   }
 }

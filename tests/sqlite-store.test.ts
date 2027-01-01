@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, basename } from "node:path";
 import type { AuthorizationRequest, ChatMessage } from "@voidsh/contracts";
-import { SQLiteStore } from "../apps/host/src/session-store.ts";
+import { SQLiteStore } from "../apps/host/src/builtins/services/session-store.ts";
 
 const sid = "__proto__";
 const runId = "constructor";

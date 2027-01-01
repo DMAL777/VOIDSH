@@ -1,4 +1,5 @@
-import type { HostPlugin, PluginAPI } from "../plugins.ts";
+import { Context, Service, type Plugin } from '@deepseek-ai/cordis';
+import { mountPlugin, type HostPlugin, type PluginAPI } from "../plugins.ts";
 import type { ToolExecutionContext } from "@voidsh/core";
 
 type Args = Record<string, unknown>;
@@ -11,10 +12,8 @@ type DshTool = Definition & {
 type PiTool = Definition & {
   execute(callId: string, args: Args, signal: AbortSignal): Promise<{ content: Result; isError?: boolean }>;
 };
-type DshContext = {
-  tools: { register(tool: DshTool, options?: { when?: unknown }): () => void };
-  effect: PluginAPI['ctx']['effect'];
-};
+type DshContext<S> = Context & { tools: DshTools } & Readonly<Omit<S, 'tools'>>;
+type Cleanup = () => void | Promise<void>;
 type PiAPI = { registerTool(tool: PiTool): void };
 type Extension = (pi: PiAPI) => void | Promise<void>;
 
@@ -42,22 +41,54 @@ function bridge(api: PluginAPI, source: string, names: readonly string[]) {
   };
 }
 
-export function adaptDshPlugin(module: {
-  inject?: readonly string[];
-  apply(ctx: DshContext, config: PluginAPI['config']): void | Promise<void>;
-}, names: readonly string[]): HostPlugin {
+/** Service 将 this.ctx 绑定到调用方，嵌套插件卸载时也能单独撤销自己的工具。 */
+class DshTools extends Service {
+  private readonly add: ReturnType<typeof bridge>;
+  constructor(ctx: Context, add: ReturnType<typeof bridge>) {
+    super(ctx, 'tools');
+    this.add = add;
+  }
+
+  register(tool: DshTool, options?: { when?: unknown }) {
+    if (options?.when !== undefined || typeof tool.output?.render !== 'function' || typeof tool.execute !== 'function') {
+      throw new Error('unsupported DSH tool');
+    }
+    return this.ctx.effect(() => this.add(tool, async (args, { signal, runId, callId }) => {
+      const value = await tool.execute(args, { signal, runId, callId });
+      return tool.output.render(args, value);
+    }));
+  }
+}
+
+export function adaptDshPlugin<S extends Record<string, unknown> = Record<never, never>>(module: {
+  inject?: readonly string[] | Readonly<Record<string, unknown>>;
+  Config?: NonNullable<Plugin.Base<PluginAPI['config']>['Config']>;
+  apply(ctx: DshContext<S>, config: PluginAPI['config']): void | Cleanup | Promise<void | Cleanup>;
+}, names: readonly string[], services?: Readonly<S>): HostPlugin {
+  // 固定宿主批准的映射，只提供本次声明的服务，绝不回退到宿主 ctx。
+  const approved = new Map(Object.entries(services ?? {}));
   return async api => {
     const add = bridge(api, 'dsh', names);
-    if (module.inject?.some(key => key !== 'tools')) throw new Error('unsupported service');
-    await module.apply({ effect: api.ctx.effect.bind(api.ctx), tools: {
-      register(tool, options) {
-        if (options?.when !== undefined || !tool.output?.render || typeof tool.execute !== 'function') throw new Error('unsupported DSH tool');
-        return add(tool, async (args, { signal, runId, callId }) => {
-          const value = await tool.execute(args, { signal, runId, callId });
-          return tool.output.render(args, value);
-        });
-      },
-    } }, api.config);
+    const deps = Array.isArray(module.inject) ? module.inject : Object.keys(module.inject ?? {});
+    const inject = new Set<string>(['tools', ...deps]);
+    // 独立容器阻止 ctx.get 读取宿主服务，也隔离同名插件的两代 tools。
+    const root = new Context();
+    api.ctx.effect(() => () => root.fiber.dispose());
+    new DshTools(root, add);
+    for (const key of inject) {
+      if (key === 'tools') continue;
+      const service = approved.get(key);
+      if (typeof key !== 'string' || !key || key in root || root.get(key) !== undefined ||
+          service == null || Context.is(service)) throw new Error('unsupported service');
+      root.provide(key, service);
+    }
+    await mountPlugin(root, { inject: [...inject], ...(module.Config && { Config: module.Config }) },
+      api.config, async (ctx, config) => {
+        const cleanup = await module.apply(ctx as DshContext<S>, config);
+        if (typeof cleanup !== 'function') return;
+        if (ctx.fiber.uid === null) await cleanup();
+        else ctx.effect(() => cleanup);
+      });
   };
 }
 

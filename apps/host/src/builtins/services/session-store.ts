@@ -202,6 +202,33 @@ export class SQLiteStore implements SessionRepository {
     }
   }
 
+  private ensurePiMetadata(): void {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS pi_metadata (
+      session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, payload TEXT NOT NULL
+    )`);
+  }
+
+  readPiMetadata(session: SessionId): string | undefined {
+    this.ensurePiMetadata();
+    return this.db.prepare('SELECT payload FROM pi_metadata WHERE session_id=?').get(session)?.payload as string | undefined;
+  }
+
+  writePiMetadata(session: SessionId, payload: string): void {
+    this.ensurePiMetadata();
+    // 空闲命令可在首条聊天消息之前写入。父行与扩展状态一起提交，不改已有标题和工作区。
+    const now = new Date().toISOString();
+    this.db.exec('SAVEPOINT pi_metadata_write');
+    try {
+      this.db.prepare('INSERT INTO sessions(id,createdAt,updatedAt) VALUES (?,?,?) ON CONFLICT(id) DO NOTHING').run(session, now, now);
+      this.db.prepare(`INSERT INTO pi_metadata(session_id,payload) VALUES (?,?)
+        ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload`).run(session, payload);
+      this.db.exec('RELEASE pi_metadata_write');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO pi_metadata_write; RELEASE pi_metadata_write');
+      throw error;
+    }
+  }
+
   readProviders() {
     return this.db.prepare('SELECT revision, sealed FROM model_settings WHERE id=1').get() as
       {revision:number;sealed:Uint8Array} | undefined;
@@ -269,6 +296,15 @@ export class SQLiteStore implements SessionRepository {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  referencedUploads(): Set<string> {
+    // 查询全部原始消息，包括已压缩的历史及其他会话。查询失败时调用方不得删除原件。
+    const rows = this.db.prepare(`SELECT DISTINCT json_extract(block.value,'$.uploadId') AS id
+      FROM messages, json_each(messages.payload,'$.content') AS block
+      WHERE block.type='object' AND json_extract(block.value,'$.type')='attachment'
+      AND json_type(block.value,'$.uploadId')='text'`).all();
+    return new Set(rows.map(row => String(row.id)));
   }
 
   async deleteSession(id: SessionId): Promise<void> {

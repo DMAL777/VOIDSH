@@ -392,9 +392,9 @@ test('编辑：读取完成、暂存开始前的外部更新不能丢失',async 
     assert.equal(await readFile(file,'utf8'),'external update');
   } finally {fs.open=openBefore; syncBuiltinESMExports();}
 });
-import { FileTools, type FileChangeNotice } from '../apps/host/src/file-tools.ts';
+import { FileTools, type FileChangeNotice } from '../apps/host/src/builtins/services/file-tools.ts';
 import { summarize } from '../packages/core/src/tools.ts';
-import { scanSearch, ScanCancelled } from '../apps/host/src/file-scan.ts';
+import { scanSearch, ScanCancelled } from '../apps/host/src/builtins/services/file-scan.ts';
 
 for(const single of [true,false])for(const phase of ['打开前','关闭后','复核失败','复核取消'])test(`搜索版本复核：${single?'单文件':'目录'}/${phase}`,async t=>{
   // 独占空目录，避免下一条目录项的取消检查掩盖末文件复核遗漏。

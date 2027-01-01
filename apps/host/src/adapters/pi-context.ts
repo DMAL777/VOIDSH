@@ -1,11 +1,13 @@
 import type { ChatMessage } from '@voidsh/contracts';
 import type { EnginePorts } from '@voidsh/engine-pi';
 import { PiSession, sessionView } from './pi-session.ts';
+import type { DialogOptions, RequestUI } from './pi-requests.ts';
 
 import type { CompactOptions } from '../builtins/services/compaction.ts';
 export type Provider = { name?: string; baseUrl?: string; api?: string; models?: { id: string; name?: string; baseUrl?: string; api?: string }[] };
 export type Ask = (title: string, options: string[]) => Promise<boolean>;
 export type PiBindings = {
+  requestUI?: RequestUI;
   enqueue?: (text:string, mode:'steer'|'followUp') => void;
   hasPending?: () => boolean;
   session?: PiSession; history?: ChatMessage[]; signal?: AbortSignal; abort?: () => void;
@@ -53,9 +55,22 @@ export function makeContext(session: string, cwd: string, opts: PiBindings) {
     if (!opts.switchSession || !info.idle) throw Error('仅空闲网页命令支持会话切换');
     return { cancelled: !await opts.switchSession(id) };
   }
-  function context(ask?: Ask) {
+  const lifetime = new AbortController();
+  function context(ask?: Ask, operation?: AbortSignal) {
+    const hasUI = !!(ask || opts.requestUI);
+    function dialog(prompt: Parameters<RequestUI>[0], options?: DialogOptions) {
+      const signals = [lifetime.signal];
+      if (opts.signal) signals.push(opts.signal);
+      if (operation) signals.push(operation);
+      if (options?.signal) signals.push(options.signal);
+      return opts.requestUI?.(prompt, AbortSignal.any(signals), options?.timeout);
+    }
+    async function text(prompt: Parameters<RequestUI>[0], options?: DialogOptions) {
+      const result = await dialog(prompt, options);
+      return typeof result === 'string' ? result : undefined;
+    }
     return {
-      cwd, hasUI: !!ask, mode: ask ? 'rpc' : 'print', sessionManager: manager,
+      cwd, hasUI, mode: hasUI ? 'rpc' : 'print', sessionManager: manager,
       get model() { return structuredClone(info.model); },
       modelRegistry: {
         getAll: () => structuredClone(catalog()), getAvailable: () => structuredClone(catalog()),
@@ -78,16 +93,24 @@ export function makeContext(session: string, cwd: string, opts: PiBindings) {
         setWorkingMessage(text?: string) { this.setStatus('working', text); },
         getEditorText: () => info.editor ?? '', setEditorText(text: string) { info.editor = text; },
         pasteToEditor(text: string) { info.editor = (info.editor ?? '') + text; },
-        async confirm(title: string, message: string) { return ask ? ask(`${title}\n${message}`, ['Allow Once']) : false; },
-        async select(title: string, options: string[]) {
-          if (!ask || !options.includes('Allow Once')) return undefined;
-          return await ask(title, options) ? 'Allow Once' : undefined;
+        // tool_call 的确认与一次性许可仍只能由宿主审批系统裁决。
+        async confirm(title: string, message: string, opts?: DialogOptions) {
+          if (ask) return ask(`${title}\n${message}`, ['Allow Once']);
+          return await dialog({ kind: 'confirm', title, message }, opts) === true;
         },
-        async input(_title: string, _placeholder?: string) { return undefined; },
-        async editor(_title: string, _prefill?: string) { return undefined; },
+        async select(title: string, options: string[], opts?: DialogOptions) {
+          if (ask && options.includes('Allow Once')) return await ask(title, options) ? 'Allow Once' : undefined;
+          return text({ kind: 'select', title, options }, opts);
+        },
+        input(title: string, placeholder?: string, opts?: DialogOptions) {
+          return text({ kind: 'input', title, ...(placeholder !== undefined ? { placeholder } : {}) }, opts);
+        },
+        editor(title: string, prefill?: string, opts?: DialogOptions) {
+          return text({ kind: 'editor', title, ...(prefill !== undefined ? { prefill } : {}) }, opts);
+        },
       },
     };
   }
-  return { context, pending, info, state, metadata, notes, statuses, notify, aliases, registerProvider, setContextTokens };
+  return { context, closeUI: () => lifetime.abort(), pending, info, state, metadata, notes, statuses, notify, aliases, registerProvider, setContextTokens };
 }
 export type PiContext = ReturnType<ReturnType<typeof makeContext>['context']>;

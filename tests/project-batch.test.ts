@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,readFile,rm,stat,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
-import {FileTools} from '../apps/host/src/file-tools.ts';
+import {FileTools} from '../apps/host/src/builtins/services/file-tools.ts';
 for(const issue of ['parallel','directory','backup'])test('项目压力 '+issue,async t=>{
  const base=await mkdtemp(join(tmpdir(),'batch-fault-'));t.after(async()=>{if(dirname(base)===tmpdir()&&base.startsWith(join(tmpdir(),'batch-fault-')))await rm(base,{recursive:true,force:true});});
  const root=join(base,'root'),backupDir=join(base,'bad');await mkdir(root);await writeFile(backupDir,'block');

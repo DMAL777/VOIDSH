@@ -1,4 +1,5 @@
 import { PiSession } from './adapters/pi-session.ts';
+import { PiRequests } from './adapters/pi-requests.ts';
 import { openPi, type PiExtension } from './adapters/pi-events.ts';
 import { historyTokens } from './builtins/services/compaction.ts';
 import type { ToolDescriptor } from '@voidsh/contracts';
@@ -9,7 +10,7 @@ interface PiPorts {
   extensions: readonly PiExtension[];
   flags: Record<string,boolean|string>;
   compacting: CompactCoordinator;
-  sessions: Pick<Storage,'sessionCwd'|'history'>;
+  sessions: Pick<Storage,'sessionCwd'|'history'|'readPiMetadata'|'writePiMetadata'>;
   workspace: Pick<WorkspaceService,'assertSafe'>;
   defaultCwd: string;
   resources(): {tools:ToolDescriptor[];models:Map<string,ReturnType<Gateway['buildModel']>>};
@@ -24,23 +25,44 @@ interface PiPorts {
 export class PiHost {
   private readonly host: PiPorts;
   constructor(host: PiPorts) { this.host=host; }
-  private readonly piSessions = new Map<string, PiSession>();
+  private readonly piSessions = new Map<string, { state: PiSession; lifetime: AbortController }>();
   tools: string[] = [];
   commands: { name: string; description: string }[] = [];
-  dispose() { this.piSessions.clear(); }
+  private readonly requests = new PiRequests();
+  listRequests(sessionId: string) { return this.requests.list(sessionId); }
+  answerRequest(sessionId: string, id: string, answer: unknown) { return this.requests.answer(sessionId, id, answer); }
+  forgetSession(sessionId: string) {
+    this.piSessions.get(sessionId)?.lifetime.abort();
+    this.piSessions.delete(sessionId);
+  }
+  dispose() {
+    this.requests.dispose();
+    for (const id of this.piSessions.keys()) this.forgetSession(id);
+  }
   async probe() {
     if (!this.host.extensions.length) return;
     const {tools,models}=this.host.resources();
     const probe=await openPi(this.host.extensions,tools,'',this.host.defaultCwd,true,{models:[...models.values()], flags:this.host.flags});
     try { this.commands=probe.list(); this.tools=probe.extra.map(t=>t.name); } finally {await probe.close();}
   }
-  async piBindings(session: string, connection = this.host.defaultConnection()) {
-    const history = await this.host.sessions.history(session);
-    const state = this.piSessions.get(session) ?? new PiSession();
-    this.piSessions.set(session, state);
+  async piBindings(session: string, connection = this.host.defaultConnection(), runId?: string) {
+    const store = this.host.sessions;
+    let entry = this.piSessions.get(session);
+    if (!entry) {
+      const lifetime = new AbortController();
+      const state = new PiSession(store.readPiMetadata?.(session), store.writePiMetadata ? json => {
+        lifetime.signal.throwIfAborted();
+        store.writePiMetadata!(session, json);
+      } : undefined);
+      entry = { state, lifetime };
+      this.piSessions.set(session, entry);
+    }
+    const { state, lifetime } = entry;
+    const history = await store.history(session);
+    lifetime.signal.throwIfAborted();
     const effective = this.host.compacting.context(this.host.compacting.snapshot(session, history));
     const contextTokens = historyTokens(effective.history, 'summary' in effective ? effective.summary : '');
-    return { contextTokens, session: state, history, flags: this.host.flags, models: [...this.host.resources().models.values()],
+    return { contextTokens, session: state, history, requestUI: this.requests.bind(session, runId, lifetime.signal), flags: this.host.flags, models: [...this.host.resources().models.values()],
       current: this.host.resources().models.get(connection) ?? this.host.model(connection) };
   }
   async command(session: string, name: string, args: string, currentConnection?: string): Promise<{text:string; editor?:string | undefined; destination?:string; connection?:string}> {

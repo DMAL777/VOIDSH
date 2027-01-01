@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, rmSync, renameSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, join, parse } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { SQLiteStore, validateWorkspacePath } from "../apps/host/src/session-store.ts";
+import { SQLiteStore, validateWorkspacePath } from "../apps/host/src/builtins/services/session-store.ts";
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "void-ws-"));

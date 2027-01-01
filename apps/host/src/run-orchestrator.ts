@@ -16,7 +16,29 @@ import type { RunOutcome } from "@voidsh/engine-pi";
 import { ContextWorkspace } from './builtins/services/context-workspace.ts';
 import { enginePorts } from './engine-ports.ts';
 import { buildSystemPrompt } from "./builtins/prompt.ts";
+// 终态和资源退出是两件事。只累计提交次数，不在回执里留文件名、命令或输出。
+class RunCleanup {
+  fileChanges = 0;
+  bash = false;
+  uncertain = false;
+  readonly tools = new Set<Promise<unknown>>();
+  finish!: () => void;
+  private readonly finished = new Promise<void>(resolve => { this.finish = resolve; });
+
+  async receipt() {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const drained = await Promise.race([
+        this.finished.then(() => true),
+        new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 3000); }),
+      ]);
+      return { confirmed: drained && !this.uncertain, fileChanges: this.fileChanges, bash: this.bash };
+    } finally { clearTimeout(timer); }
+  }
+}
+
 interface ActiveRun {
+  cleanup: RunCleanup;
   queue: Steering;
   dispatcher: ToolDispatcher<AuthorizationRequest>;
   engine: Engine;
@@ -61,13 +83,32 @@ export class RunOrchestrator {
   private readonly active = new Map<RunId, ActiveRun>();
   /** 正在处理取消：终态派发的订阅者回调里再调 cancel 不会重入这套收口。 */
   private readonly canceling = new Set<RunId>();
+  private readonly receipts = new WeakMap<object, ReturnType<RunCleanup['receipt']>>();
+
+  cancelCleanup(runId: RunId) {
+    const record = this.runs.get(runId);
+    return (record && this.receipts.get(record)) ?? Promise.resolve({ confirmed: false, fileChanges: 0, bash: false });
+  }
   private counter = 0;
   /** 已随所属上下文释放：dispose 幂等、startRun 拒绝旧引用重启。 */
   private disposed = false;
-  private readonly journaling = new Map<RunId, SessionId>();
-  get busy() { return !!(this.active.size || this.journaling.size || this.compacting.size); }
+  // 首次 await 前占位，覆盖读取历史、扩展准备和写入首条消息之间的空窗。
+  private readonly starting = new Map<SessionId, RunId>();
+  private readonly preparingPi = new Map<RunId, AbortController>();
+  get busy() { return !!(this.active.size || this.starting.size || this.compacting.size); }
   sessionBusy(session:string,except?:string) {
-    return [...this.journaling.values()].includes(session) || [...this.active].some(([id,run])=>id!==except && run.session===session);
+    const owner = this.starting.get(session);
+    return (owner !== undefined && owner !== except) ||
+      [...this.active].some(([id,run])=>id!==except && run.session===session);
+  }
+  async withIdleSession<T>(session:SessionId, operation:()=>Promise<T>, owner='maintenance'):Promise<T> {
+    if (this.disposed) throw new RuntimeUnavailableError();
+    if (this.sessionBusy(session) || this.compacting.has(session)) {
+      throw Object.assign(new Error(this.compacting.has(session) ? '正在压缩会话' : '会话忙，请等待当前任务结束'), {code:'VSH_E_SESSION_BUSY'});
+    }
+    this.starting.set(session,owner);
+    try { return await operation(); }
+    finally { this.starting.delete(session); }
   }
   observe(session:string,item:SequencedEvent) {
     const event=item.event;
@@ -88,6 +129,10 @@ export class RunOrchestrator {
     // 已随所属上下文释放：旧引用不得再开新运行（在建记录之前抛，带 code 供调用方分类）。
     if (this.disposed) throw new RuntimeUnavailableError();
     const runId = `run-${Date.now().toString(36)}-${++this.counter}`;
+    return this.withIdleSession(session, () => this.prepareRun(runId, prompt, session, selectedConnection, attachments), runId);
+  }
+
+  private async prepareRun(runId: RunId, prompt:string, session:SessionId, selectedConnection:string, attachments?:readonly RunAttachment[]) {
     const controller = new AbortController();
     // 先把引擎端口建起来再创建记录：`enginePorts` 里 `gateway.connection(selectedConnection)` 对未知连接
     // 会当场抛 VSH_E_GATEWAY_TARGET_NOT_ALLOWED。校验放在创建之前，失败的 startRun 就不会留下
@@ -122,7 +167,8 @@ export class RunOrchestrator {
     try {
       if (lease) dispatcher = lease.generation.bind(dispatcher);
       if (this.host.config.piExtensions?.length) {
-        const bindings = await this.host.pi.piBindings(session, selectedConnection);
+        this.preparingPi.set(runId,controller);
+        const bindings = await this.host.pi.piBindings(session, selectedConnection, runId);
         pi = await openPi(this.host.config.piExtensions, dispatcher.descriptors(), session, cwd ?? this.host.defaultCwd, false, {
           enqueue: (text,mode) => this.changeQueue(runId,{session,action:'add',mode,text}),
           hasPending: () => this.active.get(runId)?.queue.hasPending() ?? false,
@@ -137,6 +183,7 @@ export class RunOrchestrator {
       handedOff = true;
       return result;
     } finally {
+      this.preparingPi.delete(runId);
       if (!handedOff) { await pi?.close(); lease?.release(); }
     }
   }
@@ -158,11 +205,14 @@ export class RunOrchestrator {
         connectionId = match[0]![0];
       }
     }
+    this.preparingPi.delete(runId);
+    if (controller.signal.aborted) throw Object.assign(Error('Pi 已取消'), {code:'VSH_E_ENGINE_CANCELLED'});
     const manual = pi?.pending.shift();
-    if (manual) await this.compacting.manual(session,connectionId,manual,pi);
+    if (manual) await this.compacting.manual(session,connectionId,manual,pi,false,runId);
     if (controller.signal.aborted) throw Error('Pi 已取消');
     const queue = createSteering(this.host.sessions,runId,event => this.publish(event));
     let engine: Engine;
+    const cleanup = new RunCleanup();
     try {
       const ports = enginePorts({
         gateway:this.host.gateway, model:this.host.models().get(connectionId) ?? this.host.gateway.buildModel(connectionId),
@@ -190,6 +240,28 @@ export class RunOrchestrator {
           this.publish(event);
         }, changeStatus:(id,status)=>this.changeStatus(id,status),
       },runId,controller.signal,connectionId,dispatcher,pi);
+      // 即使引擎没有传递自己的 signal，宿主取消也直接打断网关请求。
+      const stream = ports.streamFn;
+      ports.streamFn = (model, context, options) => {
+        controller.signal.throwIfAborted();
+        const signal = options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+        return stream(model, context, { ...options, signal });
+      };
+      // Pi 的扩展也走同一 ports。引擎先退出时仍要等在途工具清完管道和暂存文件。
+      const execute = ports.runTool;
+      ports.runTool = async (...args) => {
+        if (args[2] === 'bash' && !controller.signal.aborted) cleanup.bash = true;
+        const pending = execute(...args);
+        cleanup.tools.add(pending);
+        try {
+          const result = await pending;
+          if (args[2] === 'bash') {
+            const details = result.details as { cleanupConfirmed?: boolean } | undefined;
+            if (details?.cleanupConfirmed === false || (!details && controller.signal.aborted)) cleanup.uncertain = true;
+          }
+          return result;
+        } finally { cleanup.tools.delete(pending); }
+      };
       engine = this.host.engine({...ports,steering:queue,runtimeMeter:this.host.config.runtimeMeter !== false});
     } catch (error) {
       controller.abort();
@@ -201,14 +273,14 @@ export class RunOrchestrator {
     const snapshot = this.compacting.snapshot(session, messages, runId);
     const record = this.runs.create(runId, session);
     record.abort.signal.addEventListener('abort', () => controller.abort(), {once:true});
-    this.journaling.set(runId,session);
+
     if (lease) this.leases.set(runId,lease);
     try { await this.journal.begin(runId,session,originalPrompt,event=>this.publish(event),attachments); }
     catch (error) { controller.abort(); throw error; }
-    finally { this.journaling.delete(runId); }
+
 
     if (this.disposed) throw new RuntimeUnavailableError();
-    this.active.set(runId, { queue, engine, controller, session, dispatcher });
+    this.active.set(runId, { queue, engine, controller, session, dispatcher, cleanup });
     if (this.host.config.budget) this.runs.armBudget(runId,this.host.config.budget);
     pi?.start(detail => this.publish({ type: 'notice', level: 'info', code: 'VSH_I_PI_EXTENSION', runId, detail }));
 
@@ -271,7 +343,8 @@ export class RunOrchestrator {
         await this.journal.writeFailure(runId, "VSH_E_ENGINE_UNAVAILABLE");
         this.runs.finish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
       })
-      .finally(() => {
+      .finally(async () => {
+        if (cleanup.tools.size) await Promise.allSettled(cleanup.tools);
         this.active.delete(runId);
         if (!this.disposed) {
           dispatcher.releaseRun(runId);
@@ -281,6 +354,7 @@ export class RunOrchestrator {
           return this.compacting.manual(session,connectionId,pi.pending.shift()!,pi).then(release, release);
         }
         release();
+        cleanup.finish();
       });
 
     return runId;
@@ -294,6 +368,13 @@ export class RunOrchestrator {
   }
 
   cancel(runId: RunId): boolean {
+    // 输入钩子可能在创建历史前等待用户，运行编号已随 Pi 请求公开。
+    const pending = this.preparingPi.get(runId);
+    if (pending) {
+      if (pending.signal.aborted) return false;
+      pending.abort();
+      return true;
+    }
     const record = this.runs.get(runId);
     // 已终态、或这次取消还在进行中（订阅者回调里重入）都不算第二次生效。
     if (!record || record.terminal || this.canceling.has(runId)) return false;
@@ -313,8 +394,13 @@ export class RunOrchestrator {
         .catch(() => this.host.warn(`cancel: journal write failed for ${runId}`));
       const run = this.active.get(runId);
       if (!run) return true;
+      this.receipts.set(record, run.cleanup.receipt());
       run.controller.abort();
-      run.engine.abort();
+      try { run.engine.abort(); }
+      catch {
+        run.cleanup.uncertain = true;
+        this.host.warn(`cancel: engine abort failed for ${runId}`);
+      }
       return true;
     } finally {
       this.canceling.delete(runId);
@@ -325,6 +411,7 @@ export class RunOrchestrator {
     // 防重入：显式 dispose 与所属 fiber 释放触发的清理可能都到达，只收口一次。
     if (this.disposed) return;
     this.disposed = true;
+    for (const controller of this.preparingPi.values()) controller.abort();
     // 销毁走与取消同一套收口，顺序不能换：先把在途的待授权作为**真实拒绝**入账
     // （决定事件必须进叙述，否则审计里只剩 authorization_required），再作废这次攒下的批准，
     // 最后才让注册表封终态。反过来的话，终态叙述的同步回调会看到 pending 仍在、
@@ -361,6 +448,9 @@ export class RunOrchestrator {
       this.host.warn(`event without runId dropped: ${event.type}`);
       return;
     }
+    // link/rename 已提交后才收到取消时，事件流已封口，仍计入清理回执。
+    const active = this.active.get(event.runId);
+    if (active && event.type === 'file_change') active.cleanup.fileChanges++;
     const result = this.runs.publish(event.runId, event);
     const sequenced = result.sequenced;
     if (!result.accepted || !sequenced) {

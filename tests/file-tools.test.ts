@@ -1,4 +1,4 @@
-// B2：受限文件服务（apps/host/src/file-tools.ts）的四类硬约束。
+// B2：受限文件服务（apps/host/src/builtins/services/file-tools.ts）的四类硬约束。
 // 全部用 .tmp 下的临时合成文件，离线、不碰真实用户目录、不联网。
 // 覆盖：读取上限的生效【时机】与有界读、新建原子不覆盖、取消在提交前收口、
 // 覆盖只作用于已存在文件且备份独立唯一、凭据名边界（含 Windows 别名与 ADS）。
@@ -11,8 +11,8 @@ import { createBuiltinPolicy } from "@voidsh/policy";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { FileTools } from "../apps/host/src/file-tools.ts";
-import type { FileChangeNotice } from "../apps/host/src/file-tools.ts";
+import { FileTools } from "../apps/host/src/builtins/services/file-tools.ts";
+import type { FileChangeNotice } from "../apps/host/src/builtins/services/file-tools.ts";
 
 const SOURCE_FILE = fileURLToPath(new URL("../apps/host/src/builtins/services/file-tools.ts", import.meta.url));
 interface Kit {

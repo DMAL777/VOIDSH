@@ -1,12 +1,12 @@
 // 仅操作新建的临时目录和合成数据，不读取用户工作根。
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, copyFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, copyFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
-import { SQLiteStore } from '../apps/host/src/session-store.ts';
+import { SQLiteStore } from '../apps/host/src/builtins/services/session-store.ts';
 
 const git = (...args) => execFileSync('git', args, {encoding:'utf8'}).trim();
 const dir = mkdtempSync(join(tmpdir(),'void-drill-'));
@@ -19,7 +19,10 @@ git('clone','-q','--no-checkout',bundle,restored);
 git('-C',restored,'checkout','-q','--detach',before);
 assert.equal(git('-C',restored,'rev-parse','HEAD'), before);
 git('-C',restored,'fsck','--full');
-const Old = (await import(pathToFileURL(join(restored,'apps/host/src/session-store.ts')))).SQLiteStore;
+// 兼容尚未迁至 builtins 的历史提交，仅从隔离还原的仓库加载。
+const currentStore = join(restored,'apps/host/src/builtins/services/session-store.ts');
+const historicalStore = existsSync(currentStore) ? currentStore : join(restored,'apps/host/src','session-store.ts');
+const Old = (await import(pathToFileURL(historicalStore))).SQLiteStore;
 const dbPath = name => join(dir,name,'sessions.sqlite');
 const original = new Old(join(dir,'before'));
 const msg = {id:'prior',runId:'old',role:'user',createdAt:'2026-12-31T00:00:00.000Z',content:[{type:'text',text:'升级前'}]};

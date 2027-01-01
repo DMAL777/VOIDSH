@@ -1,4 +1,5 @@
-import type { Context } from "@deepseek-ai/cordis";
+import type { Context, Plugin } from "@deepseek-ai/cordis";
+import type { ServiceFactories } from './registry.ts';
 import { ReversibleRegistry } from "@voidsh/core";
 import type { RegisteredTool, ToolDispatcher } from "@voidsh/core";
 import type { AuthorizationRequest, RunId, RunStatus, SequencedEvent, SessionId } from "@voidsh/contracts";
@@ -26,7 +27,32 @@ export interface PluginAPI {
   /** 插件自行管理持久化；这里只读取命名槽，不接触会话账本。 */
   memorySlot(name: string, fn: Provider): () => void;
 }
-export type HostPlugin = (api: PluginAPI) => void | Promise<void>;
+export type HostPlugin = {
+  (api: PluginAPI): void | Cleanup | Promise<void | Cleanup>;
+  inject?: readonly `voidsh:${keyof ServiceFactories}`[];
+};
+
+/** 由 Cordis 解析依赖和 Config，单独等待初始化，以免关停时用户 Promise 与卸载互等。 */
+export async function mountPlugin(parent: Context, options: Plugin.Base<PluginAPI['config']>,
+  config: PluginAPI['config'], apply: (ctx: Context, config: PluginAPI['config']) => Promise<void>,
+  scopes?: Cleanup[]) {
+  let ready: Promise<void> | undefined;
+  const scope = parent.plugin({ ...options, apply(ctx: Context, resolved: PluginAPI['config']) {
+    // 首次挂载由候选代等待并回滚。依赖重挂时已没有切换事务，失败须自行卸载。
+    if (ready) {
+      void apply(ctx, resolved).catch(() => ctx.fiber.dispose());
+      return;
+    }
+    ready = apply(ctx, resolved);
+    void ready.catch(() => {}); // 等待 scope 期间也要接住同步拒绝。
+  } }, config);
+  scopes?.push(async () => { await scope.dispose(); });
+  await scope;
+  if (scope.uid === null) throw new Error('closed');
+  if (!ready) throw new Error('missing plugin dependency');
+  await ready;
+  if (scope.uid === null) throw new Error('closed');
+}
 export interface Profile {
   plugins: (string | { id: string; config?: Record<string, unknown> })[];
   /** 缺省不额外过滤；空数组表示纯聊天。 */
@@ -214,15 +240,17 @@ export class ProfileManager {
     try {
       for (const { id, plugin, config } of plan) {
         if (this.closed) throw new Error('closed');
-        // 在子 Fiber 上装资源；显式等待用户初始化，使异步错误也能回滚。
-        let child: Context | undefined;
-        const scope = await this.ctx.plugin((ctx: Context) => { child = ctx; });
-        if (!child || this.closed) {
-          await scope.dispose();
-          throw new Error('mount failed');
-        }
-        next.scopes.push(async () => { await scope.dispose(); });
-        await plugin(this.api(next, child, config, id));
+        const inject = [...(plugin.inject ?? [])];
+        if (inject.length && !this.trusted.has(id)) throw new Error('trusted plugin required');
+        if (inject.some(key => !key.startsWith('voidsh:'))) throw new Error('unsupported service');
+        await mountPlugin(this.ctx, { name: id, inject }, config, async (ctx, resolved) => {
+          if (next.retired || this.closed) return;
+          const api = this.api(next, ctx, resolved, id);
+          const cleanup = await plugin(api);
+          if (typeof cleanup !== 'function') return;
+          if (next.retired || ctx.fiber.uid === null) await cleanup();
+          else api.onDispose(cleanup);
+        }, next.scopes);
       }
       if (this.closed) throw new Error('closed');
       this.publish(name, next);
@@ -240,7 +268,7 @@ export class ProfileManager {
 
   private api(gen: Generation, ctx: Context, config: PluginAPI['config'], id: string): PluginAPI {
     const trusted = this.trusted.has(id);
-    const cleanups: Cleanup[] = [];
+    const cleanups = new Set<Cleanup>();
     const unregister = new Set<() => void>();
     const register = <T>(hooks: Set<Hook<T>>, fn: T, label?: string) => {
       check();
@@ -258,12 +286,12 @@ export class ProfileManager {
     ctx.effect(() => async () => {
       disposed = true;
       for (const remove of unregister) remove();
-      for (const fn of cleanups.reverse()) {
+      for (const fn of [...cleanups].reverse()) {
         try { await fn(); } catch { this.warn(); }
       }
     });
     return { ctx, config, guarded: this.guarded,
-      onDispose(fn) { check(); cleanups.push(fn); },
+      onDispose(fn) { check(); cleanups.add(() => fn()); },
       onEvent: fn => register(gen.hooks.events, fn),
       beforeRun: fn => register(gen.hooks.before, fn),
       afterRun: fn => register(gen.hooks.after, fn),
@@ -284,8 +312,8 @@ export class ProfileManager {
         }
         const undo = gen.tools.register(entry.name, entry);
         let live = true;
-        const remove = () => { if (live) { live = false; undo(); update(); } };
-        cleanups.push(remove);
+        const remove = () => { if (live) { live = false; cleanups.delete(remove); undo(); update(); } };
+        cleanups.add(remove);
         update();
         return remove;
       },

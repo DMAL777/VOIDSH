@@ -1,4 +1,4 @@
-import { SQLiteStore } from "../../apps/host/src/session-store.ts";
+import { SQLiteStore } from "../../apps/host/src/builtins/services/session-store.ts";
 // task-8 可运行回归（node --test）：合成写入、中断恢复、路径隔离与新增功能用例。
 // 全部离线：临时目录合成数据 + 直连 FileTools/VshRuntime 构造，不执行真实故障注入、
 // 不接触真实模型或密钥、不触真实用户数据。系统级隔离与真实写入仍未授权，不在本文件范围。
@@ -8,7 +8,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { createRequire } from "node:module";
-import { FileTools } from "../../apps/host/src/file-tools.ts";
+import { FileTools } from "../../apps/host/src/builtins/services/file-tools.ts";
 import { VshRuntime } from "../../apps/host/src/runtime.ts";
 import { checkSynthetic, syntheticWriteCases } from "./fixtures.ts";
 import type { ModelConnectionSpec } from "@voidsh/contracts";

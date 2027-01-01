@@ -13,7 +13,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import { ATTACHMENT_LIMITS, isTerminal } from "@voidsh/contracts";
+import { API_PATHS, ATTACHMENT_LIMITS, UPLOAD_LIMITS, isTerminal } from "@voidsh/contracts";
+import { UploadLimitError } from './builtins/services/uploads.ts';
 import type { AllowedImageMimeType, HttpResponses, RunAttachment, StartRunRequest, DecisionRequest, SequencedEvent as Sequenced } from "@voidsh/contracts";
 import type { VshRuntime } from "./runtime.ts";
 
@@ -23,11 +24,17 @@ export interface HostHttpConfig {
   webRoot: string;
 }
 
+function matchPath(template:string, pathname:string, capture='([^/]+)') {
+  return new RegExp('^'+template.replace(':id',capture).replace(':request',capture)+'$').exec(pathname);
+}
+
 const VIEWS = ["workspace", "sessions", "chat", "approval", "settings"];
 const STATIC: Record<string, string> = {
   "/": "index.html",
   "/ui-plugins.js": "ui-plugins.js",
   "/store.js": "store.js",
+  "/client.js": "client.js",
+  "/theme.js": "theme.js",
   ...Object.fromEntries(VIEWS.map(name =>
     [`/views/${name}/index.js`, `views/${name}/index.js`])),
   "/app.js": "app.js",
@@ -74,7 +81,7 @@ export class HostHttp {
       }
     }
 
-    if (url.pathname === "/api/bootstrap" && req.method === "GET") {
+    if (url.pathname === API_PATHS.bootstrap && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const pendingSessions = [...new Set(this.runtime.runs.list()
         .filter(run => !run.terminal && this.runtime.pendingAuthorizations(run.runId).length > 0)
@@ -84,8 +91,8 @@ export class HostHttp {
         defaultCwd: this.runtime.defaultCwd, workspaces: await this.workspaceList(),
         port: Number(url.port || this.config.port), initialSessionId: this.runtime.newSessionId() } satisfies HttpResponses["bootstrap"]);
     }
-    if (url.pathname === '/api/settings/providers' || url.pathname === '/api/settings/discover') {
-      const discover=url.pathname.endsWith('/discover');
+    if (url.pathname === API_PATHS.providers || url.pathname === API_PATHS.discover) {
+      const discover=url.pathname === API_PATHS.discover;
       const read=req.method==='GET' && !discover;
       if (!read && req.method!=='POST') return json(405,{error:'METHOD_NOT_ALLOWED'});
       if (!(read ? this.authorizedRead(req) : this.authorized(req))) return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
@@ -98,7 +105,7 @@ export class HostHttp {
         return json(500,{error:'MODEL_SETTINGS',detail:'读取或保存失败，请检查本机存储权限'});
       }
     }
-    if (url.pathname === "/api/workspaces/pick-dir" && req.method === "POST") {
+    if (url.pathname === API_PATHS.pickDir && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const body = await readJson(req);
       const defaultPath = typeof body.defaultPath === "string" ? body.defaultPath : undefined;
@@ -108,7 +115,7 @@ export class HostHttp {
       }
       return json(200, result satisfies HttpResponses["pickDir"]);
     }
-    if (url.pathname === "/api/workspaces" && req.method === "POST") {
+    if (url.pathname === API_PATHS.workspaces && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const { action, path, title, id } = await readJson(req);
       const registry = this.runtime.workspaceRegistry;
@@ -143,7 +150,25 @@ export class HostHttp {
         ...(duplicate ? { duplicate: true } : {}),
       } satisfies HttpResponses["workspaces"]);
     }
-    if (url.pathname === '/api/pi/command' && req.method === 'POST') {
+    const interaction = matchPath(API_PATHS.piRequests, url.pathname, '([a-zA-Z0-9_-]{1,128})') ??
+      matchPath(API_PATHS.piAnswer, url.pathname, '([a-zA-Z0-9_-]{1,128})');
+    if (interaction) {
+      const [,session,id] = interaction;
+      if (!id && req.method === 'GET') {
+        if (!this.authorizedRead(req)) return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
+        return json(200, {requests:this.runtime.piRequests(session!)} satisfies HttpResponses['piRequests']);
+      }
+      if (!id || req.method !== 'POST') return json(405,{error:'METHOD_NOT_ALLOWED'});
+      if (!this.authorized(req)) return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
+      const body = await readJson(req,true);
+      if (!body || !('value' in body)) return json(400,{error:'VSH_E_TOOL_FAILED'});
+      try {
+        return this.runtime.answerPiRequest(session!,id,body.value)
+          ? json(200,{ok:true} satisfies HttpResponses['piAnswer'])
+          : json(409,{error:'VSH_E_PI_REQUEST_EXPIRED'});
+      } catch { return json(400,{error:'VSH_E_TOOL_FAILED',detail:'回答无效'}); }
+    }
+    if (url.pathname === API_PATHS.piCommand && req.method === 'POST') {
       if (!this.authorized(req)) return json(401, { error: 'VSH_E_HOST_UNAUTHENTICATED' });
       const { session, name, args, connection } = await readJson(req);
       if (typeof session !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(session) || typeof name !== 'string' ||
@@ -151,18 +176,18 @@ export class HostHttp {
       try { return json(200, await this.runtime.piCommandResult(session, name, args, typeof connection === 'string' && connection ? connection : undefined)); }
       catch { return json(400, { error: 'VSH_E_TOOL_FAILED' }); }
     }
-    if (url.pathname === "/api/profiles/switch" && req.method === "POST") {
+    if (url.pathname === API_PATHS.profiles && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const { name } = await readJson(req);
       if (typeof name !== "string") return json(400, { error: "VSH_E_PROFILE_INVALID" });
       try { return json(200, await this.runtime.switchProfile(name)); }
       catch { return json(400, { error: "VSH_E_PROFILE_INVALID" }); }
     }
-    if (url.pathname === "/api/resources/reload" && req.method === "POST") {
+    if (url.pathname === API_PATHS.reload && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       return json(200, this.runtime.reloadResources());
     }
-    if (url.pathname === "/api/sessions" && req.method === "POST") {
+    if (url.pathname === API_PATHS.sessions && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const body = await readJson(req, true);
       if (!body) return json(400, { error: "VSH_E_WORKSPACE_INVALID" });
@@ -176,34 +201,58 @@ export class HostHttp {
         return json(400, { error: "VSH_E_WORKSPACE_INVALID" });
       }
     }
-    const snapshot = /^\/api\/sessions\/([^/]+)\/snapshot$/.exec(url.pathname);
+    const snapshot = matchPath(API_PATHS.snapshot, url.pathname);
     if (snapshot && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const state = await this.runtime.sessionSnapshot(decodeURIComponent(snapshot[1]!));
       return state ? json(200, state) : json(404, { error: "VSH_E_SESSION_NOT_FOUND" });
     }
-    if (url.pathname === "/api/session" && req.method === "GET") {
+    if (url.pathname === API_PATHS.legacySession && req.method === "GET") {
       // 会话初始化只由首页完成：这条只读接口不创建、不轮换令牌，未授权一律拒（M0-D1）。
       // 非 GET 不匹配这条，落到末尾按未知路由处理：既不续期也拿不到清单（D1 退修一）。
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       return this.session(req, res, url, json);
     }
-    if (url.pathname === "/api/connections") {
+    if (url.pathname === API_PATHS.connections) {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       return json(200, { connections: this.runtime.connections() });
     }
-    if (url.pathname === "/api/egress") {
+    if (url.pathname === API_PATHS.egress) {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       return json(200, { egress: this.runtime.egress() });
     }
-    if (url.pathname === '/api/attachments' && req.method === 'POST') {
+    if (url.pathname === API_PATHS.attachments && req.method === 'POST') {
       if (!this.authorized(req)) return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
       const name=url.searchParams.get('name')?.trim(), session=url.searchParams.get('session');
-      if (!name || /[\x00-\x1f\x7f\/]/.test(name) || !session) return json(400,{error:'VSH_E_TOOL_FAILED',detail:'文件名或会话无效'});
-      try { return json(201,await this.runtime.uploads.save(req,name,session)); }
-      catch { return json(500,{error:'VSH_E_TOOL_FAILED',detail:'附件上传失败，请检查磁盘空间'}); }
+      if (!name || sanitizeAttachmentName(name)!==name || !session || session.length>1024) return json(400,{error:'VSH_E_TOOL_FAILED',detail:'文件名或会话无效'});
+      try {
+        if (Number(req.headers['content-length'])>UPLOAD_LIMITS.maxBytes) throw new UploadLimitError('单个附件最多 64 MiB');
+        return json(201,await this.runtime.uploads.save(req.iterator({destroyOnReturn:false}),name,session));
+      } catch(error) {
+        req.resume();
+        if (error instanceof UploadLimitError) return json(error.status,{error:'VSH_E_TOOL_FAILED',detail:error.message});
+        return json(500,{error:'VSH_E_TOOL_FAILED',detail:'附件上传失败，请检查磁盘空间'});
+      }
     }
-    const image=/^\/api\/attachments\/([a-f0-9-]+)$/.exec(url.pathname);
+    const image = matchPath(API_PATHS.attachment, url.pathname, '([a-f0-9-]+)');
+    if (image && req.method==='DELETE') {
+      if (!this.authorized(req)) return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
+      const session=url.searchParams.get('session'), id=image[1]!;
+      if (!session) return json(400,{error:'VSH_E_TOOL_FAILED',detail:'缺少会话'});
+      const release=this.runtime.uploads.acquire(session,id);
+      if (!release) return json(409,{error:'VSH_E_SESSION_BUSY'});
+      try {
+        try { await this.runtime.uploads.lookup(id,session); }
+        catch { return json(404,{error:'VSH_E_TOOL_FAILED',detail:'附件不存在或不属于此会话'}); }
+        const refs=this.runtime.sessions.referencedUploads?.();
+        if (!refs) return json(409,{error:'VSH_E_TOOL_FAILED',detail:'无法确认附件引用'});
+        await this.runtime.uploads.remove(id,session,refs);
+        return json(200,{ok:true});
+      } catch(error) {
+        if (error instanceof UploadLimitError) return json(error.status,{error:'VSH_E_TOOL_FAILED',detail:error.message});
+        return json(500,{error:'VSH_E_TOOL_FAILED',detail:'附件回收失败'});
+      } finally { release(); }
+    }
     if (image && req.method==='GET') {
       if (!this.authorizedRead(req)) return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
       try {
@@ -215,7 +264,7 @@ export class HostHttp {
         return;
       } catch { return json(404,{error:'VSH_E_TOOL_FAILED'}); }
     }
-    if (url.pathname === "/api/runs" && req.method === "POST") {
+    if (url.pathname === API_PATHS.runs && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const body = await readJson(req, true, RUN_BODY_MAX_CHARS) as Partial<StartRunRequest> | null;
       if (!body) return json(413, { error: "VSH_E_TOOL_FAILED", detail: "请求体无效或超过大小上限（16 MiB）" });
@@ -225,38 +274,55 @@ export class HostHttp {
       const owner=typeof body.session==='string'?body.session:'default';
       const refs:RunAttachment[]=[];
       const raw=body.attachments;
+      if (Array.isArray(raw) && raw.length>ATTACHMENT_LIMITS.maxCount) return json(400,{error:'VSH_E_TOOL_FAILED',detail:`单条消息最多附加 ${ATTACHMENT_LIMITS.maxCount} 个附件`});
       const inline=Array.isArray(raw)?raw.filter(a=>a?.kind!=='upload'):raw;
       const parsedAttachments = validateAttachments(inline);
       if ("error" in parsedAttachments) {
         return json(400, { error: "VSH_E_TOOL_FAILED", detail: parsedAttachments.error });
       }
       const seen=new Set<string>();
-      for (const a of raw??[]) {
-        if (a.kind==='upload') {
-          if (typeof a.id!=='string' || seen.has(a.id)) return json(400,{error:'VSH_E_TOOL_FAILED',detail:'附件编号无效或重复'});
-          seen.add(a.id);
-          try { refs.push(await this.runtime.uploads.lookup(a.id,owner)); }
-          catch { return json(400,{error:'VSH_E_TOOL_FAILED',detail:'附件不存在或不属于此会话，请重新添加'}); }
-        } else refs.push(parsedAttachments.items.shift()!);
-      }
-      const attachments=refs;
-      if (!prompt.trim() && !attachments.length) return json(400, { error: "VSH_E_TOOL_FAILED", detail: "缺少 prompt 或附件" });
-      const session = typeof body.session === "string" ? body.session : "default";
-      const connection = typeof body.connection === "string" ? body.connection : undefined;
+      const releases:Array<()=>void>=[];
+      let imageBytes=0;
       try {
-        return json(202, { runId: await this.runtime.startRun(prompt, session, connection, attachments.length ? attachments : undefined) });
+        for (const a of raw??[]) {
+          if (a.kind==='upload') {
+            if (typeof a.id!=='string' || seen.has(a.id)) return json(400,{error:'VSH_E_TOOL_FAILED',detail:'附件编号无效或重复'});
+            seen.add(a.id);
+            const release=this.runtime.uploads.acquire(owner,a.id);
+            if (!release) return json(409,{error:'VSH_E_SESSION_BUSY'});
+            releases.push(release);
+            try {
+              const item=await this.runtime.uploads.lookup(a.id,owner);
+              if (item.bytes>UPLOAD_LIMITS.maxBytes) throw new UploadLimitError('单个附件最多 64 MiB');
+              if (item.mimeType.startsWith('image/')) imageBytes+=item.bytes;
+              refs.push(item);
+            } catch(error) {
+              if (error instanceof UploadLimitError) return json(error.status,{error:'VSH_E_TOOL_FAILED',detail:error.message});
+              return json(400,{error:'VSH_E_TOOL_FAILED',detail:'附件不存在或不属于此会话，请重新添加'});
+            }
+          } else {
+            const item=parsedAttachments.items.shift()!;
+            if (item.kind==='image') imageBytes+=Buffer.byteLength(item.data,'base64');
+            refs.push(item);
+          }
+        }
+        if (imageBytes>UPLOAD_LIMITS.maxImageBytes) return json(413,{error:'VSH_E_TOOL_FAILED',detail:'单条消息图片合计最多 32 MiB'});
+        if (!prompt.trim() && !refs.length) return json(400, { error: "VSH_E_TOOL_FAILED", detail: "缺少 prompt 或附件" });
+        const connection = typeof body.connection === "string" ? body.connection : undefined;
+        return json(202, { runId: await this.runtime.startRun(prompt, owner, connection, refs.length ? refs : undefined) });
       } catch (error) {
         // 未注册的连接：不猜测、不回落默认，直接拒（规划 §2 连接白名单）。
         const code = error instanceof Error && "code" in error ? String((error as { code: string }).code) : "VSH_E_GATEWAY_TARGET_NOT_ALLOWED";
+        if (code === 'VSH_E_SESSION_BUSY') return json(409, { error: code, detail: '此会话已有任务正在执行，请等待结束或在当前任务中追加消息。' });
         return json(400, { error: code });
-      }
+      } finally { for (const release of releases) release(); }
     }
     // S03（task-30）：会话清单与单会话消息；只读、沿用既有 token 校验。
-    if (url.pathname === "/api/sessions" && req.method === "GET") {
+    if (url.pathname === API_PATHS.sessions && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       return json(200, await this.sessionListPayload());
     }
-    const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
+    const sessionMatch = matchPath(API_PATHS.session, url.pathname);
     if (sessionMatch && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const sessionId = decodeURIComponent(sessionMatch[1]!);
@@ -284,24 +350,40 @@ export class HostHttp {
           return json(400, { error: "VSH_E_WORKSPACE_INVALID", detail: "会话或目标工作区不存在" });
         }
       } else if (action === "delete") {
-        const existing = await this.runtime.sessions.getSession(sessionId);
-        if (!existing) return json(404, { error: "VSH_E_SESSION_NOT_FOUND" });
-        if (this.runtime.runs.list().some(run => run.sessionId === sessionId && !run.terminal)) {
-          return json(409, { error: "VSH_E_SESSION_BUSY", detail: "会话有进行中的任务，请先停止后再删除" });
-        }
-        await this.runtime.sessions.deleteSession(sessionId);
+        const release=this.runtime.uploads.acquire(sessionId);
+        if (!release) return json(409,{error:'VSH_E_SESSION_BUSY',detail:'附件处理中，请稍后再删除'});
+        try {
+          const deleted=await this.runtime.withIdleSession(sessionId,async()=>{
+            if (!await this.runtime.sessions.getSession(sessionId)) return false;
+            if (this.runtime.piRequests(sessionId).length) throw Object.assign(new Error('等待插件回答'),{code:'VSH_E_SESSION_BUSY'});
+            await this.runtime.sessions.deleteSession(sessionId);
+            this.runtime.forgetPiSession(sessionId);
+            // 删除已提交。引用查询失败或目录不可用时保留原件，不能误报会话删除失败。
+            try {
+              const refs=this.runtime.sessions.referencedUploads?.();
+              if (refs) await this.runtime.uploads.collect(sessionId,refs);
+            } catch { /* 保守保留 */ }
+            return true;
+          });
+          if (!deleted) return json(404,{error:'VSH_E_SESSION_NOT_FOUND'});
+        } catch(error) {
+          if (error instanceof Error && 'code' in error && error.code==='VSH_E_SESSION_BUSY') {
+            return json(409,{error:'VSH_E_SESSION_BUSY',detail:'会话有进行中的任务，请先停止后再删除'});
+          }
+          throw error;
+        } finally { release(); }
       } else {
         return json(400, { error: "VSH_E_SESSION_INVALID", detail: "未知操作" });
       }
       return json(200, { ok: true, ...(await this.sessionListPayload()) } satisfies HttpResponses["manageSession"]);
     }
-    const runMatch = /^\/api\/runs\/([^/]+)$/.exec(url.pathname);
+    const runMatch = matchPath(API_PATHS.run, url.pathname);
     if (runMatch && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const runId = decodeURIComponent(runMatch[1]!);
       return json(200, { runId, queue: this.runtime.readQueue(runId), status: this.runtime.status(runId) ?? null, events: this.runtime.since(runId, 0), pending: this.runtime.pendingAuthorizations(runId), reply: await this.runtime.runReply(runId) ?? null });
     }
-    const queueMatch = /^\/api\/runs\/([^/]+)\/queue$/.exec(url.pathname);
+    const queueMatch = matchPath(API_PATHS.queue, url.pathname);
     if (queueMatch && (req.method === 'GET' || req.method === 'POST')) {
       if (!(req.method === 'GET' ? this.authorizedRead(req) : this.authorized(req))) return json(401, {error:'VSH_E_HOST_UNAUTHENTICATED'});
       const runId = decodeURIComponent(queueMatch[1]!);
@@ -312,25 +394,27 @@ export class HostHttp {
       }
       return json(200,{queue:this.runtime.readQueue(runId)});
     }
-    const cancelMatch = /^\/api\/runs\/([^/]+)\/cancel$/.exec(url.pathname);
+    const cancelMatch = matchPath(API_PATHS.cancel, url.pathname);
     if (cancelMatch && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
-      return json(200, { cancelled: this.runtime.cancel(decodeURIComponent(cancelMatch[1]!)) });
+      const id = decodeURIComponent(cancelMatch[1]!);
+      const cancelled = this.runtime.cancel(id);
+      return json(200, { cancelled, ...(cancelled ? { cleanup: await this.runtime.cancelCleanup(id) } : {}) } satisfies HttpResponses['cancel']);
     }
-    const authPreviewMatch = /^\/api\/authorizations\/([^/]+)\/preview$/.exec(url.pathname);
+    const authPreviewMatch = matchPath(API_PATHS.preview, url.pathname);
     if (authPreviewMatch && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       // 预览只随本响应返回（json 助手恒带 no-store）；pending 之外恒为 null；绝不写日志/快照，不改决定语义。
       return json(200, { preview: this.runtime.authorizationPreview(decodeURIComponent(authPreviewMatch[1]!)) });
     }
-    const authMatch = /^\/api\/authorizations\/([^/]+)$/.exec(url.pathname);
+    const authMatch = matchPath(API_PATHS.approval, url.pathname);
     if (authMatch && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const body: Partial<DecisionRequest> = await readJson(req);
       const decision = body.decision === "approved" ? "approved" : "denied";
       return json(200, { decided: this.runtime.decide(decodeURIComponent(authMatch[1]!), decision) });
     }
-    const eventsMatch = /^\/api\/runs\/([^/]+)\/events$/.exec(url.pathname);
+    const eventsMatch = matchPath(API_PATHS.events, url.pathname);
     if (eventsMatch && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const cursor = readCursor(req, url);
@@ -608,7 +692,8 @@ function parseCookies(header: string): Map<string, string> {
 const DEFAULT_BODY_MAX_CHARS = 256 * 1024;
 const RUN_BODY_MAX_CHARS = 16 * 1024 * 1024;
 const ALLOWED_IMAGE_MIMES = new Set<AllowedImageMimeType>(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// 长度另行检查。重复四字符捕获组在 MiB 级输入上会耗尽 V8 正则栈。
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function sanitizeAttachmentName(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -632,10 +717,10 @@ function validateAttachments(raw: unknown): { items: RunAttachment[] } | { error
       if (typeof item.mimeType !== "string" || !ALLOWED_IMAGE_MIMES.has(item.mimeType as AllowedImageMimeType)) {
         return { error: `不支持的图片格式（仅支持 PNG、JPEG、WebP、GIF）：${name}` };
       }
-      if (typeof item.data !== "string" || !item.data.length || !BASE64_PATTERN.test(item.data)) {
+      if (typeof item.data !== "string" || !item.data.length || item.data.length % 4 !== 0 || !BASE64_PATTERN.test(item.data)) {
         return { error: `图片数据无效：${name}` };
       }
-      const bytes = Buffer.from(item.data, "base64").byteLength;
+      const bytes = Buffer.byteLength(item.data, "base64");
       if (!bytes || bytes > ATTACHMENT_LIMITS.maxImageBytes) {
         return { error: `图片超出大小上限（单张最大 5 MiB）：${name}` };
       }

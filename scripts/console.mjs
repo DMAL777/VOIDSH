@@ -6,18 +6,33 @@ import {resolve,join} from 'node:path';
 import {mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:net';
-const root=resolve(import.meta.dirname,'..'), home=process.env.USERPROFILE;
-let base='http://127.0.0.1:8787/';
-process.chdir(root);
-if(process.argv[2]==='serve'){
+const root=resolve(import.meta.dirname,'..');
+
+export function consoleEnv(source, test=false){
+  const env={...source};
+  if(test)for(const key of Object.keys(env))if(/^VSH_/i.test(key))delete env[key];
+  return env;
+}
+
+if(import.meta.main ?? (process.argv[1] && resolve(process.argv[1])===import.meta.filename)){
+  process.chdir(root);
+  if(process.argv[2]==='serve')await serve();
+  else await menu(process.argv[2]==='test');
+}
+
+async function serve(){
   process.on('disconnect',()=>process.listenerCount('SIGTERM')?process.emit('SIGTERM'):process.exit(0));
   process.on('message',msg=>{if(msg==='stop')process.emit('SIGTERM')});
   process.argv=[process.execPath,root+'/scripts/build-core.mjs','--host'];
   await import('./build-core.mjs');
   process.send('ready');
-}else{
-  let child;
-  const test=process.argv[2]==='test';
+}
+
+async function menu(test){
+  const inherited=consoleEnv(process.env,test);
+  let port=Number(test?0:process.env.VSH_PORT??8787);
+  if(!Number.isInteger(port)||port<0||port>65535)throw Error('VSH_PORT 端口无效');
+  let base=`http://127.0.0.1:${port}/`, child;
   const ui=createInterface({input:process.stdin,output:process.stdout});
   const ask=()=>new Promise(resolve=>ui.question('请选择 > ',resolve));
   const open=()=>spawn('explorer.exe',[base],{stdio:'ignore'}).unref();
@@ -38,13 +53,12 @@ if(process.argv[2]==='serve'){
   }
   async function start({forceRebuild=false}={}){
     if(child){console.log('宿主已启动。');return;}
-    const probe=createServer();probe.listen(test&&!testRoot?0:Number(new URL(base).port),'127.0.0.1');await once(probe,'listening');
-    const port=probe.address().port; base=`http://127.0.0.1:${port}/`;
+    const probe=createServer();probe.listen(port,'127.0.0.1');await once(probe,'listening');
+    port=probe.address().port; base=`http://127.0.0.1:${port}/`;
     await new Promise(r=>probe.close(r));
-    const env={...process.env};for(const k in env)if(k.startsWith('VSH_'))delete env[k];
-    env.VSH_PORT=String(port);
+    const env={...inherited,VSH_PORT:String(port)};
     if(forceRebuild)env.VSH_FORCE_REBUILD='1';
-    env.VSH_WORKSPACE_ROOT=test?(testRoot??=mkdtempSync(join(tmpdir(),'voidsh-console-'))):join(home,'.voidsh','m0-workspace');
+    if(test)env.VSH_WORKSPACE_ROOT=testRoot??=mkdtempSync(join(tmpdir(),'voidsh-console-'));
     console.log('启动中…');
     const p=child=spawn(process.execPath,[fileURLToPath(import.meta.url),'serve'],{env,stdio:['ignore','inherit','inherit','ipc']});
     p.once('exit',()=>{child=undefined;console.log('宿主已停止。')});

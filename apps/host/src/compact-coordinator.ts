@@ -77,11 +77,11 @@ export class CompactCoordinator {
     } finally { this.locks.delete(session); }
   }
 
-  async manual(session: string, connection: string, options: CompactOptions, pi?: PiRun, undo = false) {
+  async manual(session: string, connection: string, options: CompactOptions, pi?: PiRun, undo = false, owner?: string) {
     const controller = new AbortController();
     const { sessions, busy } = this.ports;
     try {
-      if (this.disposed || this.has(session) || busy(session)) throw Error('会话忙');
+      if (this.disposed || this.has(session) || busy(session, owner)) throw Error('会话忙');
       if (!sessions.saveCompact || !sessions.latestCompact) throw Error('存储不支持压缩');
       this.locks.set(session, controller);
       if (undo) {

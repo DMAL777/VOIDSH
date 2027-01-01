@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
-import { SQLiteStore } from "../apps/host/src/session-store.ts";
+import { SQLiteStore } from "../apps/host/src/builtins/services/session-store.ts";
 import { VshRuntime } from "../apps/host/src/runtime.ts";
 import { HostHttp } from "../apps/host/src/http.ts";
 import { createMockServer } from "../tools/mock-model-server.mjs";

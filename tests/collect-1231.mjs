@@ -1,5 +1,5 @@
 // 使用独立临时项目；仅采集，不作为验收脚本。
-import fs from 'node:fs/promises';import {syncBuiltinESMExports} from 'node:module';import {tmpdir} from 'node:os';import {join,dirname} from 'node:path';import {FileTools} from '../apps/host/src/file-tools.ts';
+import fs from 'node:fs/promises';import {syncBuiltinESMExports} from 'node:module';import {tmpdir} from 'node:os';import {join,dirname} from 'node:path';import {FileTools} from '../apps/host/src/builtins/services/file-tools.ts';
 const base=await fs.mkdtemp(join(tmpdir(),'void-discovery-')),root=join(base,'app');await fs.mkdir(root);
 const orig=fs.link;
 const tools=new FileTools({roots:[root],backupDir:join(base,'backup'),requireApprovalSnapshots:true},()=>{});

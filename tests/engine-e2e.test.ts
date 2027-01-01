@@ -534,7 +534,9 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
   // 段落边界用「下一节的标题注释」定位：仓库是 CRLF，跨行片段字面量会因行尾而匹配不上。
   const cancelBody = body("cancel(runId: RunId): boolean {", "dispose(): void {");
   const disposeBody = body("dispose(): void {", "private changeStatus(");
-  const finallyBody = body(".finally(() => {", "    });");
+  const finallyBody = body(".finally(async () => {", "    });");
+  const drained = finallyBody.indexOf('await Promise.allSettled(cleanup.tools)');
+  assert.ok(drained >= 0 && drained < finallyBody.indexOf('dispatcher.releaseRun(runId)'), '工具收尾后才能释放运行状态');
 
   // 取消：去重集合留到 finally，但批准必须作废、在途等待必须收干净、重入必须挡住。
   assert.ok(!cancelBody.includes(".releaseRun("), "取消不得提前释放事件去重集合");

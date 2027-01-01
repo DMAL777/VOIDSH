@@ -41,6 +41,31 @@ function environment(executable: string, credentials: readonly string[]) {
   return env;
 }
 
+// MSYS fork 后的进程可能已经更换 Windows 父 PID，taskkill /T 看不到它。
+// 只从解释器安装目录调用 ps，按根 WINPID 对应的 MSYS 父子链补齐，绝不按进程名杀。
+function msysChildren(executable: string, env: NodeJS.ProcessEnv, pid: number, callback: (children: string[]) => void) {
+  const bin = path.dirname(executable);
+  const ps = path.basename(path.dirname(bin)).toLowerCase() === 'usr'
+    ? path.join(bin, 'ps.exe') : path.resolve(bin, '../usr/bin/ps.exe');
+  const probe = spawn(ps, ['-e'], { env, windowsHide: true, timeout: 400, stdio: ['ignore','pipe','ignore'] });
+  let output = '';
+  probe.stdout.setEncoding('utf8').on('data', chunk => {
+    if (output.length < 1024 * 1024) output += chunk;
+  });
+  probe.once('error', () => { /* 未安装 MSYS 时 close 回退到系统进程树 */ });
+  probe.once('close', code => {
+    if (code !== 0) return callback([]);
+    const rows = output.split('\n').map(line => line.trim().split(/\s+/))
+      .filter(row => row.length >= 4 && row.slice(0,4).every(value => /^\d+$/.test(value)));
+    const root = rows.find(row => Number(row[3]) === pid);
+    if (!root) return callback([]);
+    const tree = new Set([root[0]!]);
+    for (const parent of tree) for (const row of rows) if (row[1] === parent) tree.add(row[0]!);
+    callback([...new Set(rows.filter(row => tree.has(row[0]!) && Number(row[3]) > 0 && Number(row[3]) !== pid)
+      .map(row => row[3]!))]);
+  });
+}
+
 function validate(args: Record<string, unknown>) {
   if (Object.keys(args).some(k => k !== 'command' && k !== 'timeout_ms')) return '仅支持 command 和 timeout_ms';
   if (typeof args.command !== 'string' || !args.command.trim() || args.command.length > 12000 || args.command.includes('\0')) return 'command 必须为非空 Bash 命令，最多 12000 字符';
@@ -55,7 +80,10 @@ export function bashTool(executable: string, cwd: string, credentials: readonly 
     if (signal.aborted) return { ok: false, content: '已取消', errorCode: 'VSH_E_ENGINE_CANCELLED' };
     const ms = Number(args.timeout_ms ?? defaultMs);
     return new Promise(resolve => {
-      const child = spawn(executable, ['--noprofile', '--norc', '-c', String(args.command)], {
+      // Windows 的 taskkill /T 需要存活的根 PID。让非交互 shell 等待后台作业，
+      // 避免 `cmd &` 提早退出，只留下占用输出管道的孤儿进程。
+      const command = windows ? `trap 'wait' EXIT\n${args.command}` : String(args.command);
+      const child = spawn(executable, ['--noprofile', '--norc', '-c', command], {
         cwd, env: environment(executable, credentials), windowsHide: true, detached: !windows,
         shell: false, stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -63,8 +91,11 @@ export function bashTool(executable: string, cwd: string, credentials: readonly 
       child.stdout.on('data', out.write);
       child.stderr.on('data', err.write);
       let stopped = '', done = false, fallback: NodeJS.Timeout | undefined;
+      let cleanupConfirmed = false, waitingForTree = false;
+      let closed: { code: number | null; reason: string } | undefined;
       function finish(code: number | null, reason: string) {
         if (done) return;
+        if (waitingForTree) { closed = { code, reason }; return; }
         done = true;
         signal.removeEventListener('abort', abort);
         clearTimeout(timer);
@@ -72,7 +103,7 @@ export function bashTool(executable: string, cwd: string, credentials: readonly 
         const summary = stopped || reason || `退出码 ${code}`;
         const ok = !stopped && code === 0;
         const stdout = out.finish(), stderr = err.finish();
-        resolve({ ok, summary, details: { stdout, stderr, code: code ?? -1, killed: !!stopped }, content: `${summary}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+        resolve({ ok, summary, details: { stdout, stderr, code: code ?? -1, killed: !!stopped, ...(stopped ? { cleanupConfirmed } : {}) }, content: `${summary}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
           ...(!ok ? { errorCode: stopped === '已取消' ? 'VSH_E_ENGINE_CANCELLED' as const : 'VSH_E_TOOL_FAILED' as const } : {}) });
       }
       function stop(reason: string) {
@@ -80,15 +111,28 @@ export function bashTool(executable: string, cwd: string, credentials: readonly 
         stopped = reason;
         const pid = child.pid;
         if (pid && !windows) {
-          try { process.kill(-pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+          try { process.kill(-pid, 'SIGKILL'); cleanupConfirmed = true; } catch { child.kill('SIGKILL'); }
         } else if (pid && child.exitCode === null && child.signalCode === null) {
-          const killer = spawn(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'],
-            { windowsHide: true, stdio: 'ignore', timeout: 2000 });
-          killer.on('error', () => child.kill());
-          killer.on('close', code => { if (code !== 0 && !done) child.kill(); });
+          waitingForTree = true;
+          const treeExit = (ok: boolean) => {
+            if (done || !waitingForTree) return;
+            waitingForTree = false;
+            cleanupConfirmed = ok;
+            if (closed) finish(closed.code, closed.reason);
+            else if (!ok) child.kill();
+          };
+          msysChildren(executable, environment(executable, credentials), pid, children => {
+            if (done || child.exitCode !== null || child.signalCode !== null) return treeExit(false);
+            const ids = [String(pid), ...children].flatMap(id => ['/PID', id]);
+            const killer = spawn(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
+              [...ids, '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 2000 });
+            killer.once('error', () => treeExit(false));
+            killer.once('close', code => treeExit(code === 0));
+          });
         }
         // 即使脱离进程树的子进程仍持有管道，也不无限等待。
         fallback = setTimeout(() => {
+          waitingForTree = cleanupConfirmed = false;
           child.kill('SIGKILL');
           child.stdout.destroy(); child.stderr.destroy();
           finish(null, reason);

@@ -1,10 +1,7 @@
 (() => {
-/**
- * VoidSH 最薄浏览器界面（M0：输入、流式输出、停止）。
- * 零外部资源：不加载远程脚本、字体、分析（规划 §2 职责表对 apps/web 的硬约束）。
- * 会话令牌来自同源 bootstrap，写请求带 X-VSH-Token 头做双提交校验。
- */
+// 页面只负责协调视图和状态，通信由同源客户端处理。
 let token = "";
+const {api, raw, events, describeError, routes} = createHostClient(() => token);
 
 const store = createStore();
 const { state, notify, status } = store;
@@ -62,25 +59,7 @@ function resetSessionPanels() {
   closeDrawers();
 }
 
-// 深浅色：auto（跟随系统）→ light → dark 循环；选择持久化，缺存储时只影响本次会话。
-const THEME_KEY = "vsh.theme";
-const themeModes = ["auto", "light", "dark"];
-let themeMode = "auto";
-try { themeMode = themeModes.includes(localStorage.getItem(THEME_KEY)) ? localStorage.getItem(THEME_KEY) : "auto"; } catch { /* 无存储 */ }
-function applyTheme() {
-  const root = document.documentElement;
-  if (!root) return;
-  if (themeMode === "auto") root.removeAttribute("data-theme");
-  else root.setAttribute("data-theme", themeMode);
-  if (themeToggleBtn) themeToggleBtn.title = `深浅色：${themeMode === "auto" ? "跟随系统" : themeMode === "light" ? "浅色" : "深色"}（点击切换）`;
-}
-applyTheme();
-themeToggleBtn?.addEventListener("click", () => {
-  themeMode = themeModes[(themeModes.indexOf(themeMode) + 1) % themeModes.length];
-  try { localStorage.setItem(THEME_KEY, themeMode); } catch { /* 无存储 */ }
-  applyTheme();
-});
-
+installTheme(themeToggleBtn);
 const profileSelect = document.getElementById("profileSelect");
 let currentProfile;
 let availableTools = [];
@@ -100,7 +79,7 @@ function showProfile(snapshot) {
 profileSelect?.addEventListener("change", async () => {
   profileSelect.disabled = true;
   try {
-    const result = await api("/api/profiles/switch", { method: "POST", body: JSON.stringify({ name: profileSelect.value }) });
+    const result = await api(routes.profiles, { method: "POST", body: JSON.stringify({ name: profileSelect.value }) });
     showProfile(result);
     status(`新任务可用工具：${result.tools.length} 个，在途任务不变`);
   } catch {
@@ -112,7 +91,7 @@ profileSelect?.addEventListener("change", async () => {
 // 受控资源重载：右面板一键让宿主重读模型资源，结果如实回报。
 async function reloadResources() {
   try {
-    const data = await api("/api/resources/reload", { method: "POST", body: "{}" });
+    const data = await api(routes.reload, { method: "POST", body: "{}" });
     showProfile(data);
     if (Array.isArray(data.connections)) updateConnections(data);
     status("模型资源已重载");
@@ -129,6 +108,15 @@ let source = null;
 let stopIntent = false;
 // canceling：取消请求在途，连按停止不重发。
 let canceling = false;
+let stopReceipt = null;
+function showStopReceipt(receipt) {
+  if (!receipt?.label || receipt.version !== conversationVersion || state.status !== receipt.label) return;
+  const cleanup = receipt.cleanup;
+  if (!cleanup) return;
+  const result = cleanup.confirmed ? '资源清理已确认' : '资源清理未确认，请检查仍在运行的任务';
+  const changes = cleanup.fileChanges > 0 ? `已发生 ${cleanup.fileChanges} 次文件改动，未回滚` : '已发生的改动不会自动回滚';
+  status(`${receipt.label} · ${result} · ${changes}${cleanup.bash ? '，Bash 改动需另行核实' : ''}`);
+}
 // storeFailure：恢复记录写不进去要在连接行说明，不能静默丢掉。
 let storeFailure = false;
 // P075：提交失败草稿守护——submitDraft 只保存本次提交的原始未 trim 草稿（仅内存，不落盘）；
@@ -147,96 +135,7 @@ const SESSION_KEY = "vsh.session";
 const STORE_KEY = "vsh.run";
 const EOL = String.fromCharCode(10);
 
-async function api(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: { "content-type": "application/json", "x-vsh-token": token, ...(options.headers ?? {}) },
-    credentials: "same-origin",
-  });
-  // 204 表示「没有内容」（例如事件流游标已读到终态），既不是失败也不是空 JSON。
-  if (response.status === 204) return null;
-  const text = await response.text();
-  let body = null;
-  if (text) {
-    try {
-      body = JSON.parse(text);
-    } catch {
-      body = null;
-    }
-  }
-  if (!response.ok) {
-    // 宿主把失败写成 { error: 错误码, detail?: 说明 }（apps/host/src/http.ts）。
-    // 统一在此抛错，调用方必须显式反馈：401/403/404 不得当成成功渲染。
-    const error = new Error(body?.detail ?? `HTTP ${response.status}`);
-    error.status = response.status;
-    error.code = body?.error;
-    throw error;
-  }
-  return body;
-}
-
-/** 把宿主错误码翻成中文提示；未知码保留原码，便于用户回报。 */
-function describeError(error) {
-  const labels = {
-    VSH_E_MODEL_REQUIRED: '请先在设置中启用聊天模型',
-    VSH_E_HOST_UNAUTHENTICATED: "本地会话已失效，刷新页面重新取得令牌",
-    VSH_E_HOST_ORIGIN_REJECTED: "请求来源被宿主拒绝",
-    VSH_E_WORKSPACE_INVALID: "工作区目录无效或不可用，请核对目录并刷新",
-    VSH_E_PICK_DIR_BUSY: "目录选择对话框已打开，请先完成选择",
-    VSH_E_REVEAL_FAILED: "无法打开系统文件管理器",
-    VSH_E_SESSION_BUSY: "会话有进行中的任务，请先停止后再删除",
-    VSH_E_SESSION_INVALID: "会话操作参数无效",
-    VSH_E_SESSION_NOT_FOUND: "该会话已不存在",
-    VSH_E_RUN_NOT_FOUND: "这个任务已经不在宿主里了",
-  };
-  const label = labels[error?.code];
-  if (label) return label;
-  return error?.code ? `${error.code}：${error.message}` : (error?.message ?? "网络不可用");
-}
-
-// 请求随页面存活，视图替换不会重取预览或重发决定。
-function approvalCommands({ api, store, describeError, reveal }) {
-  const { state, notify, status } = store;
-  const current = row => state.approvals.get(row.id) === row && !row.settled;
-  const preview = text => typeof text === 'string' && text !== ''
-    ? `内容预览：\n${text}` : '内容预览：不可用（已决定或已过期）';
-  async function request(request, text) {
-    const row = store.requestApproval(request, text === undefined ? '内容预览：加载中…' : preview(text));
-    if (!row) return;
-    reveal();
-    if (text !== undefined) return;
-    try {
-      const reply = await api(`/api/authorizations/${encodeURIComponent(request.id)}/preview`);
-      if (!current(row)) return;
-      row.preview = preview(reply?.preview);
-    } catch {
-      if (!current(row)) return;
-      row.preview = '内容预览：不可用（获取失败）';
-    }
-    store.setToolPreview(request, row.preview);
-    notify('approval');
-  }
-  async function decide(id, decision) {
-    const row = state.approvals.get(id);
-    if (!row || row.disabled || !['approved', 'denied'].includes(decision)) return;
-    row.disabled = true;
-    notify('approval');
-    try {
-      const reply = await api(`/api/authorizations/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ decision }) });
-      if (!current(row)) return;
-      // 受理并非定案，仅宿主事件可以写入最终决定。
-      if (reply?.decided === true) return status('决定已提交，等待宿主确认');
-      status('决定未受理：请求可能已被决定或已过期，以事件流为准（可重试）');
-    } catch (error) {
-      if (!current(row)) return;
-      status(`决定提交失败：${describeError(error)}（可重试）`);
-    }
-    row.disabled = false;
-    notify('approval');
-  }
-  return { request, decide };
-}
-const approval = approvalCommands({ store, api, describeError,
+const approval = approvalCommands({ routes, store, api, describeError,
   reveal() {
     if (!ui.api.list().some(view => view.slot === 'approval')) return;
     setRightPanel(true);
@@ -262,7 +161,7 @@ async function refreshQueue() {
   if (!owner?.id) return;
   const serial = ++owner.serial;
   try {
-    const result = await api(`/api/runs/${encodeURIComponent(owner.id)}/queue`);
+    const result = await api(routes.queue(owner.id));
     if (owner === queueOwner && serial === owner.serial) showQueue(result.queue);
   } catch (error) {
     if (owner !== queueOwner || serial !== owner.serial) return;
@@ -287,7 +186,7 @@ async function changeQueue(action, { id, revision, text, mode } = {}) {
   state.queueError = '';
   notify('chat');
   try {
-    const result = await api(`/api/runs/${encodeURIComponent(runId)}/queue`, {
+    const result = await api(routes.queue(runId), {
       method: 'POST', body: JSON.stringify({ session: state.session, ...body }),
     });
     if (owner !== queueOwner) return;
@@ -326,6 +225,7 @@ function finishRun(outcome, reason) {
   if (state.queueReady && (state.queue.length || state.queueSaving || queueOwner.serial)) void refreshQueue();
   state.queueReady = false;
   state.runningSessions.delete(state.session);
+  const receipt = outcome === 'cancelled' && stopReceipt?.id === runId ? stopReceipt : null;
   terminalSeen = true;
   state.busy = false;
   canceling = false;
@@ -349,6 +249,10 @@ function finishRun(outcome, reason) {
   };
   // 终态原因要留着：刷新恢复后也能看出是停止、失败还是中断。
   status(`${labels[outcome] ?? outcome}${reason ? `（${reasons[reason] ?? reason}）` : ""}`);
+  if (receipt) {
+    receipt.label = state.status;
+    showStopReceipt(receipt);
+  }
   // 终态之前预约过的重连必须撤掉：否则 300ms 到点会重开一条没人要的流，
   // 断流/重连痕迹也会一直挂在连接行上。终态后流按设计关闭，痕迹一并清掉。
   if (retryTimer !== null) {
@@ -399,7 +303,7 @@ function openStream(id, since) {
   // 每条流认自己：回调和重连计时器都先核对「这条流还是不是当前流」。
   // 同一 run 的旧流对象可能还活着（浏览器重放、未关干净的旧连接），它捕获的
   // 回调迟到触发时不得改游标、不得写视图、不得触发重连。
-  const self = new EventSource(`/api/runs/${encodeURIComponent(id)}/events?since=${since}`);
+  const self = events(id, since);
   source = self;
   self.onmessage = (message) => {
     if (source !== self) return;
@@ -480,8 +384,14 @@ function writeStore(id) {
 function requestStop(id) {
   if (canceling) return;
   canceling = true;
-  api(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" })
+  const receipt = stopReceipt = { id, version: conversationVersion };
+  api(routes.cancel(id), { method: "POST", body: "{}" })
     .then((body) => {
+      if (receipt !== stopReceipt || receipt.version !== conversationVersion) return;
+      if (body?.cancelled && body.cleanup) {
+        receipt.cleanup = body.cleanup;
+        showStopReceipt(receipt);
+      }
       // 应答属于旧任务（编号已换或已清）：不碰新任务的在途标志，也不碰状态行。
       if (runId !== id) return;
       canceling = false;
@@ -503,19 +413,38 @@ function requestStop(id) {
 
 let attachmentEditVersion = 0;
 let uploading = false;
+let attachmentGeneration = 0;
+function discardAttachment(session, item) {
+  if (!session || !item.id) return;
+  void api(routes.attachment(item.id) + '?' + new URLSearchParams({session}), {method:'DELETE'})
+    .catch(error => {
+      if (session === state.session && error.status !== 404) status('附件已移出草稿，原件未回收：' + error.message);
+    });
+}
 async function addAttachments(files) {
   if (uploading || !state.session || !token) return status('请等待连接或当前上传完成');
   const session = state.session;
   uploading = true;
+  const generation = attachmentGeneration;
   const errors = [];
   try {
     for (const file of Array.from(files)) {
-      if (session !== state.session) break;
+      if (session !== state.session || generation !== attachmentGeneration) break;
+      if (state.attachments.length >= 6) { errors.push('单条消息最多附加 6 个附件'); break; }
+      if (file.size > 64 * 1024 * 1024) { errors.push(file.name + '：单个附件最多 64 MiB'); continue; }
       status('正在上传：' + file.name);
       try {
         const query = new URLSearchParams({session, name: file.name || 'attachment'});
-        const item = await api('/api/attachments?' + query, {method:'POST', headers:{'content-type':'application/octet-stream'}, body:file});
-        if (session !== state.session) break;
+        const item = await api(routes.attachments + '?' + query, {method:'POST', headers:{'content-type':'application/octet-stream'}, body:file});
+        if (session !== state.session || generation !== attachmentGeneration) {
+          discardAttachment(session, item);
+          break;
+        }
+        if (item.mimeType.startsWith('image/') && state.attachments.reduce((n,a) => n + (a.kind === 'image' ? a.bytes : 0), item.bytes) > 32 * 1024 * 1024) {
+          discardAttachment(session, item);
+          errors.push(file.name + '：单条消息图片合计最多 32 MiB');
+          continue;
+        }
         state.attachments.push({...item, localFile:file, kind:item.mimeType.startsWith('image/')?'image':'file'});
         attachmentEditVersion++;
         notify('chat');
@@ -523,17 +452,20 @@ async function addAttachments(files) {
     }
   } finally {
     uploading = false;
-    if (session === state.session) status(errors.join('；') || '附件已就绪');
+    if (session === state.session && generation === attachmentGeneration) status(errors.join('；') || '附件已就绪');
   }
 }
 function removeAttachment(index) {
   if (!Number.isInteger(index) || index < 0 || index >= state.attachments.length) return;
+  discardAttachment(state.session, state.attachments[index]);
   state.attachments = state.attachments.filter((_, i) => i !== index);
   attachmentEditVersion++;
   notify("chat");
 }
 function clearAttachments() {
+  attachmentGeneration++;
   if (!state.attachments.length) return;
+  for (const item of state.attachments) discardAttachment(state.session, item);
   state.attachments = [];
   attachmentEditVersion++;
   notify("chat");
@@ -619,7 +551,7 @@ builtin('model', '查看模型或按连接 ID 切换', id => {
 builtin('tools', '查看当前工具清单', () => availableTools.join(' · ') || '当前未启用工具');
 builtin('compact', '用当前模型压缩历史，可指定重点或用 undo 撤销', args => {
   status(args === 'undo' ? '正在撤销压缩' : '正在生成历史摘要…');
-  return api('/api/pi/command', { method:'POST', body:JSON.stringify({session:state.session, name:'compact', args, connection:state.connection}) });
+  return api(routes.piCommand, { method:'POST', body:JSON.stringify({session:state.session, name:'compact', args, connection:state.connection}) });
 }, true);
 builtin('reload', '重新加载宿主资源', reloadResources);
 
@@ -685,7 +617,7 @@ async function submit(mode = 'steer') {
   const submitted = store.begin(prompt, pendingAttachments);
   let body = null;
   try {
-    body = await api("/api/runs", {
+    body = await api(routes.runs, {
       method: "POST",
       body: JSON.stringify({
         prompt,
@@ -990,7 +922,7 @@ async function pickAndCreateWorkspace() {
   showSelection();
   let result;
   try {
-    result = await api("/api/workspaces/pick-dir", {
+    result = await api(routes.pickDir, {
       method: "POST",
       body: JSON.stringify({ defaultPath: selectedWorkspace()?.path || state.defaultCwd || undefined }),
     });
@@ -1042,7 +974,7 @@ async function manageWorkspace(action, fields = {}) {
   state.managing = true;
   showSelection();
   try {
-    const result = await api("/api/workspaces", { method: "POST", body: JSON.stringify(payload) });
+    const result = await api(routes.workspaces, { method: "POST", body: JSON.stringify(payload) });
     if (!Array.isArray(result?.workspaces)) throw new Error("未收到工作区列表");
     listRevision++;
     const nextChoice = action === "delete" ? (state.selected === w.id ? "" : state.selected) : (result.workspaceId ?? w?.id);
@@ -1077,7 +1009,7 @@ async function manageSession(action, id, payload = {}) {
   if (action === "rename" && !(payload.title ?? "").trim()) return { ok: false, error: "请输入会话名称" };
   state.managing = true;
   try {
-    const result = await api(`/api/sessions/${encodeURIComponent(id)}`, {
+    const result = await api(routes.session(id), {
       method: "POST",
       body: JSON.stringify({ action, ...payload }),
     });
@@ -1162,7 +1094,7 @@ async function createSession(targetWorkspaceId) {
   conversationVersion += 1; // P077：新建即作废旧的启动恢复
   switching = true;
   try {
-    const result = await api("/api/sessions", { method: "POST", body: JSON.stringify({ workspaceId: w?.id }) });
+    const result = await api(routes.sessions, { method: "POST", body: JSON.stringify({ workspaceId: w?.id }) });
     if (!result?.session?.id) throw new Error("未取得会话编号");
     enterSession(result.session.id, true);
     listRevision++;
@@ -1216,7 +1148,7 @@ async function openSession(id) {
     let data = null;
     let fallback = false;
     try {
-      const snapRes = await fetch(`/api/sessions/${encodeURIComponent(id)}/snapshot`);
+      const snapRes = await raw(routes.snapshot(id));
       if (snapRes.ok) {
         const snap = await snapRes.json();
         if (snap && Array.isArray(snap.messages)) data = snap;
@@ -1231,7 +1163,7 @@ async function openSession(id) {
       fallback = true;
     }
     if (fallback) {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
+      const res = await raw(routes.session(id));
       if (!res.ok) { status(`会话 ${id} 读取失败`); return; }
       data = await res.json();
     }
@@ -1291,7 +1223,7 @@ async function restoreConversation() {
   // 或手动切换成功，本响应即过期，直接放弃，不清 thread 也不覆盖新会话。
   const viewVersion = conversationVersion;
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(state.session)}`);
+    const res = await raw(routes.session(state.session));
     if (!res.ok) return;
     const data = await res.json();
     if (conversationVersion !== viewVersion) return;
@@ -1306,7 +1238,7 @@ async function restoreConversation() {
 async function refreshSessions() {
   try {
     const revision = ++listRevision;
-    const res = await fetch("/api/sessions");
+    const res = await raw(routes.sessions);
     if (!res.ok) return;
     const data = await res.json();
     if (revision !== listRevision) return;
@@ -1354,7 +1286,7 @@ function stopRun() {
 
 document.querySelector(".audit summary")?.addEventListener("click", async () => {
   try {
-    const body = await api("/api/egress");
+    const body = await api(routes.egress);
     egressBox.textContent =
       (body?.egress ?? [])
         .map((row) => `${row.at.slice(11)} ${row.outcome.padEnd(16)} ${row.host}:${row.port}${row.path}`)
@@ -1374,7 +1306,7 @@ function describeConnection() {
 async function boot() {
   let body, remembered = false;
   try {
-    body = await api("/api/bootstrap");
+    body = await api(routes.bootstrap);
     if (!body?.token || !body.initialSessionId) throw new Error("初始化失败");
     token = body.token;
     state.ready = true;
@@ -1385,7 +1317,7 @@ async function boot() {
       if (commands.get(name)) continue;
       commands.registerCommand(name, { description: `Pi · ${description}`, async handler(args, { session }) {
         const version = inputEditVersion;
-        const result = await api('/api/pi/command', { method: 'POST', body: JSON.stringify({ session, name, args, connection: state.connection }) });
+        const result = await api(routes.piCommand, { method: 'POST', body: JSON.stringify({ session, name, args, connection: state.connection }) });
         if (result.connection && session === state.session && version === inputEditVersion) selectConnection(result.connection);
         if (result.destination && session === state.session && version === inputEditVersion) await openSession(result.destination);
         return result;
@@ -1443,7 +1375,7 @@ async function boot() {
   let snapshot;
   try {
     restoringRun = true;
-    snapshot = await api(`/api/runs/${encodeURIComponent(runId)}`);
+    snapshot = await api(routes.run(runId));
   } catch (error) {
     state.busy = false;
     // 恢复失败：活动身份一并清掉，残留的旧编号不得被停止命中。
@@ -1539,10 +1471,10 @@ const ui = createUiPlugins(store, {
   },
   approval: { decide: approval.decide },
   settings: {
-    providers: () => api('/api/settings/providers'),
-    discover: fields => api('/api/settings/discover', { method: 'POST', body: JSON.stringify(fields) }),
+    providers: () => api(routes.providers),
+    discover: fields => api(routes.discover, { method: 'POST', body: JSON.stringify(fields) }),
     async change(fields) {
-      const result = await api('/api/settings/providers', { method: 'POST', body: JSON.stringify(fields) });
+      const result = await api(routes.providers, { method: 'POST', body: JSON.stringify(fields) });
       if (!Array.isArray(result?.connections)) throw new Error('未收到更新后的连接列表，请重新打开设置核对');
       updateConnections(result);
       try { localStorage.setItem('vsh.providers.changed', String(result.revision)); } catch {}
@@ -1556,7 +1488,7 @@ window.VoidSH = Object.freeze({ ...ui.api, registerCommand: commands.registerCom
 window.addEventListener('storage', async event => {
   if (!state.ready || event.key !== 'vsh.providers.changed') return;
   try {
-    const result = await api('/api/settings/providers');
+    const result = await api(routes.providers);
     if (Array.isArray(result.connections)) updateConnections(result);
   } catch { status('模型配置已变更，暂时无法同步，请重载资源'); }
 });

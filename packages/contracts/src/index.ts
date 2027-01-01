@@ -73,6 +73,13 @@ export type VshErrorCode =
   | "VSH_E_FS_VERSION_CONFLICT"
   | "VSH_E_PROFILE_INVALID"
   | "VSH_E_WORKSPACE_INVALID"
+  | "VSH_E_SESSION_BUSY"
+  | "VSH_E_SESSION_INVALID"
+  | "VSH_E_QUEUE_CONFLICT"
+  | "VSH_E_PI_REQUEST_EXPIRED"
+  | "VSH_E_PICK_DIR_BUSY"
+  | "VSH_E_REVEAL_FAILED"
+  | "VSH_E_MODEL_REQUIRED"
   | "VSH_E_SESSION_NOT_FOUND"
   | "VSH_E_RUN_NOT_FOUND"
   | "VSH_E_LATE_WRITE_REJECTED"
@@ -110,6 +117,12 @@ export type RunAttachment =
   | Upload
   | { kind: "image"; name: string; mimeType: AllowedImageMimeType; data: string }
   | { kind: "file"; name: string; mimeType: string; text: string };
+export const UPLOAD_LIMITS = {
+  maxBytes: 64 * 1024 * 1024,
+  maxTotalBytes: 512 * 1024 * 1024,
+  maxImageBytes: 32 * 1024 * 1024,
+  maxConcurrent: 3,
+} as const;
 export const ATTACHMENT_LIMITS = {
   maxCount: 6,
   maxImageBytes: 5 * 1024 * 1024,
@@ -293,7 +306,57 @@ export interface ModelMetadata {
   name?: string;
   contextWindow?: number;
 }
+// 原生网页不依赖编译器。客户端路由表由回归测试逐项与此处比对。
+export const API_PATHS = {
+  bootstrap:'/api/bootstrap', profiles:'/api/profiles/switch', reload:'/api/resources/reload',
+  piCommand:'/api/pi/command', piRequests:'/api/sessions/:id/pi/requests',
+  piAnswer:'/api/sessions/:id/pi/requests/:request', runs:'/api/runs', run:'/api/runs/:id',
+  queue:'/api/runs/:id/queue', cancel:'/api/runs/:id/cancel', events:'/api/runs/:id/events',
+  pickDir:'/api/workspaces/pick-dir', workspaces:'/api/workspaces', sessions:'/api/sessions',
+  session:'/api/sessions/:id', snapshot:'/api/sessions/:id/snapshot', egress:'/api/egress',
+  providers:'/api/settings/providers', discover:'/api/settings/discover',
+  attachments:'/api/attachments', attachment:'/api/attachments/:id',
+  approval:'/api/authorizations/:id', preview:'/api/authorizations/:id/preview',
+  connections:'/api/connections', legacySession:'/api/session',
+} as const;
+export interface PiUIRequest {
+  id:string; sessionId:SessionId; runId?:RunId;
+  kind:'input'|'editor'|'select'|'confirm'; title:string;
+  placeholder?:string; prefill?:string; options?:string[]; message?:string;
+}
+export interface ProviderEndpoint {
+  id?:string; protocol:NonNullable<ModelConnectionSpec['protocol']>; baseUrl:string;
+  /** 仅用于提交，不进入快照或诊断。 */
+  apiKey?:string; noAuth?:boolean;
+}
+export type QueueChange = {session:SessionId} & (
+  | {action:'add';mode:QueuedInput['mode'];text:string}
+  | {action:'edit';id:string;revision:number;text:string}
+  | {action:'remove';id:string;revision:number});
+/** 写入体。上传及删除的 session、name 走查询参数，文件本体为二进制流。 */
+export interface HttpRequests {
+  startRun:StartRunRequest;
+  createSession:{workspaceId?:string};
+  manageSession:{action:'rename';title:string}|{action:'move';workspaceId:string|null}|{action:'delete'};
+  workspaces:{action:'create';path:string;title?:string}|{action:'rename';id:string;title:string}|{action:'delete'|'reveal';id:string};
+  pickDir:{defaultPath?:string};
+  upload:{session:SessionId;name:string}; removeAttachment:{session:SessionId};
+  queue:QueueChange; decide:DecisionRequest;
+  piCommand:{session:SessionId;name:string;args:string;connection?:string};
+  piAnswer:{value:string|boolean|null};
+  switchProfile:{name:string};
+  discovery:ProviderEndpoint;
+  settings:{action:'delete';revision:number;id:string} | (ProviderEndpoint & {
+    action:'save';revision:number;name:string;models:string[];enabled:string[];
+    defaultModel?:string;metadata?:Record<string,ModelMetadata>;
+  });
+  reload:Record<string,never>; cancel:Record<string,never>;
+}
 export interface HttpResponses {
+  removeAttachment:{ok:true};
+  switchProfile:ResourceSnapshot;
+  piRequests:{requests:PiUIRequest[]};
+  piAnswer:{ok:true};
   upload: Upload;
   discovery: {models:string[]};
   settings: {revision:number;defaultId:string;providers:Array<{id:string;name:string;protocol:string;baseUrl:string;hasKey:boolean;noAuth:boolean;metadata:Record<string,ModelMetadata>;models:string[];enabled:string[]}>;connections?:ConnectionSummary[];savedId?:string;selected?:string};
@@ -301,7 +364,7 @@ export interface HttpResponses {
   session: { connections: ConnectionSummary[] };
   connections: { connections: ConnectionSummary[] };
   reload: ResourceSnapshot;
-  piCommand: { text: string };
+  piCommand: { text: string; editor?:string | undefined; destination?:SessionId; connection?:string };
   egress: { egress: readonly EgressRecord[] };
   workspaces: { workspaces: WorkspaceSummary[]; workspaceId?: string; duplicate?: boolean };
   pickDir:
@@ -316,7 +379,7 @@ export interface HttpResponses {
   startRun: { runId: RunId };
   queue: { queue: QueuedInput[] };
   run: RunResponse;
-  cancel: { cancelled: boolean };
+  cancel: { cancelled: boolean; cleanup?: {confirmed:boolean; fileChanges:number; bash:boolean} };
   preview: { preview: string | null };
   decide: { decided: boolean };
   error: { error: string; detail?: string };

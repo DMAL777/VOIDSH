@@ -52,7 +52,7 @@ export function preloadedPiExtensions() { return installed.slice(); }
 export async function openPi(extensions: readonly PiExtension[], tools: ToolDescriptor[], session: string, cwd: string, discover = false, opts: PiBindings = {}) {
   const hooks = new Map<string, Hook[]>(), commands = new Map<string, Command>();
   const events = new EventEmitter();
-  const { context, pending, metadata, state, info, notes, statuses, notify, aliases, registerProvider, setContextTokens } = makeContext(session, cwd, opts);
+  const { context, closeUI, pending, metadata, state, info, notes, statuses, notify, aliases, registerProvider, setContextTokens } = makeContext(session, cwd, opts);
   const ctx = context();
   const extra: RegisteredTool<AuthorizationRequest>[] = [];
   const renderers = new Map<string, Renderer>();
@@ -118,6 +118,7 @@ export async function openPi(extensions: readonly PiExtension[], tools: ToolDesc
   async function close() {
     if (closed) return;
     closed = true;
+    closeUI();
     permits.clear();
     for (const fn of hooks.get('session_shutdown') ?? []) {
       try { await fn({ type: 'session_shutdown', reason: 'quit' }, ctx); } catch { /* 继续释放其余实例 */ }
@@ -219,7 +220,7 @@ ${JSON.stringify(args).slice(0,4096)}`,
             const value = await tool.execute(exec.callId, structuredClone(args), exec.signal, partialResult => {
               chain = chain.then(async () => { await report({ type: 'tool_execution_update', toolName: name, toolCallId: exec.callId, args, partialResult }); });
               void chain.catch(() => {});
-            }, ctx);
+            }, context(undefined, exec.signal));
             await chain;
             if (!Array.isArray(value.content) || value.content.some(b => b.type !== 'text' || typeof b.text !== 'string')) throw Error('仅支持文本工具结果');
             return { ok: !value.isError, details: value.details, content: value.content.map(b => b.text).join('\n').slice(0,65536) };
@@ -304,7 +305,7 @@ ${JSON.stringify(args).slice(0,4096)}`,
         if (denied || closed || signal.aborted) return false;
         if (!(await ask(title, options))) denied = true;
         return !denied;
-      });
+      }, signal);
       for (const fn of hooks.get('tool_call') ?? []) {
         const result = await fn({ type: 'tool_call', toolCallId: id, toolName: name, input: structuredClone(snapshot) }, ui);
         // Pi 允许钩子返回 void、{} 或 { block: false }。
