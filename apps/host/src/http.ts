@@ -189,7 +189,9 @@ export class HostHttp {
     if (url.pathname === "/api/sessions" && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const metadata = await this.runtime.sessions.listSessions();
-      return json(200, { sessions: metadata.map(s => s.id), metadata, workspaces: await this.workspaceList() });
+      const active = this.runtime.runs.list().filter(run => !run.terminal);
+      const activity = active.map(run => ({ session: run.sessionId, pending: this.runtime.pendingAuthorizations(run.runId).length > 0 }));
+      return json(200, { sessions: metadata.map(s => s.id), metadata, activity, workspaces: await this.workspaceList() });
     }
     const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
     if (sessionMatch && req.method === "GET") {

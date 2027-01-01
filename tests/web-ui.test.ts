@@ -476,6 +476,7 @@ interface Page {
 type HostReply = { status: number; body: string };
 
 interface PageControls {
+  tab?: Map<string,string>;
   confirm?: (message: string) => boolean;
   omit?: string[];
   /** 拦下写请求：只有调用 next() 才真的打到宿主，用来制造「在途」窗口或模拟网络异常。 */
@@ -545,6 +546,11 @@ async function loadPage(
   const window = {
     confirm: controls.confirm ?? (() => true),
     localStorage: local,
+    sessionStorage: controls.tab ? {
+      getItem: (k:string)=>controls.tab!.get(k) ?? null,
+      setItem: (k:string,v:string)=>controls.tab!.set(k,v),
+      removeItem: (k:string)=>controls.tab!.delete(k),
+    } : local,
     fetch: fetchImpl,
     EventSource: eventSourceFactory(h, session.cookie, sources),
     addEventListener(type: string, handler: () => void): void {
@@ -2791,4 +2797,71 @@ test('恢复启用原默认时清除脏态，但不覆盖用户手动指定的�
     assert.equal(JSON.parse(page.attempts.at(-1)!.body).defaultModel,'c');
     page.fireWindowEvent('pagehide');
   } finally {await h.stop();}
+});
+
+for (const tabs of [false,true]) test(`并行会话：${tabs?'双标签共享本地存储并分别刷新':'单页后台运行、草稿与审批交接'}`, async()=>{
+  const h=await startHttpHost({modelId:'mock/tool'});
+  const pages: Page[]=[];
+  try {
+    const auth=await h.loadPage(), shared=new Map<string,string>(), a=new Map<string,string>(), b=tabs?new Map<string,string>():a;
+    async function load(tab:Map<string,string>){const page=await loadPage(h,auth,shared,{tab});pages.push(page);return page;}
+    const fill=(page:Page,text:string)=>{const el=page.byId.get('input')!;el.value=text;el.dispatch('input');return el;};
+    async function send(page:Page,text:string){pressEnter(fill(page,text));await page.settle(120);const id=postedRunId(page);return {id,request:await waitForPending(h,auth,id)};}
+    const first=await load(a), A=await send(first,'ALPHA 写入 notes/mock.txt');
+    const sid=a.get('vsh.session')!;
+    fill(first,'A 的私有草稿');
+    const second=tabs?await load(b):first;
+    second.byId.get('newSession')!.click();await second.settle(100);
+    assert.notEqual(b.get('vsh.session'),sid);
+    assert.equal(second.byId.get('input')!.value,'');
+    const B=await send(second,'BETA 写入 notes/mock.txt');
+    assert.notEqual(A.id,B.id);
+    assert.equal(await waitForPending(h,auth,A.id,500),A.request);
+    assert.equal(second.authCards(A.request).length,0);
+    assert.equal(shared.has('vsh.run')||shared.has('vsh.session'),false);
+    let restored: Page;
+    if(tabs){
+      first.fireWindowEvent('pagehide');second.fireWindowEvent('pagehide');
+      restored=await load(a);const other=await load(b);
+      assert.equal(other.authCards(B.request).length,1);assert.equal(other.authCards(A.request).length,0);
+    }else{
+      const button=second.byId.get('sessions')!.querySelectorAll('button').find(el=>el.textContent.includes('ALPHA'));
+      assert.ok(button);button.click();await first.settle(150);restored=first;
+      assert.equal(first.byId.get('input')!.value,'A 的私有草稿');
+    }
+    assert.equal(restored.authCards(A.request).length,1);assert.equal(restored.authCards(B.request).length,0);
+    restored.byId.get('stop')!.click();await restored.settle(150);
+    assert.ok(restored.attempts.some(r=>r.path===`/api/runs/${A.id}/cancel`));
+    assert.equal(await waitForPending(h,auth,B.id,500),B.request);
+    assert.equal(pages.flatMap(p=>p.attempts).filter(r=>r.path==='/api/runs').length,2);
+  }finally{for(const page of pages)page.fireWindowEvent('pagehide');await h.stop();}
+});
+
+test('并行会话：两路模型均已返回首片且未结束，切回 A 只停止 A',async()=>{
+  const h=await startHttpHost({modelId:'mock/idle-timeout'});
+  const auth=await h.loadPage();const page=await loadPage(h,auth);
+  try {
+    const node=(id:string)=>page.byId.get(id)!;
+    async function until(check:()=>boolean){
+      const end=Date.now()+2000;
+      while(!check() && Date.now()<end) await page.settle(25);
+      assert.ok(check(),page.statusText());
+    }
+    async function send(text:string){
+      const input=node('input');input.value=text;input.dispatch('input');pressEnter(input);
+      await until(()=>page.threadText().includes('首片之后'));
+      return postedRunId(page);
+    }
+    const a=await send('ALPHA');node('newSession').click();await until(()=>page.statusText().includes('已就绪'));
+    const b=await send('BETA');assert.notEqual(a,b);
+    const active=async()=>JSON.parse((await h.call('/api/sessions',{cookie:auth.cookie})).body).activity;
+    assert.equal((await active()).length,2);
+    node('sessions').querySelectorAll('button').find(el=>el.textContent.includes('ALPHA'))!.click();
+    await until(()=>page.statusText().includes('任务进行中'));
+    assert.ok(!page.threadText().includes('BETA'));
+    assert.ok(page.threadText().includes('首片之后'));
+    node('stop').click();await until(()=>page.statusText().includes('已取消'));
+    assert.equal((await active()).length,1);
+    assert.ok(page.attempts.some(item=>item.path===`/api/runs/${a}/cancel`));
+  } finally {page.fireWindowEvent('pagehide');await h.stop();}
 });

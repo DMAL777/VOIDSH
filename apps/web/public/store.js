@@ -1,7 +1,7 @@
 // 单页内存状态。事件、历史和用户动作写入这里，视图只拿快照；无视图时照常消费事件。
 function createStore() {
   const state = {
-    session: '', sessionIds: [], pendingSessions: new Set(), sessionDates: new Map(), titles: new Map(),
+    session: '', sessionIds: [], runningSessions: new Set(), pendingSessions: new Set(), sessionDates: new Map(), titles: new Map(),
     sessionCwds: new Map(), search: '', workspaces: [], selected: '', defaultCwd: '', managing: false,
     note: '', failed: false, ready: false, title: '', path: '',
     queue: [], queueReady: false, queueSaving: false, queueError: '',
@@ -37,7 +37,7 @@ function createStore() {
     sessions() {
       const { session, sessionIds, pendingSessions, search } = state;
       return { session, search, sessionIds: [...sessionIds], workspaces: workspaces(),
-        names: new Map(sessionIds.map(id => [id, sessionName(id)])), pendingSessions: new Set(pendingSessions) };
+        runningSessions: new Set(state.runningSessions), names: new Map(sessionIds.map(id => [id, sessionName(id)])), pendingSessions: new Set(pendingSessions) };
     },
     chat() {
       const { session, busy, draft, status, connection, connections, follow, focus, hint, messages, readOnlyDemo } = state;

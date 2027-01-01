@@ -142,7 +142,7 @@ let conversationVersion = 0;
 let terminalSeen = false;
 
 // 会话身份：随机唯一（新会话不串话）；只存会话 ID（禁存原文），页面刷新恢复身份，
-// 不回退 web 串首会话。Node 页面替身无 localStorage/按钮时安全降级。
+// 不回退 web 串首会话。Node 页面替身无 sessionStorage/按钮时安全降级。
 const SESSION_KEY = "vsh.session";
 const STORE_KEY = "vsh.run";
 const EOL = String.fromCharCode(10);
@@ -319,6 +319,7 @@ function render({ event }, replay = false) {
 function finishRun(outcome, reason) {
   if (state.queueReady && (state.queue.length || state.queueSaving || queueOwner.serial)) void refreshQueue();
   state.queueReady = false;
+  state.runningSessions.delete(state.session);
   terminalSeen = true;
   state.busy = false;
   canceling = false;
@@ -455,7 +456,7 @@ function openStream(id, since) {
 /** 把「接着看哪一条事件」写进本地存储；写失败只影响刷新续传，要如实标出来。 */
 function writeStore(id) {
   try {
-    localStorage.setItem(STORE_KEY, JSON.stringify({ runId: id, lastSeq }));
+    window.sessionStorage.setItem(STORE_KEY, JSON.stringify({ runId: id, lastSeq, session: state.session }));
     if (storeFailure) {
       storeFailure = false;
       paintConnection();
@@ -651,6 +652,8 @@ async function submit(mode = 'steer') {
   runId = body.runId;
   submitted.runId = runId;
   resetQueue(runId);
+  state.runningSessions.add(state.session);
+  void refreshSessions();
   rememberTitle(state.session, prompt);
   renderSessionList();
   lastSeq = 0;
@@ -732,10 +735,39 @@ async function manageWorkspace(action, fields = {}) {
   finally { state.managing = false; showSelection(); }
 }
 document.getElementById("newSession")?.addEventListener("click", createSession);
-// 中文「新会话」：重置本页身份——随机唯一编号（只存 ID，禁存原文）、清空 thread、恢复状态。
-// state.busy 期间不重置：停止与失败收尾照常走完。Node 页面替身缺按钮时安全跳过（?.）。
+// 仅在目标读取成功后交接视图。运行归宿主管理，切走不取消，也不为后台会话占用 SSE。
+const drafts = new Map();
+let restoringRun = false;
+function navigationBlocked() {
+  if (restoringRun || (state.busy && !runId) || state.queueSaving) {
+    status('正在确认任务状态，请稍候再切换');
+    return true;
+  }
+  return false;
+}
+function enterSession(id, fresh = false) {
+  if (state.draft && !executingCommand) drafts.set(state.session, state.draft);
+  else drafts.delete(state.session);
+  state.draft = drafts.get(id) ?? '';
+  inputEditVersion++;
+  source?.close(); source = null;
+  if (retryTimer !== null) window.clearTimeout(retryTimer);
+  retryTimer = null;
+  streamInterrupted = streamReconnected = streamDead = false;
+  streamRetries = lastSeq = 0;
+  state.busy = stopIntent = terminalSeen = canceling = storeFailure = false;
+  runId = null;
+  state.session = id;
+  resetSessionPanels();
+  resetQueue(null);
+  restoreModel(fresh);
+  try {
+    window.sessionStorage.removeItem(STORE_KEY);
+    window.sessionStorage.setItem(SESSION_KEY, id);
+  } catch { storeFailure = true; paintConnection(); }
+}
 async function createSession() {
-  if (state.busy) { status("请先停止当前任务，再新建会话"); return; }
+  if (navigationBlocked()) return;
   if (switching) { status("正在切换会话，请稍候"); return; }
   conversationVersion += 1; // P077：新建即作废旧的启动恢复
   switching = true;
@@ -744,8 +776,7 @@ async function createSession() {
     if (state.managing || w?.status === "missing-dir") return note("暂时无法新建，请检查工作区", true);
     const result = await api("/api/sessions", { method: "POST", body: JSON.stringify({ workspaceId: w?.id }) });
     if (!result?.session?.id) throw new Error("未取得会话编号");
-    state.session = result.session.id;
-    restoreModel(true);
+    enterSession(result.session.id, true);
     listRevision++;
     sessionDates.set(state.session, result.session.createdAt);
     sessionCwds.set(state.session, result.session.cwd || w?.path || state.defaultCwd);
@@ -755,12 +786,7 @@ async function createSession() {
     status(`新建失败：${describeError(error)}`);
     return;
   } finally { switching = false; }
-  try { localStorage.setItem(SESSION_KEY, state.session); } catch {}
-  runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
-  resetQueue(null);
   store.history([]);
-  try { localStorage.removeItem(STORE_KEY); } catch {}
-  resetSessionPanels();
   state.search = '';
   status(`新会话 ${state.session} 已就绪`);
   // 新会话身份立即可见：把新编号插到列表并高亮，不必等下一次刷新。
@@ -777,7 +803,7 @@ function messageText(m) {
 let switching = false;
 async function openSession(id) {
   if (switching) return;
-  if (state.busy) { status("请先停止当前任务，再切换会话"); return; }
+  if (navigationBlocked()) return;
   switching = true;
   try {
     // 手动打开优先走快照接口（messages + runs + previews 一次取齐）。
@@ -808,14 +834,9 @@ async function openSession(id) {
     // 成功后才切换身份；清旧 run 缓存（活动身份、续传游标、消息节点）。
     // P077：切换成功即作废旧恢复——重开同 ID 也要拿到较新快照；失败不 +1，原会话恢复不丢。
     conversationVersion += 1;
-    resetSessionPanels();
-    state.session = id;
-    restoreModel();
+    enterSession(id);
     if (data.session?.cwd) sessionCwds.set(id, data.session.cwd);
     showCwd();
-    try { localStorage.setItem(SESSION_KEY, id); } catch {}
-    runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
-    try { localStorage.removeItem(STORE_KEY); } catch {}
     const latest = data.runs?.at(-1);
     resetQueue(latest?.runId, latest?.queue);
     loadHistory(data.messages ?? []);
@@ -832,6 +853,7 @@ async function openSession(id) {
     // 全部终态就保持空闲，可继续发送。
     const active = (data.runs ?? []).filter((run) => !["succeeded", "failed", "cancelled"].includes(run.status)).pop();
     if (active) {
+      state.runningSessions.add(id);
       runId = active.runId;
       state.busy = true;
       resetQueue(runId, active.queue);
@@ -884,6 +906,11 @@ async function refreshSessions() {
     if (!res.ok) return;
     const data = await res.json();
     if (revision !== listRevision) return;
+    if (Array.isArray(data.activity)) {
+      state.runningSessions = new Set(data.activity.map(item => item.session));
+      for (const id of pendingSessions) if (id !== state.session) pendingSessions.delete(id);
+      for (const item of data.activity) if (item.pending && item.session !== state.session) pendingSessions.add(item.session);
+    }
     state.sessionIds = data.sessions ?? [];
     for (const row of data.metadata ?? []) if (row.cwd) sessionCwds.set(row.id, row.cwd);
     syncWorkspaces(data.workspaces);
@@ -966,7 +993,7 @@ async function boot() {
     state.defaultCwd = body.defaultCwd ?? "";
     syncWorkspaces(body.workspaces);
     try {
-      const stored = localStorage.getItem(SESSION_KEY);
+      const stored = window.sessionStorage.getItem(SESSION_KEY);
       if (stored && /^web-[a-z0-9]+-[a-z0-9]+$/i.test(stored)) {
         state.session = stored;
         remembered = true;
@@ -982,18 +1009,19 @@ async function boot() {
   for (const id of body.pendingSessions ?? []) pendingSessions.add(id);
   renderSessionList();
 
-  // 刷新恢复：按 localStorage 里的 runId + seq 向宿主续传事件，不重新提交任务。
+  // 刷新恢复：按本标签页 里的 runId + seq 向宿主续传事件，不重新提交任务。
   let stored = null;
   try {
-    stored = JSON.parse(localStorage.getItem(STORE_KEY) ?? "null");
+    stored = JSON.parse(window.sessionStorage.getItem(STORE_KEY) ?? "null");
   } catch {}
+  if (stored?.session && stored.session !== state.session) stored = null;
   if (!stored?.runId) {
     // 同一宿主仍存活时，干净浏览器可恢复唯一待审任务；有歧义时不擅自选择。
     const target = pendingSessions.has(state.session) ? state.session
       : !remembered && pendingSessions.size === 1 ? [...pendingSessions][0] : null;
     if (target) return openSession(target);
     if (pendingSessions.size) status("其他会话有待审批任务，请从会话列表选择");
-    else try { localStorage.setItem(SESSION_KEY, state.session); } catch {}
+    else try { window.sessionStorage.setItem(SESSION_KEY, state.session); } catch {}
     // 空闲启动：自动恢复上次会话的完整对话（不能只显示末轮）；空会话不无端切换。
     void restoreConversation();
     return;
@@ -1006,6 +1034,7 @@ async function boot() {
   lastSeq = 0;
   let snapshot;
   try {
+    restoringRun = true;
     snapshot = await api(`/api/runs/${encodeURIComponent(runId)}`);
   } catch (error) {
     state.busy = false;
@@ -1013,10 +1042,10 @@ async function boot() {
     runId = null;
     status(`恢复失败：${describeError(error)}`);
     try {
-      localStorage.removeItem(STORE_KEY);
+      window.sessionStorage.removeItem(STORE_KEY);
     } catch {}
     return;
-  }
+  } finally { restoringRun = false; }
   if (!snapshot?.events?.length && !snapshot?.queue?.length) {
     state.busy = false;
     notify('chat');
@@ -1048,7 +1077,16 @@ async function boot() {
 
 // 关闭页面只关流：不发取消、不留连接，也不在页面已卸载后继续重连。
 if (typeof window !== "undefined" && window.addEventListener) {
+  // 仅有后台运行时刷新清单，避免为每个会话常驻连接。
+  let polling = false;
+  const timer = window.setInterval?.(async () => {
+    if (polling || pageClosing || ![...state.runningSessions].some(id => id !== state.session)) return;
+    polling = true;
+    try { await refreshSessions(); } finally { polling = false; }
+  }, 2000);
+  window.addEventListener('focus', () => { if (state.ready && !pageClosing) void refreshSessions(); });
   window.addEventListener("pagehide", event => {
+    if (!event?.persisted) window.clearInterval?.(timer);
     if (!event?.persisted) {
       for (const cleanup of disposers) cleanup?.();
       ui.dispose();

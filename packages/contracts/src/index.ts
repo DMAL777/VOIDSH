@@ -271,7 +271,7 @@ export interface HttpResponses {
   egress: { egress: readonly EgressRecord[] };
   workspaces: { workspaces: WorkspaceSummary[]; workspaceId?: string };
   createSession: { session: SessionMetadata };
-  sessions: { sessions: SessionId[]; metadata: SessionMetadata[]; workspaces: WorkspaceSummary[] };
+  sessions: { sessions: SessionId[]; metadata: SessionMetadata[]; workspaces: WorkspaceSummary[]; activity?: {session: SessionId; pending: boolean}[] };
   history: { sessionId: SessionId; messages: HistoryMessage[] };
   snapshot: SessionSnapshot;
   startRun: { runId: RunId };

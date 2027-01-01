@@ -4,7 +4,7 @@ function mountSessions({ listen, actions, read, watch, cleanup }) {
   const sessionListEl = document.getElementById('sessions');
   if (searchEl) listen(searchEl, 'input', () => actions.search(searchEl.value));
   cleanup(() => sessionListEl.replaceChildren());
-  function render({ search, sessionIds, workspaces, session, names, pendingSessions }) {
+  function render({ search, sessionIds, workspaces, session, names, pendingSessions, runningSessions }) {
     if (!sessionListEl) return;
     if (searchEl) searchEl.value = search;
     const keyword = search.trim().toLowerCase();
@@ -29,7 +29,7 @@ function mountSessions({ listen, actions, read, watch, cleanup }) {
         const name = names.get(id);
         const b = document.createElement("button");
         b.type = "button";
-        b.textContent = pendingSessions.has(id) ? `待审批 · ${name}` : name;
+        b.textContent = pendingSessions.has(id) ? `待审批 · ${name}` : runningSessions.has(id) ? `运行中 · ${name}` : name;
         b.title = `${name} · ${id}`;
         if (id === session) b.classList.add("active");
         b.addEventListener("click", () => { void actions.open(id); });
@@ -46,13 +46,13 @@ function mountSessions({ listen, actions, read, watch, cleanup }) {
 // 替代视图只使用公开端口，按会话顺序平铺。
 function mountCompact({ root, read, watch, actions }) {
   root.className = 'session-list compact-list';
-  function render({ sessionIds, names, session, pendingSessions }) {
+  function render({ sessionIds, names, session, pendingSessions, runningSessions }) {
     root.replaceChildren();
     for (const id of sessionIds) {
       const button = document.createElement('button');
       button.type = 'button';
       button.title = `${names.get(id)} · ${id}`;
-      button.textContent = (pendingSessions.has(id) ? '待审批 · ' : '') + names.get(id);
+      button.textContent = (pendingSessions.has(id) ? '待审批 · ' : runningSessions.has(id) ? '运行中 · ' : '') + names.get(id);
       if (session === id) button.classList.add('active');
       button.addEventListener('click', () => actions.open(id));
       root.append(button);
