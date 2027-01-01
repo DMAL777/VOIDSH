@@ -65,9 +65,140 @@ function historyMessageEl(m) {
   if (m.noReply) div.textContent += '\n（本轮无有效回复，未纳入后续上下文）';
   return div;
 }
+function modelPicker({ actions, read, listen }, hideMenu) {
+  const root = document.getElementById('connPicker'), trigger = document.getElementById('connSelect');
+  const popup = document.getElementById('connPopup'), search = document.getElementById('connSearch');
+  const list = document.getElementById('connList'), empty = document.getElementById('connEmpty');
+  const manage = document.getElementById('manageModels'), configure = document.getElementById('configureModels');
+  const shortcut = document.getElementById('useDefault');
+  const label = c => c.displayName || c.modelId;
+  let options = [], active = 0;
+  function close(restore = false) {
+    popup.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    if (restore) trigger.focus();
+  }
+  function choose(id) {
+    const s = read();
+    if (s.busy || !s.connections.some(c => c.id === id)) return;
+    close(true);
+    actions.connect(id);
+  }
+  function highlight(index) {
+    options[active]?.classList.toggle('active', false);
+    active = index;
+    const row = options[index];
+    search.setAttribute('aria-activedescendant', row?.id || '');
+    row?.classList.add('active');
+    row?.scrollIntoView?.({ block: 'nearest' });
+  }
+  function filter() {
+    const s = read(), query = search.value.trim().toLowerCase();
+    const groups = new Map();
+    options = [];
+    for (const c of s.connections) {
+      if (![c.providerName, c.modelId, c.displayName].some(v => v?.toLowerCase().includes(query))) continue;
+      const key = c.providerId || c.providerName || '';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(c);
+    }
+    list.replaceChildren();
+    for (const models of groups.values()) {
+      const group = el('div', 'conn-group'), provider = models[0].providerName || '其他模型';
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', provider);
+      group.append(el('div', 'conn-group-name', provider));
+      for (const c of models) {
+        const row = el('button', 'conn-option'), selected = c.id === s.connection;
+        row.type = 'button';
+        row.id = 'conn-option-' + options.length;
+        row.value = c.id;
+        row.tabIndex = -1;
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', String(selected));
+        const name = el('span', 'conn-name', label(c));
+        if (label(c) !== c.modelId) name.append(el('small', '', c.modelId));
+        row.title = label(c) === c.modelId ? c.modelId : `${label(c)} · ${c.modelId}`;
+        row.append(name);
+        if (c.id === s.defaultId) row.append(el('span', 'conn-default', '默认'));
+        if (selected) row.append(el('span', 'conn-check', '✓'));
+        row.addEventListener('click', () => choose(c.id));
+        group.append(row);
+        options.push(row);
+      }
+      list.append(group);
+    }
+    empty.hidden = options.length > 0;
+    list.scrollTop = 0;
+    highlight(Math.max(0, options.findIndex(row => row.value === s.connection)));
+  }
+  function open() {
+    if (read().busy || trigger.hidden) return;
+    hideMenu();
+    search.value = '';
+    popup.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    filter();
+    search.focus();
+  }
+  close();
+  listen(trigger, 'click', () => popup.hidden ? open() : close());
+  listen(trigger, 'keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); open(); }
+  });
+  listen(search, 'input', filter);
+  listen(search, 'keydown', e => {
+    if (popup.hidden || e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') { e.preventDefault(); close(true); }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (options[active]) choose(options[active].value);
+    }
+    if (options.length && ['ArrowDown', 'ArrowUp'].includes(e.key)) {
+      e.preventDefault();
+      highlight((active + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length);
+    }
+  });
+  listen(root, 'keydown', e => {
+    if (!popup.hidden && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && e.key === 'Escape') {
+      e.preventDefault(); close(true);
+    }
+  });
+  function outside(e) {
+    if (!popup.hidden && !root.contains?.(e?.target)) close();
+  }
+  listen(window, 'pointerdown', outside);
+  listen(window, 'focusin', outside);
+  listen(shortcut, 'click', () => choose(read().defaultId));
+  for (const button of [manage, configure]) listen(button, 'click', () => {
+    close(true);
+    actions.manageModels();
+  });
+  return s => {
+    const current = s.connections.find(c => c.id === s.connection);
+    const fallback = s.connections.find(c => c.id === s.defaultId);
+    const canManage = !s.readOnlyDemo && !!document.getElementById('settingsOpen');
+    trigger.hidden = !s.connections.length;
+    trigger.disabled = shortcut.disabled = s.busy;
+    trigger.value = current?.id || '';
+    trigger.textContent = current ? label(current) : '请重新选择模型';
+    trigger.title = current ? [current.providerName, label(current)].filter(Boolean).join(' · ') : '当前模型不可用，请重新选择模型';
+    trigger.setAttribute('aria-label', '聊天模型，' + trigger.title);
+    trigger.classList.toggle('unavailable', !current);
+    shortcut.hidden = !!current || !fallback;
+    shortcut.title = fallback ? '使用默认模型 ' + label(fallback) : '';
+    configure.hidden = !canManage || !trigger.hidden;
+    configure.textContent = '＋ 配置模型';
+    manage.hidden = !canManage || trigger.hidden;
+    manage.textContent = '管理模型';
+    root.hidden = trigger.hidden && configure.hidden;
+    if (s.busy || trigger.hidden) close();
+    if (trigger.hidden) { options = []; list.replaceChildren(); }
+    else if (!popup.hidden) filter();
+  };
+}
 function mount({ actions, read, listen, watch }) {
   const input = document.getElementById('input'), thread = document.getElementById('thread');
-  const select = document.getElementById('connSelect');
   function fitInput() {
     if (!input.style) return;
     input.style.height = "auto";
@@ -107,7 +238,10 @@ function mount({ actions, read, listen, watch }) {
     for (const command of matches) {
       const row = el('button', 'slash-item');
       row.type = 'button';
-      row.append(el('strong', '', command.value || '/' + command.name), el('span', '', command.description));
+      if (command.name === 'model' && command.value) {
+        row.append(el('strong', '', command.description));
+        row.title = command.value;
+      } else row.append(el('strong', '', command.value || '/' + command.name), el('span', '', command.description));
       row.addEventListener('click', () => complete(command));
       menu.append(row);
     }
@@ -118,9 +252,7 @@ function mount({ actions, read, listen, watch }) {
   listen(window, 'resize', fitInput);
   listen(input, 'input', () => { actions.edit(input.value); fitInput(); suggest(); });
   listen(thread, 'scroll', () => actions.follow(thread.scrollHeight - thread.scrollTop - thread.clientHeight < 48));
-  const manage = document.getElementById('manageModels');
-  listen(manage, 'click', actions.manageModels);
-  listen(select, 'change', () => actions.connect(select.value));
+  const renderPicker = modelPicker({ actions, read, listen }, hideMenu);
   listen(document.getElementById('send'), 'click', () => submit());
   const followUp = document.getElementById('followUp');
   listen(followUp, 'click', () => submit('followUp'));
@@ -241,21 +373,12 @@ function mount({ actions, read, listen, watch }) {
   }
   let connections, focus = 0;
   function render(s) {
-    const signature = JSON.stringify(s.connections);
+    const signature = JSON.stringify([s.connections, s.connection, s.defaultId, s.busy, s.readOnlyDemo]);
     if (signature !== connections) {
       connections = signature;
       if (!menu.hidden && input.value.startsWith('/model ')) suggest();
-      select.replaceChildren(...s.connections.map(c => {
-        const option = el('option', '', c.providerName ? c.providerName + ' · ' + c.modelId : c.modelId);
-        option.value = c.id;
-        return option;
-      }));
+      renderPicker(s);
     }
-    select.value = s.connection;
-    select.hidden = !s.connections.length;
-    select.disabled = s.busy || !s.connections.length;
-    manage.hidden = s.readOnlyDemo || !document.getElementById('settingsOpen');
-    manage.textContent = s.connections.length ? '管理模型' : '配置模型';
     if (s.readOnlyDemo) {
       input.placeholder = '读取文件（只读演示）';
       const hint = thread.querySelector('.hint');

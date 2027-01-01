@@ -1,0 +1,104 @@
+/* 弹窗在原生顶层，抽屉切换断点后仍可交互。 */
+#settingsOpen:not([hidden]) {
+  display:flex; align-items:center; gap:10px; flex:none; margin-top:auto; padding:14px 18px;
+  background:var(--panel); color:var(--text); border:0; border-top:1px solid var(--line); font:inherit; cursor:pointer;
+}
+#settingsOpen:hover { background:var(--panel-2); }
+#settingsDialog::backdrop, #settingsPrompt::backdrop { background:rgb(0 0 0 / 46%); }
+#settingsDialog[open], #settingsPrompt[open] {
+  visibility:visible; pointer-events:auto;
+  --settings-accent:light-dark(#b53b05,#ffab7b);
+  --settings-tint:color-mix(in srgb,var(--settings-accent) 11%,var(--panel));
+  margin:auto; padding:0; border-radius:14px; border:1px solid var(--line);
+  background:var(--bg); color:var(--text); box-shadow:0 20px 70px #0003; font:13px/1.55 system-ui,sans-serif;
+}
+#settingsDialog[open] {
+  display:grid; grid-template-columns:16% minmax(0,1fr); grid-template-rows:auto minmax(0,1fr);
+  width:min(1040px,95vw); height:min(90dvh,850px); max-width:none; max-height:none; overflow:hidden;
+}
+#settingsDialog [hidden] { display:none !important; }
+#settingsDialog * { min-width:0; }
+#settingsDialog :is(button,input,select) {
+  background:var(--panel); color:var(--text); font:inherit; border:1px solid var(--line); border-radius:7px; padding:7px 10px;
+}
+#settingsDialog button { cursor:pointer; flex:none; }
+#settingsDialog button:disabled { opacity:.55; cursor:default; }
+#settingsDialog button:enabled:hover { border-color:var(--settings-accent); }
+#settingsDialog :focus-visible { outline:2px solid var(--settings-accent); outline-offset:-2px; }
+#settingsDialog :is(input:not([type=checkbox]),select) { width:100%; }
+#settingsDialog input[type=checkbox] { width:16px; height:16px; margin:0; accent-color:var(--settings-accent); }
+#settingsDialog :is(h2,h3) { font-size:16px; margin:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+#settingsDialog :is(small,label,#keyHint) { color:var(--muted); font-size:12px; }
+#settingsDialog [aria-invalid=true] { border-color:var(--err); outline-color:var(--err); }
+#settingsDialog .settings-row { display:flex; gap:8px; align-items:center; }
+.settings-heading, .settings-footer, #providerForm > .settings-row { padding:14px 20px; border-bottom:1px solid var(--line); }
+.settings-heading { grid-column:1/-1; justify-content:space-between; }
+#settingsDialog #settingsClose { border:0; background:transparent; font-size:22px; line-height:1; }
+#settingsNav, .settings-providers { padding:16px 10px; background:var(--panel); border-right:1px solid var(--line); overflow:auto; }
+#settingsNav, .settings-providers { display:flex; flex-direction:column; gap:8px; }
+#settingsDialog #settingsNav button { border:0; text-align:left; overflow-wrap:anywhere; }
+#settingsDialog :is([aria-current=true],[aria-pressed=true]) { color:var(--settings-accent); background:var(--settings-tint); font-weight:600; opacity:1; }
+#settingsPage { display:grid; grid-template-columns:26% minmax(0,1fr); grid-template-rows:minmax(0,1fr) auto; }
+#settingsExtension { overflow:auto; padding:20px; }
+.settings-providers > input { flex:none; }
+#providerList { overflow:auto; flex:1; min-height:42px; }
+#settingsDialog #providerList button { display:flex; align-items:center; justify-content:space-between; gap:4px; width:100%; border:0; }
+#providerList button span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#providerList small { flex:none; }
+#settingsDialog #providerList button:hover { background:var(--panel-2); }
+#settingsDialog #providerNew { border-style:dashed; }
+.settings-editor { overflow:auto; overscroll-behavior:contain; }
+#settingsEmpty { padding:clamp(20px,15dvh,160px) 16px 20px; text-align:center; }
+#settingsEmpty p { color:var(--muted); }
+.settings-name, #settingsStatus { flex:1; }
+#settingsDialog #providerDelete, #settingsDialog .failed { color:var(--err); }
+.settings-tabs { display:grid; grid-template-columns:1fr 1fr; margin:16px 20px; border:1px solid var(--line); background:var(--panel); border-radius:8px; padding:4px; }
+#settingsDialog .settings-tabs button { border:0; }
+#providerFields, #modelFields { padding:0 20px 20px; }
+#providerFields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+#providerFields > :nth-child(n+3) { grid-column:1/-1; }
+#providerFields label :is(input,select), #modelList label input:not([type=checkbox]) { display:block; margin-top:4px; font-size:13px; }
+#keySection { display:grid; gap:6px; }
+#keyState, #providerResult:not(.failed) { color:var(--settings-accent); }
+#providerResult { overflow-wrap:anywhere; }
+#keyHint:empty, #providerResult:empty { display:none; }
+#modelFields > small { display:block; margin:12px 0; }
+#modelList > div { display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:10px; padding:14px 0; border-top:1px solid var(--line); }
+#modelList .settings-row { grid-column:1/-1; }
+#modelList .settings-row label { display:flex; align-items:center; gap:8px; margin-right:auto; cursor:pointer; }
+.settings-footer { grid-column:1/-1; border:0; border-top:1px solid var(--line); padding-block:10px; }
+#settingsStatus { color:var(--muted); overflow-wrap:anywhere; max-height:12dvh; overflow:auto; }
+#settingsDialog :is(#providerSave,#settingsSaveContinue,#providerStart) { background:#bb4007; color:white; border:0; font-weight:600; padding-inline:18px; }
+#settingsDialog :is(#providerSave,#settingsSaveContinue,#providerStart):enabled:hover { background:#a53705; }
+#settingsPrompt[open] { padding:22px; width:min(400px,94vw); }
+#settingsPrompt .settings-row { justify-content:flex-end; flex-wrap:wrap; margin-top:24px; }
+@media(max-width:840px) {
+  #settingsDialog[open] { grid-template-columns:minmax(0,1fr); grid-template-rows:auto auto minmax(0,1fr); }
+  #settingsNav { flex-direction:row; border:0; border-bottom:1px solid var(--line); padding:5px 10px; }
+  #settingsPage { grid-template-columns:30% minmax(0,1fr); }
+  #providerFields { grid-template-columns:minmax(0,1fr); }
+  #modelList > div { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  #modelList > div > label:first-of-type { grid-column:1/-1; }
+}
+@media(max-width:620px) {
+  #settingsDialog[open] { width:96vw; height:96dvh; }
+  #settingsPage { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr) auto; }
+  .settings-heading, .settings-footer, #providerForm > .settings-row { padding:8px 12px; }
+  .settings-providers { display:grid; grid-template-columns:minmax(0,1fr) auto; padding:8px 12px; border:0; border-bottom:1px solid var(--line); }
+  .settings-providers label { display:none; }
+  #providerNew { grid-column:2; grid-row:1; }
+  #providerList { grid-column:1/-1; display:flex; gap:4px; align-items:center; }
+  #settingsDialog #providerList button { width:auto; max-width:80%; }
+  .settings-tabs { margin:8px 12px; }
+  #providerFields, #modelFields { padding:0 12px 12px; }
+  #settingsDialog :is(input,select) { font-size:16px; }
+  .settings-footer { flex-wrap:wrap; justify-content:flex-end; }
+  #settingsStatus:not(:empty) { flex-basis:100%; }
+}
+@media(max-height:500px) {
+  #settingsDialog[open] { display:block; overflow-y:auto; }
+  #settingsPage { display:block; }
+  .settings-editor { overflow:visible; }
+  #providerList { max-height:90px; }
+  .settings-footer { position:sticky; bottom:0; background:var(--bg); }
+}

@@ -136,7 +136,7 @@ export class VshRuntime extends Service {
   async modelSettings(operation:'list'|'discover'|'change', form:Record<string,unknown>={}) {
     await this.ready;
     if(this.disposed || !this.providers) throw new SettingsError('当前宿主不支持模型设置',403);
-    if(operation==='list') return this.providers.snapshot();
+    if(operation==='list') return {...this.providers.snapshot(),connections:this.connections()};
     if(operation==='discover') return this.providers.discover(form);
     if(this.active.size || this.journaling.size || this.compacting.size) throw new SettingsError('请等待正在运行的任务结束后再保存',409);
     const result=this.providers.change(form);
@@ -272,7 +272,7 @@ export class VshRuntime extends Service {
   }
 
   private defaultConnection(): string {
-    const id = this.config.connection?.id ?? this.resources.models.keys().next().value;
+    const id = this.providers?.defaultId || this.config.connection?.id || this.resources.models.keys().next().value;
     if (!id) throw Object.assign(new Error('请在设置中启用聊天模型'), {code:'VSH_E_MODEL_REQUIRED'});
     return id;
   }
@@ -357,6 +357,7 @@ export class VshRuntime extends Service {
 
   resourceSnapshot(): ResourceSnapshot {
     return { ...(this.piCommands.length ? { piCommands: structuredClone(this.piCommands) } : {}), ...this.profiles?.info(), revision: this.resources.revision, connections: this.connections(),
+      defaultId: this.providers?.defaultId || this.config.connection?.id || '',
       tools: [...this.resources.tools.map(tool => tool.name), ...this.piTools.filter(name => !this.profileAllowed || this.profileAllowed.has(name))], readOnlyDemo: !!this.config.readOnlyDemo };
   }
 
@@ -403,7 +404,7 @@ export class VshRuntime extends Service {
 
   connections() {
     // 只回报连接标识与端点主机，凭据引用名可以显示、值永远不显示。
-    return this.gateway.listConnections().map(({ id, baseUrl, modelId, credentialRef }) => ({ id, baseUrl, modelId, credentialRef, ...(this.providers?.name(credentialRef) ? {providerName:this.providers.name(credentialRef)} : {}) }));
+    return this.gateway.listConnections().map(({ id, baseUrl, modelId, credentialRef }) => ({ id, baseUrl, modelId, credentialRef, ...this.providers?.summary(id) }));
   }
 
   since(runId: RunId, seq: number): SequencedEvent[] {

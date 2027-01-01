@@ -160,6 +160,7 @@ interface Node3 {
   open: boolean;
   checked: boolean;
   focus(): void;
+  click(): void;
   showModal(): void;
   close(): void;
   value: string;
@@ -223,6 +224,7 @@ function makeNode(tag: string): Node3 {
     open: false,
     checked: false,
     focus() {},
+    click() { if (!node.disabled) node.dispatch('click'); },
     showModal() { node.open = true; },
     close() { node.open = false; },
     value: "",
@@ -557,6 +559,7 @@ async function loadPage(
     clearTimeout,
   };
   const sandbox = {
+    performance, structuredClone,
     document,
     window,
     fetch: window.fetch,
@@ -2563,12 +2566,12 @@ test('设置插件：发现、手动增删、保存、换端点校验、删除�
     const sample = crypto.randomUUID();
     fill('providerKey', sample);
     await click('providerDiscover');
-    assert.deepEqual(last(), { apiKey: sample, baseUrl: 'http://localhost:8080/v1', protocol: 'openai-completions' });
+    assert.deepEqual(last(), { noAuth:false, apiKey: sample, baseUrl: 'http://localhost:8080/v1', protocol: 'openai-completions' });
     assert.equal(node('modelList').children.length, 2);
     const checkbox = node('modelList').querySelector('input')!;
     checkbox.checked = true;
     checkbox.dispatch('change');
-    node('modelList').querySelectorAll('button')[1]!.dispatch('click');
+    node('modelList').children[1]!.querySelector('button')!.dispatch('click');
     fill('modelId', 'c');
     pressEnter(node('modelId'));
     await click('providerSave');
@@ -2577,8 +2580,11 @@ test('设置插件：发现、手动增删、保存、换端点校验、删除�
     assert.equal(last().revision, 0);
     assert.equal(node('providerKey').value, '');
     assert.equal(node('manageModels').textContent, '管理模型');
+    assert.equal(node('connSelect').value, '');
+    assert.equal(node('useDefault').hidden, false);
+    await click('useDefault');
     assert.equal(node('connSelect').value, 'p-a');
-    assert.equal(node('connSelect').children[0]!.textContent, '本机 · a');
+    assert.equal(node('connSelect').textContent, 'a');
     fill('input', '/model ');
     assert.equal(node('slashMenu').children.length, 2);
     fill('providerSearch', 'missing');
@@ -2598,7 +2604,7 @@ test('设置插件：发现、手动增删、保存、换端点校验、删除�
     fill('providerUrl', 'https://example.org/v1');
     await click('providerDiscover');
     assert.equal(page.attempts.length, 3);
-    fill('providerKey', 'test-secret-2');
+    fill('providerKey', crypto.randomUUID());
     conflict = true;
     await click('providerSave');
     assert.match(node('settingsStatus').textContent, /配置有变更/);
@@ -2608,16 +2614,16 @@ test('设置插件：发现、手动增删、保存、换端点校验、删除�
     confirm = true;
     await click('providerDelete');
     assert.deepEqual(last(), { action: 'delete', id: 'p', revision: 2 });
-    assert.equal(node('connSelect').children.length, 0);
+    assert.equal(node('connList').children.length, 0);
     assert.equal(node('connSelect').hidden, true);
-    assert.equal(node('manageModels').textContent, '配置模型');
+    assert.equal(node('configureModels').hidden, false);
     fill('input','等待配置的草稿');
     pressEnter(node('input'));
     await page.settle(5);
     assert.equal(node('input').value, '等待配置的草稿');
     assert.match(node('status').textContent, /草稿已保留/);
     assert.equal(node('slashMenu').children.length, 0);
-    assert.ok(!JSON.stringify([...storage]).includes('test-secret'));
+    assert.ok(!JSON.stringify([...storage]).includes(sample));
     fill('providerKey', 'transient');
     const restore = page.plugins.register({ slot: 'settings', id: 'replacement', mount() {} });
     assert.equal(node('settingsDialog').open, false);
@@ -2663,4 +2669,126 @@ test('设置读取失败后点击面板不关闭，允许输入并在重试后�
     assert.equal(dialog.open,true);
     page.fireWindowEvent('pagehide');
   }finally{await h.stop();}
+});
+
+test('模型浮层按供应商搜索，默认变化不影响当前会话，删除当前选择后禁止静默发送',async()=>{
+  const h=await startHttpHost();
+  try {
+    const storage=new Map<string,string>();
+    const a={id:'alpha',providerName:'甲方',providerId:'p1',modelId:'a',displayName:'一号',baseUrl:'http://localhost/v1'};
+    const b={...a,id:'beta',providerName:'乙方',providerId:'p2',modelId:'b',displayName:'二号'};
+    let connections=[a,b], defaultId='alpha';
+    const page=await loadPage(h,await h.loadPage(),storage,{
+      async intercept(to,_,next){
+        const reply=await next();
+        if(to==='/api/bootstrap' || to==='/api/resources/reload') reply.body=JSON.stringify({...JSON.parse(reply.body),connections,defaultId});
+        return reply;
+      },
+    });
+    const n=(id:string)=>page.byId.get(id)!;
+    const click=async(id:string)=>{n(id).click();await page.settle(30);};
+    const field=n('connSelect');
+    assert.equal(field.value,'alpha');
+    await click('connSelect');
+    assert.equal(n('connPopup').hidden,false);
+    assert.equal(n('connList').querySelectorAll('.conn-option').length,2);
+    assert.equal(n('connList').querySelectorAll('.conn-default').length,1);
+    const search=n('connSearch');search.value='乙方';search.dispatch('input');
+    assert.equal(n('connList').querySelectorAll('.conn-option').length,1);
+    pressEnter(search);
+    assert.equal(field.value,'beta');
+    assert.equal(n('connPopup').hidden,true);
+    await click('newSession');
+    assert.equal(field.value,'alpha');
+    defaultId='beta';
+    await click('reloadResources');
+    assert.equal(field.value,'alpha');
+    connections=[b];
+    await click('reloadResources');
+    assert.equal(field.value,'');
+    const input=n('input');input.value='不能自动发送';input.dispatch('input');pressEnter(input);
+    await page.settle(20);
+    assert.equal(page.attempts.some(x=>x.path==='/api/runs'),false);
+    assert.equal(input.value,'不能自动发送');
+    await click('useDefault');
+    assert.equal(field.value,'beta');
+    await click('connSelect');
+    await click('manageModels');
+    assert.equal(n('settingsDialog').open,true);
+    page.fireWindowEvent('pagehide');
+  }finally{await h.stop();}
+});
+
+test('设置子页切换尊重脏草稿、保存失败和离开检查，测试失败仍能保存', async () => {
+  const h = await startHttpHost();
+  try {
+    let saves = 0, allowed = false, disposed = false;
+    const page = await loadPage(h, await h.loadPage(), new Map(), {
+      async intercept(to, body, next) {
+        if (!to.startsWith('/api/settings/')) return next();
+        if (!body) return { status: 200, body: JSON.stringify({ revision: 0, providers: [] }) };
+        if (to.endsWith('/discover')) return { status: 502, body: JSON.stringify({ detail: '连接超时' }) };
+        if (++saves === 1) return { status: 409, body: JSON.stringify({ detail: '稍后再试' }) };
+        return { status: 200, body: JSON.stringify({ revision: 1, providers: [], connections: [] }) };
+      },
+    });
+    const api = page.plugins as unknown as { registerSettingsPage(def: object): () => void };
+    const unregister = api.registerSettingsPage({ id:'other',title:'其他',mount:()=>({
+      canLeave: async () => allowed, dispose(){disposed=true;},
+    }) });
+    const n = (id:string) => page.byId.get(id)!;
+    const click = async (id:string) => { n(id).click(); await page.settle(8); };
+    const fill = (id:string,value:string) => { n(id).value=value; n(id).dispatch('input'); };
+    await click('settingsOpen');
+    assert.equal(n('settingsEmpty').hidden,false);
+    await click('providerStart');
+    fill('providerName','本机');fill('providerUrl','http://localhost:8888');
+    n('providerNoAuth').checked=true;n('providerNoAuth').dispatch('change');
+    await click('providerTest');
+    assert.match(n('providerResult').textContent,/连接失败/);
+    assert.equal(n('providerSave').disabled,false);
+    await click('settingsClose');
+    assert.equal(n('settingsPrompt').open,true);
+    await click('settingsCancel');
+    assert.equal(n('providerName').value,'本机');
+    const other=()=>n('settingsNav').children[1]!.click();
+    other();await click('settingsSaveContinue');
+    assert.equal(n('settingsExtension').hidden,true);
+    assert.equal(n('providerName').value,'本机');
+    other();n('settingsSaveContinue').click();n('providerSave').click();await page.settle(10);
+    assert.equal(saves,2);
+    assert.equal(n('settingsExtension').hidden,false);
+    await click('settingsClose');assert.equal(n('settingsDialog').open,true);
+    allowed=true;await click('settingsClose');assert.equal(disposed,true);
+    unregister();await click('settingsOpen');await click('providerStart');fill('providerName','未保存');
+    await click('settingsClose');await click('settingsDiscard');
+    assert.equal(n('settingsDialog').open,false);assert.equal(saves,2);
+    page.fireWindowEvent('pagehide');
+  } finally {await h.stop();}
+});
+
+test('恢复启用原默认时清除脏态，但不覆盖用户手动指定的新默认', async () => {
+  const h = await startHttpHost();
+  try {
+    const models = ['a','b','c'];
+    const provider = { id:'p', name:'本机', baseUrl:'http://localhost/v1', protocol:'openai-completions', noAuth:true,
+      models, enabled:models, metadata:Object.fromEntries(models.map(uid=>[uid,{uid}])) };
+    const page = await loadPage(h, await h.loadPage(), new Map(), {
+      async intercept(to, _, next) {
+        if (to !== '/api/settings/providers') return next();
+        return {status:200,body:JSON.stringify({providers:[provider],revision:1,defaultId:'a',
+          connections:models.map(id=>({id,providerId:'p',modelId:id,baseUrl:provider.baseUrl}))})};
+      },
+    });
+    const n=(id:string)=>page.byId.get(id)!;
+    n('settingsOpen').click();await page.settle(10);n('modelsTab').click();
+    const rows=n('modelList').children;
+    const toggle=()=>{const box=rows[0]!.querySelector('input')!;box.checked=!box.checked;box.dispatch('change');};
+    toggle();assert.equal(n('providerSave').disabled,false);
+    toggle();assert.equal(n('providerSave').disabled,true);
+    toggle();rows[2]!.querySelectorAll('button')[1]!.click();toggle();
+    n('providerSave').click();await page.settle(10);
+    assert.equal(JSON.parse(page.attempts.at(-1)!.body).defaultModel,'c');
+    page.fireWindowEvent('pagehide');
+  } finally {await h.stop();}
 });

@@ -25,6 +25,8 @@ const SEEDS = [
 const EXTRA_LOCAL = [
   "tools/mock-model-server.mjs",
   "apps/web/public/index.html",
+  "apps/web/public/settings.css",
+  "apps/web/public/picker.css",
   "apps/web/public/ui-plugins.js",
   "apps/web/public/store.js",
   ...["workspace", "sessions", "chat", "approval", "settings"]

@@ -29,6 +29,8 @@ const STATIC: Record<string, string> = {
   ...Object.fromEntries(VIEWS.map(name =>
     [`/views/${name}/index.js`, `views/${name}/index.js`])),
   "/app.js": "app.js",
+  "/settings.css": "settings.css",
+  "/picker.css": "picker.css",
   "/styles.css": "styles.css",
 };
 

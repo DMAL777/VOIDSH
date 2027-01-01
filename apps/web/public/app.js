@@ -515,19 +515,41 @@ function manageModels() {
   if (open && !open.disabled && !open.hidden) open.click?.();
   else status('设置中心不可用，请检查设置插件是否启用');
 }
-function updateConnections({ connections, selected }) {
-  state.connections = connections;
-  state.connection = [selected, state.connection].find(id => connections.some(c => c.id === id))
-    ?? connections[0]?.id ?? '';
+// 选择按会话保存。空字符串表示曾经的选择已失效，不能当成首次配置。
+const modelChoices = new Map();
+const modelKey = () => `vsh.model.${state.session}`;
+function rememberModel(id) {
+  modelChoices.set(state.session, id);
+  try { localStorage.setItem(modelKey(), id); } catch {}
+}
+function restoreModel(fresh = false) {
+  let prior = modelChoices.get(state.session);
+  try { prior ??= localStorage.getItem(modelKey()); } catch {}
+  const chosen = fresh || prior == null ? state.defaultId : prior;
+  state.connection = state.connections.some(c => c.id === chosen) ? chosen : '';
+  if (state.connection || prior != null) rememberModel(state.connection);
   describeConnection();
+}
+function updateConnections({ connections, defaultId, selected }, initial = false) {
+  const prior = state.connection;
+  state.connections = connections;
+  const preferred = defaultId ?? selected;
+  state.defaultId = connections.some(c => c.id === preferred) ? preferred : connections[0]?.id ?? '';
+  if (initial) return restoreModel();
+  if (prior && !connections.some(c => c.id === prior)) {
+    rememberModel('');
+    status('当前模型已不可用，请重新选择');
+  }
+  restoreModel();
 }
 function selectConnection(id) {
   if (!state.connections.some(c => c.id === id)) return;
   state.connection = id;
+  rememberModel(id);
   describeConnection();
-  notify('chat');
+  if (state.status.includes('当前模型已不可用')) status('已切换模型');
 }
-function modelLabel(c) { return c.providerName ? `${c.providerName} · ${c.modelId}` : c.modelId; }
+function modelLabel(c) { return c.providerName ? `${c.providerName} · ${c.displayName || c.modelId}` : c.displayName || c.modelId; }
 builtin('help', '查看所有命令', () => commands.list().map(c => `/${c.name}  ${c.description}`).join('\n'));
 builtin('new', '在所选工作区新建会话', createSession);
 builtin('resume', '列出会话或按 ID 恢复', id => {
@@ -589,6 +611,7 @@ async function submit(mode = 'steer') {
   const prompt = state.draft.startsWith('//') ? state.draft.slice(1) : state.draft;
   if (!prompt.trim()) return;
   if (!state.connection) {
+    if (state.connections.length) return status('当前模型已不可用，请重新选择。草稿已保留');
     status('请在设置中启用聊天模型，草稿已保留');
     manageModels();
     return;
@@ -722,6 +745,7 @@ async function createSession() {
     const result = await api("/api/sessions", { method: "POST", body: JSON.stringify({ workspaceId: w?.id }) });
     if (!result?.session?.id) throw new Error("未取得会话编号");
     state.session = result.session.id;
+    restoreModel(true);
     listRevision++;
     sessionDates.set(state.session, result.session.createdAt);
     sessionCwds.set(state.session, result.session.cwd || w?.path || state.defaultCwd);
@@ -786,6 +810,7 @@ async function openSession(id) {
     conversationVersion += 1;
     resetSessionPanels();
     state.session = id;
+    restoreModel();
     if (data.session?.cwd) sessionCwds.set(id, data.session.cwd);
     showCwd();
     try { localStorage.setItem(SESSION_KEY, id); } catch {}
@@ -906,9 +931,8 @@ document.querySelector(".audit summary")?.addEventListener("click", async () => 
 
 function describeConnection() {
   const selected = state.connections.find(c => c.id === state.connection);
-  connectionSummary = selected ? `${modelLabel(selected)} · ${new URL(selected.baseUrl).host}` : "请在设置中添加并启用聊天模型";
+  connectionSummary = selected ? `${modelLabel(selected)} · ${new URL(selected.baseUrl).host}` : state.connections.length ? "当前模型已不可用，请重新选择" : "请在设置中添加并启用聊天模型";
   connLine.title = selected ? `${selected.id} · ${connectionSummary} · 凭据引用 ${selected.credentialRef}` : connectionSummary;
-  try { if (selected) localStorage.setItem('vsh.model', selected.id); } catch {}
   paintConnection();
   notify('chat');
 }
@@ -953,13 +977,7 @@ async function boot() {
     status(`未连接：${describeError(error)}`);
     return;
   }
-  state.connections = body.connections ?? [];
-  state.connection = state.connections[0]?.id ?? '';
-  try {
-    const prior = localStorage.getItem('vsh.model');
-    if (state.connections.some(c => c.id === prior)) state.connection = prior;
-  } catch {}
-  describeConnection();
+  updateConnections({connections:body.connections ?? [],defaultId:body.defaultId}, true);
   showCwd();
   for (const id of body.pendingSessions ?? []) pendingSessions.add(id);
   renderSessionList();
@@ -1054,7 +1072,7 @@ const ui = createUiPlugins(store, {
   chat: {
     submit, changeQueue, extractDraft, stop: stopRun, commands: commands.list,
     choices(name) {
-      if (name === 'model') return state.connections.map(c => ({ value: c.id, description: modelLabel(c) }));
+      if (name === 'model') return state.connections.map(c => ({ value: c.id, description: modelLabel(c) + (c.displayName && c.displayName !== c.modelId ? ` (${c.modelId})` : '') }));
       if (name === 'resume') return Array.from(store.snapshots.sessions().names, ([value, description]) => ({ value, description }));
       return [];
     },
@@ -1071,12 +1089,21 @@ const ui = createUiPlugins(store, {
       const result = await api('/api/settings/providers', { method: 'POST', body: JSON.stringify(fields) });
       if (!Array.isArray(result?.connections)) throw new Error('未收到更新后的连接列表，请重新打开设置核对');
       updateConnections(result);
+      try { localStorage.setItem('vsh.providers.changed', String(result.revision)); } catch {}
       return result;
     },
     describeError,
   },
 });
-window.VoidSH = Object.freeze({ ...ui.api, registerCommand: commands.registerCommand });
+window.VoidSH = Object.freeze({ ...ui.api, registerCommand: commands.registerCommand,
+  ...(typeof registerSettingsPage === 'function' ? { registerSettingsPage } : {}) });
+window.addEventListener('storage', async event => {
+  if (!state.ready || event.key !== 'vsh.providers.changed') return;
+  try {
+    const result = await api('/api/settings/providers');
+    if (Array.isArray(result.connections)) updateConnections(result);
+  } catch { status('模型配置已变更，暂时无法同步，请重载资源'); }
+});
 const disposers = ui.api.list().map(({ slot }) => builtinViews.get(slot).setup?.(ui.api, store));
 void refreshSessions();
 boot();

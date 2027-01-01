@@ -1,0 +1,97 @@
+.conn-row { position: relative; }
+.conn-row .hint { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conn-picker:not([hidden]) {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  gap: 4px;
+}
+.conn-picker button {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+  padding: 7px 10px;
+  white-space: nowrap;
+}
+.conn-picker button:disabled { cursor: not-allowed; }
+.conn-picker button:hover:not(:disabled), #connSelect[aria-expanded="true"] { background: var(--panel-2); }
+#connSelect {
+  position: relative;
+  padding-right: 28px;
+  min-width: 0;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 550;
+  background: var(--bg);
+}
+#connSelect::after {
+  content: '';
+  position: absolute;
+  right: 12px;
+  top: calc(50% - 2px);
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(-45deg);
+  opacity: .7;
+}
+#connSelect[aria-expanded="true"]::after { transform: translateY(-3px) rotate(135deg); }
+#connSelect.unavailable { color: var(--warn); }
+#useDefault, #configureModels { color: var(--accent); }
+#connPopup:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 8;
+  width: min(350px, 100%);
+  max-height: min(440px, 60dvh);
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 12px 38px #10182824, 0 2px 6px #1018280d;
+}
+#connSearch {
+  flex: none;
+  margin: 4px;
+  padding: 9px 11px;
+  min-width: 0;
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+#connSearch:focus { outline: none; border-color: var(--accent); }
+#connList { overflow-y: auto; overscroll-behavior: contain; scroll-padding: 6px; }
+.conn-group-name {
+  padding: 10px 10px 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.conn-picker .conn-option { display: flex; width: 100%; align-items: center; gap: 8px; text-align: left; padding-block: 9px; }
+.conn-option.active, .conn-option.active:hover:not(:disabled) { background: var(--accent-soft); }
+.conn-name { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.conn-name small { display: block; color: var(--muted); margin-top: 2px; font-size: 12px; }
+.conn-check { color: var(--accent); font-weight: 700; }
+.conn-default { color: var(--muted); border: 1px solid var(--line); background: var(--panel); padding: 1px 6px; border-radius: 6px; font-size: 11px; }
+#connEmpty { padding: 22px 6px; font-size: 13px; color: var(--muted); text-align: center; }
+#connPopup #manageModels { margin-top: 6px; padding: 9px 10px; border: 0; text-align: left; font-size: 13px; color: var(--accent); background: var(--bg); }
+#connPopup #manageModels:hover { background: var(--panel-2); }
+.slash-item strong { overflow-wrap: anywhere; }
+@media (max-width: 460px) {
+  #connSelect { max-width: min(100%, 50vw); }
+  #connSearch { font-size: 16px; }
+}

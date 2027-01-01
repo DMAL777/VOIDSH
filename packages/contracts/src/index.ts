@@ -166,6 +166,8 @@ export interface ModelConnectionSpec {
   baseUrl: string;
   modelId: string;
   credentialRef: string;
+  /** 仅允许回环连接显式免鉴权。 */
+  noAuth?: boolean;
   connectTimeoutMs: number;
   streamIdleTimeoutMs: number;
   /** 连接声明的模型窗口，不是实测余量。 */
@@ -189,8 +191,13 @@ export interface EgressRecord {
   at: string;
 }
 
-export type ConnectionSummary = Pick<ModelConnectionSpec, "id" | "baseUrl" | "modelId" | "credentialRef">;
+export type ConnectionSummary = Pick<ModelConnectionSpec, "id" | "baseUrl" | "modelId" | "credentialRef"> & {
+  providerId?: string;
+  providerName?: string;
+  displayName?: string;
+};
 export interface ResourceSnapshot {
+  defaultId?: string;
   piCommands?: { name: string; description: string }[];
   profile?: string;
   profiles?: string[];
@@ -234,9 +241,14 @@ export interface SessionSnapshot {
   /** 仅限本次 no-store 响应，不得落盘或写入事件。 */
   previews: Record<RequestId, string | null>;
 }
+export interface ModelMetadata {
+  uid?: string;
+  name?: string;
+  contextWindow?: number;
+}
 export interface HttpResponses {
   discovery: {models:string[]};
-  settings: {revision:number;providers:Array<{id:string;name:string;protocol:string;baseUrl:string;hasKey:boolean;models:string[];enabled:string[]}>;connections?:ConnectionSummary[];savedId?:string;selected?:string};
+  settings: {revision:number;defaultId:string;providers:Array<{id:string;name:string;protocol:string;baseUrl:string;hasKey:boolean;noAuth:boolean;metadata:Record<string,ModelMetadata>;models:string[];enabled:string[]}>;connections?:ConnectionSummary[];savedId?:string;selected?:string};
   bootstrap: BootstrapResponse;
   session: { connections: ConnectionSummary[] };
   connections: { connections: ConnectionSummary[] };

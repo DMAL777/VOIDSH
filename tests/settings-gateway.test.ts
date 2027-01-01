@@ -67,6 +67,33 @@ for (const protocol of ["openai-completions", "openai-responses"] as const) {
     assert.equal(events.at(-1)?.type, "done");
   });
 
+  test(`${protocol} 本机免鉴权的 Pi 请求、发现、探测均不取密钥且无鉴权头`, async t => {
+    const seen: unknown[] = [];
+    const spec = await local(t, (req, res) => {
+      seen.push([req.url, req.headers.authorization]);
+      if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'alpha' }] }));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(protocol === 'openai-responses'
+        ? 'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}\n\n'
+        : 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    });
+    const gw = new ModelGateway({ resolveCredential: () => assert.fail('不应取密钥') });
+    const localSpec = { ...spec, protocol, noAuth: true };
+    gw.addConnection(localSpec);
+    assert.deepEqual(await gw.discoverModels(localSpec), ['alpha']);
+    assert.deepEqual(await gw.probe(spec.id), { ok: true });
+    const { codes, events } = await chat(gw, spec);
+    assert.deepEqual(codes, []);
+    assert.equal(events.at(-1)?.type, 'done');
+    assert.deepEqual(seen, [['/v1/models', undefined], ['/v1/models', undefined],
+      [protocol === 'openai-responses' ? '/v1/responses' : '/v1/chat/completions', undefined]]);
+    for (const baseUrl of ['https://example.com', 'https://127.0.0.1.example.com']) {
+      const invalid = { ...localSpec, baseUrl, id: 'invalid' };
+      assert.throws(() => gw.addConnection(invalid), /回环/);
+      await assert.rejects(gw.discoverModels(invalid), /回环/);
+    }
+  });
+
   test(`${protocol} 和模型发现拒绝重定向、环境代理`, async t => {
     const hits: string[] = [];
     const spec = await local(t, (req, res) => {

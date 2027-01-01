@@ -80,6 +80,9 @@ export function parseConnection(spec: ModelConnectionSpec): GatewayConnection {
   if (hasPathAmbiguity(url.pathname)) {
     throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "连接路径含编码分隔符或点段歧义");
   }
+  if (spec.noAuth !== undefined && (typeof spec.noAuth !== "boolean" || (spec.noAuth && !isLoopback(url.hostname)))) {
+    throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "仅本机回环地址允许免鉴权");
+  }
   if (!https && !isLoopback(url.hostname)) {
     // 非回环的明文传输须单独评审（规划：优先使用校验证书的 HTTPS）。
     throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "非回环明文连接需单独评审");
@@ -101,7 +104,7 @@ export function parseConnection(spec: ModelConnectionSpec): GatewayConnection {
  * 以 127 开头的域名当成回环，从而放行明文非本机目标；`http://[::1]` 又因 URL.hostname
  * 带方括号而被误判为非回环。这里按字面量与点分段严格判定，不做 DNS 也不发请求。
  */
-function isLoopback(host: string): boolean {
+export function isLoopback(host: string): boolean {
   const name = host.replace(/^\[+|\]+$/g, "").toLowerCase();
   if (name === "localhost" || name === "::1") return true;
   const parts = name.split(".");
@@ -182,6 +185,23 @@ export class ModelGateway {
     return connection;
   }
 
+  /** 同步替换已授权的供应商连接；持久化冲突或注册失败时还原原对象及顺序。 */
+  replaceConnections(previous: string[], next: ModelConnectionSpec[], persist: () => void): void {
+    const before = new Map(this.connections);
+    try {
+      for (const id of previous) this.removeConnection(id);
+      for (const spec of next) {
+        if (this.connections.has(spec.id)) throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "连接 ID 冲突");
+        this.addConnection(spec);
+      }
+      persist();
+    } catch (error) {
+      this.connections.clear();
+      for (const [id, connection] of before) this.connections.set(id, connection);
+      throw error;
+    }
+  }
+
   removeConnection(id: string): void {
     this.connections.delete(id);
   }
@@ -221,6 +241,9 @@ export class ModelGateway {
    * OPENAI_CUSTOM_HEADERS 或冒名 authorization 污染的头，一个值都继承不过来。
    */
   private buildOutboundHeaders(connection: GatewayConnection, requireCredential: boolean): Record<string, string> {
+    if (connection.spec.noAuth && isLoopback(connection.allowed.host)) {
+      return { accept: OUTBOUND_ACCEPT, "content-type": OUTBOUND_CONTENT_TYPE };
+    }
     const headers = this.authHeaders(connection);
     if (requireCredential && !headers.authorization) throw new GatewayError("VSH_E_GATEWAY_UNAUTHORIZED", "未取得连接凭据");
     return { ...headers, accept: OUTBOUND_ACCEPT, "content-type": OUTBOUND_CONTENT_TYPE };
@@ -320,7 +343,8 @@ export class ModelGateway {
   streamFnFor(connectionId: string, onFailure?: (code: VshErrorCode, detail: string) => void): StreamFn {
     const connection = this.connection(connectionId);
     return (model, context, options) => {
-      const apiKey = this.options.resolveCredential(connection.spec.credentialRef);
+      // Pi 要求非空凭据；本机占位值只给 SDK，出口重建请求头时一律丢弃。
+      const apiKey = connection.spec.noAuth ? "local-no-auth" : this.options.resolveCredential(connection.spec.credentialRef);
       if (!apiKey) {
         onFailure?.("VSH_E_GATEWAY_UNAUTHORIZED", `凭据引用 ${connection.spec.credentialRef} 未解析到凭据`);
         throw new GatewayError("VSH_E_GATEWAY_UNAUTHORIZED", `凭据引用 ${connection.spec.credentialRef} 未解析到凭据`);
@@ -347,7 +371,7 @@ export class ModelGateway {
           abortFrom(new Error("connect timeout"));
         }, connection.spec.connectTimeoutMs);
         try {
-          const inner = this.controlledFetch(connection, controller.signal, onFailure);
+          const inner = this.controlledFetch(connection, controller.signal, onFailure, true);
           const response = await inner(input, init);
           if (!response.body) return response;
           armIdle();
@@ -406,7 +430,7 @@ export class ModelGateway {
     try {
       const response = await this.controlledFetch(connection, controller.signal, undefined, true)(endpoint.href, { method: "GET" });
       clearTimeout(timer);
-      if (!response.ok || !response.body) throw new GatewayError("VSH_E_GATEWAY_UNAVAILABLE", "模型列表请求失败");
+      if (!response.ok || !response.body) throw new GatewayError("VSH_E_GATEWAY_UNAVAILABLE", `模型列表请求失败（HTTP ${response.status}）`);
       // 限制整个列表的读取时间，避免上游靠持续少量发送无限占用连接。
       timer = setTimeout(() => controller.abort(), spec.streamIdleTimeoutMs);
       const bytes = new Uint8Array(2 * 1024 * 1024);
@@ -419,13 +443,18 @@ export class ModelGateway {
         bytes.set(value, size);
         size += value.byteLength;
       }
-      const result = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
+      let result;
+      try {
+        result = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
+      } catch {
+        throw new GatewayError("VSH_E_GATEWAY_UNAVAILABLE", "模型列表不是有效 JSON，请检查 /models 地址");
+      }
       if (!Array.isArray(result?.data)) throw new GatewayError("VSH_E_GATEWAY_UNAVAILABLE", "模型列表格式无效");
       const ids = new Set<string>();
       for (const row of result.data) {
         if (typeof row?.id !== "string") continue;
         const id = row.id.trim();
-        if (id && id.length <= 256) ids.add(id);
+        if (id && id.length <= 256 && !/[\x00-\x1f\x7f]/.test(id)) ids.add(id);
         if (ids.size === 5000) break;
       }
       return [...ids];

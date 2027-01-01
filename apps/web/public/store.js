@@ -5,7 +5,7 @@ function createStore() {
     sessionCwds: new Map(), search: '', workspaces: [], selected: '', defaultCwd: '', managing: false,
     note: '', failed: false, ready: false, title: '', path: '',
     queue: [], queueReady: false, queueSaving: false, queueError: '',
-    busy: false, commandOutput: '', draft: '', status: '空闲', connection: '', connections: [], readOnlyDemo: false,
+    busy: false, commandOutput: '', draft: '', status: '空闲', connection: '', defaultId: '', connections: [], readOnlyDemo: false,
     follow: true, focus: 0, messages: [], hint: true, approvals: new Map(),
   };
   const blocks = new Map(), calls = new Map(), listeners = new Map();
@@ -29,7 +29,7 @@ function createStore() {
   }
   const workspaces = () => state.workspaces.map(w => ({ ...w, sessionIds: [...w.sessionIds] }));
   const snapshots = {
-    settings: () => ({ ready: state.ready, readOnlyDemo: state.readOnlyDemo }),
+    settings: () => ({ connection:state.connection, defaultId:state.defaultId, ready: state.ready, readOnlyDemo: state.readOnlyDemo }),
     workspace() {
       const { selected, defaultCwd, managing, note, failed, ready, title, path } = state;
       return { selected, defaultCwd, managing, note, failed, ready, title, path, workspaces: workspaces() };
@@ -43,7 +43,7 @@ function createStore() {
       const { session, busy, draft, status, connection, connections, follow, focus, hint, messages, readOnlyDemo } = state;
       return { queue: state.queue.map(item => ({ ...item })), queueReady: state.queueReady,
         queueSaving: state.queueSaving, queueError: state.queueError,
-        commandOutput: state.commandOutput, session, busy, draft, status, connection, connections: connections.map(({ id, modelId, providerName }) => ({ id, modelId, providerName })),
+        commandOutput: state.commandOutput, session, busy, draft, status, connection, defaultId: state.defaultId, connections: connections.map(({ id, modelId, providerId, providerName, displayName }) => ({ id, modelId, providerId, providerName, displayName })),
         follow, focus, hint, readOnlyDemo, messages: messages.map(row => ({ ...row })) };
     },
     approval: () => Array.from(state.approvals.values(), row => JSON.parse(JSON.stringify(row))),

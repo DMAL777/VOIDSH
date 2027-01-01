@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VoidSH 本机界面</title>
 <link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/settings.css">
+<link rel="stylesheet" href="/picker.css">
 </head>
 <body>
 <div class="app" id="app">
@@ -58,44 +60,64 @@
       </button>
       <dialog closedby="closerequest" id="settingsDialog" aria-labelledby="settingsTitle">
         <div class="settings-row settings-heading">
-          <div><h2 id="settingsTitle">设置</h2><small>管理模型供应商和聊天模型</small></div>
-          <button id="settingsClose" aria-label="关闭设置" autofocus>×</button>
+          <h2 id="settingsTitle">设置</h2><button id="settingsClose" aria-label="关闭设置" autofocus>×</button>
         </div>
-        <div class="settings-category"><strong>模型</strong></div>
-        <div class="settings-providers" id="settingsProviders">
-          <label for="providerSearch">自定义供应商</label>
-          <input id="providerSearch" type="search" placeholder="搜索供应商或模型…" autocomplete="off">
-          <div id="providerList"></div>
-          <button id="providerNew">＋ 添加供应商</button>
+        <div id="settingsNav" role="navigation" aria-label="设置分类"></div>
+        <div id="settingsPage">
+          <div class="settings-providers" id="settingsProviders">
+            <label for="providerSearch">供应商</label>
+            <input id="providerSearch" type="search" placeholder="搜索供应商或模型…" autocomplete="off">
+            <div id="providerList"></div>
+            <button id="providerNew">＋ 添加供应商</button>
+          </div>
+          <div class="settings-editor" id="settingsEditor">
+            <div id="settingsEmpty" hidden>
+              <h3>添加你的第一个供应商</h3>
+              <p>填写 API 连接信息，再添加并启用聊天模型。</p>
+              <button id="providerStart">添加供应商</button>
+            </div>
+            <div id="providerForm">
+              <div class="settings-row">
+                <h3 class="settings-name" id="providerHeading"></h3>
+                <button id="modelNew">添加模型</button><button id="providerDelete">删除</button>
+              </div>
+              <div class="settings-tabs">
+                <button id="connectionTab" aria-controls="providerFields">连接与发现</button>
+                <button id="modelsTab" aria-controls="modelFields">聊天模型</button>
+              </div>
+              <div id="providerFields">
+                <label>供应商名称<input id="providerName" autocomplete="off" placeholder="例如 本地模型"></label>
+                <label>API 协议<select id="providerProtocol">
+                  <option value="openai-completions">openai-completions</option>
+                  <option value="openai-responses">openai-responses</option>
+                </select></label>
+                <label>端点地址 · Base URL<input id="providerUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8080/v1"></label>
+                <div class="settings-row" id="noAuthRow" hidden><input id="providerNoAuth" type="checkbox"><label for="providerNoAuth">本机服务无需鉴权</label></div>
+                <div id="keySection">
+                  <div class="settings-row"><label for="providerKey">密钥 · API Key</label><span id="keyState"></span><button id="providerKeyChange">更换</button><button id="providerKeyCancel">取消更换</button></div>
+                  <div class="settings-row" id="keyEntry"><input id="providerKey" type="password" autocomplete="off" spellcheck="false" aria-describedby="keyHint" placeholder="请输入新密钥"><button id="providerKeyToggle">显示</button></div>
+                  <span id="keyHint"></span>
+                </div>
+                <div class="settings-row"><button id="providerTest">测试连接</button><button id="providerDiscover">获取模型列表</button></div>
+                <div id="providerResult" role="status"></div>
+                <small>测试和获取都访问 /models。获取时保留已有配置，新发现的模型默认停用。也可以手动添加或先保存空供应商。</small>
+              </div>
+              <div id="modelFields" hidden>
+                <div class="settings-row"><input id="modelId" aria-label="模型 ID" placeholder="输入模型 ID" autocomplete="off" spellcheck="false"><button id="modelAdd">添加</button></div>
+                <small>手动添加后自动启用。上下文窗口可留空，填写时须为大于 4096 的安全整数。</small>
+                <input id="modelSearch" type="search" aria-label="搜索聊天模型" placeholder="搜索模型 ID 或显示名…" autocomplete="off">
+                <div id="modelList"></div>
+              </div>
+            </div>
+          </div>
+          <div class="settings-row settings-footer" id="settingsFooter"><div id="settingsStatus" role="status"></div><button id="settingsRetry" hidden>重新加载</button><button id="providerReset">取消修改</button><button id="providerSave">保存</button></div>
         </div>
-        <div class="settings-editor" id="settingsEditor">
-          <div class="settings-row">
-            <div class="settings-name"><small>自定义供应商</small><h3 id="providerHeading"></h3></div>
-            <button id="modelNew">添加模型</button><button id="providerDelete">删除</button>
-          </div>
-          <div class="settings-tabs">
-            <button id="connectionTab" aria-controls="providerFields">连接与发现</button>
-            <button id="modelsTab" aria-controls="modelFields">聊天模型</button>
-          </div>
-          <div id="providerFields">
-            <label>供应商名称<input id="providerName" autocomplete="off" placeholder="例如 本地模型"></label>
-            <label>API 协议<select id="providerProtocol">
-              <option value="openai-completions">openai-completions</option>
-              <option value="openai-responses">openai-responses</option>
-            </select></label>
-            <label>端点地址 · Base URL<input id="providerUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8080/v1"></label>
-            <label>密钥 · API Key<input id="providerKey" type="password" autocomplete="off" spellcheck="false" aria-describedby="keyHint"></label>
-            <small id="keyHint">更换地址或协议后需重新输入密钥。本机服务无需鉴权时可填任意占位值。</small>
-            <button id="providerDiscover">获取模型列表</button>
-            <small>从此端点的 /models 获取模型，保留已有选择。勾选需要的聊天模型后保存。</small>
-          </div>
-          <div id="modelFields" hidden>
-            <div class="settings-row"><input id="modelId" aria-label="模型 ID" placeholder="输入模型 ID" autocomplete="off" spellcheck="false"><button id="modelAdd">添加</button></div>
-            <small>勾选后可在聊天中选择。移除仅影响此供应商的本地配置。</small>
-            <div id="modelList"></div>
-          </div>
-        </div>
-        <div class="settings-row settings-footer"><div id="settingsStatus" role="status"></div><button id="settingsRetry" type="button" hidden>重新加载</button><button id="providerSave">保存</button></div>
+        <div id="settingsExtension" hidden></div>
+        <dialog id="settingsPrompt" closedby="closerequest" aria-labelledby="settingsPromptTitle">
+          <h3 id="settingsPromptTitle">有未保存的修改</h3>
+          <p>离开当前页面前，要保存这些修改吗？</p>
+          <div class="settings-row"><button id="settingsCancel" autofocus>取消</button><button id="settingsDiscard">放弃</button><button id="settingsSaveContinue">保存并继续</button></div>
+        </dialog>
       </dialog>
     </div>
     <!-- /view:settings -->
@@ -143,9 +165,17 @@
         <div id="slashOutput" class="slash-panel" hidden><button id="slashClose" type="button" aria-label="关闭命令结果">×</button><div id="slashText" role="status"></div></div>
         <textarea id="input" aria-controls="slashMenu" rows="2" aria-label="任务输入框" placeholder="输入 / 查看命令，Enter 发送，Shift + Enter 换行" autocomplete="off"></textarea>
         <div class="conn-row">
-          <label for="connSelect">聊天模型</label>
-          <select id="connSelect" disabled></select>
-          <button type="button" id="manageModels" hidden>配置模型</button>
+          <div id="connPicker" class="conn-picker">
+            <button type="button" id="connSelect" aria-haspopup="dialog" aria-expanded="false" aria-controls="connPopup" hidden></button>
+            <button type="button" id="useDefault" hidden>使用默认</button>
+            <button type="button" id="configureModels" hidden>＋ 配置模型</button>
+            <div id="connPopup" role="dialog" aria-label="选择聊天模型" hidden>
+              <input id="connSearch" role="combobox" aria-label="搜索模型或供应商" aria-controls="connList" aria-expanded="true" aria-autocomplete="list" placeholder="搜索模型或供应商" autocomplete="off" spellcheck="false">
+              <div id="connList" role="listbox" aria-label="聊天模型"></div>
+              <div id="connEmpty" role="status" hidden>没有匹配的模型</div>
+              <button type="button" id="manageModels" hidden>管理模型</button>
+            </div>
+          </div>
           <span class="hint">Shift + Enter 换行</span>
           <div class="buttons">
             <button id="send" class="primary" type="button">发送</button>
