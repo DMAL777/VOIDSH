@@ -2,6 +2,7 @@ import type { ChatMessage } from '@voidsh/contracts';
 import type { EnginePorts } from '@voidsh/engine-pi';
 import { PiSession, sessionView } from './pi-session.ts';
 
+import type { CompactOptions } from '../builtins/services/compaction.ts';
 export type Provider = { name?: string; baseUrl?: string; api?: string; models?: { id: string; name?: string; baseUrl?: string; api?: string }[] };
 export type Ask = (title: string, options: string[]) => Promise<boolean>;
 export type PiBindings = {
@@ -14,6 +15,7 @@ export type PiBindings = {
 export function makeContext(session: string, cwd: string, opts: PiBindings) {
   const state = opts.session ?? new PiSession();
   const { manager, ...metadata } = sessionView(state, session, cwd, opts.history ?? []);
+  const pending: CompactOptions[] = [];
   const notes: string[] = [], statuses = new Map<string, string>();
   const models = structuredClone(opts.models ?? []);
   const aliases = new Map<string, typeof models>();
@@ -50,6 +52,10 @@ export function makeContext(session: string, cwd: string, opts: PiBindings) {
       },
       signal: opts.signal, abort() { opts.abort?.(); }, isIdle: () => info.idle,
       isProjectTrusted: () => false, hasPendingMessages: () => false, getContextUsage: () => undefined,
+      compact(options: CompactOptions = {}) {
+        if (pending.length) throw Error('本次已请求压缩');
+        pending.push(options);
+      },
       getSystemPrompt: () => info.prompt, getSystemPromptOptions: () => ({ cwd }),
       newSession: (options?: unknown) => options ? Promise.reject(Error('仅支持空白会话')) : navigate(),
       switchSession: (id: string) => navigate(id),
@@ -71,6 +77,6 @@ export function makeContext(session: string, cwd: string, opts: PiBindings) {
       },
     };
   }
-  return { context, info, state, metadata, notes, statuses, notify, aliases, registerProvider };
+  return { context, pending, info, state, metadata, notes, statuses, notify, aliases, registerProvider };
 }
 export type PiContext = ReturnType<ReturnType<typeof makeContext>['context']>;

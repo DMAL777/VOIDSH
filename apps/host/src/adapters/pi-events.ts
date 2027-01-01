@@ -52,7 +52,7 @@ export function preloadedPiExtensions() { return installed.slice(); }
 export async function openPi(extensions: readonly PiExtension[], tools: ToolDescriptor[], session: string, cwd: string, discover = false, opts: PiBindings = {}) {
   const hooks = new Map<string, Hook[]>(), commands = new Map<string, Command>();
   const events = new EventEmitter();
-  const { context, metadata, state, info, notes, statuses, notify, aliases, registerProvider } = makeContext(session, cwd, opts);
+  const { context, pending, metadata, state, info, notes, statuses, notify, aliases, registerProvider } = makeContext(session, cwd, opts);
   const ctx = context();
   const extra: RegisteredTool<AuthorizationRequest>[] = [];
   const renderers = new Map<string, Renderer>();
@@ -229,7 +229,22 @@ ${JSON.stringify(args).slice(0,4096)}`,
     }
   } catch (error) { await close(); throw error; }
   return {
-    close, list, extra, report, info,
+    close, list, extra, report, info, pending,
+    async beforeCompact(preparation: Args, customInstructions: string, signal: AbortSignal) {
+      let summary: unknown;
+      for (const fn of hooks.get('session_before_compact') ?? []) {
+        const value = await fn({type:'session_before_compact', reason:'manual', willRetry:false, signal, customInstructions,
+          preparation:structuredClone(preparation), branchEntries:ctx.sessionManager.getBranch()},ctx) as
+          { cancel?: boolean; compaction?: { summary:string; firstKeptEntryId?: string } } | undefined;
+        if (value?.cancel) throw Error('扩展取消压缩');
+        if (value?.compaction) {
+          if (value.compaction.firstKeptEntryId !== undefined && value.compaction.firstKeptEntryId !== preparation.firstKeptEntryId) throw Error('扩展提出无效压缩边界');
+          if (typeof value.compaction.summary !== 'string') throw Error('扩展摘要无效');
+          summary = value.compaction.summary;
+        }
+      }
+      return summary;
+    },
     bindBash(fn: NonNullable<typeof runBash>) { runBash = fn; },
     start(send: (text: string) => void) {
       started = true;

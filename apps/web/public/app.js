@@ -461,6 +461,10 @@ builtin('model', '查看模型或按连接 ID 切换', id => {
   return `当前连接 ${id} · ${connectionSummary}`;
 }, true);
 builtin('tools', '查看当前工具清单', () => availableTools.join(' · ') || '当前未启用工具');
+builtin('compact', '用当前模型压缩历史，可指定重点或用 undo 撤销', args => {
+  status(args === 'undo' ? '正在撤销压缩' : '正在生成历史摘要…');
+  return api('/api/pi/command', { method:'POST', body:JSON.stringify({session:state.session, name:'compact', args, connection:state.connection}) });
+}, true);
 builtin('reload', '重新加载宿主资源', reloadResources);
 
 let executingCommand = false;

@@ -2,9 +2,10 @@ import type { ChatMessage, RunId, RunStatus, SessionId } from "@voidsh/contracts
 
 /** 仅拼接同会话、成功且无矛盾的完整轮次，异常历史仅传统计信息。 */
 export function buildHistory(messages: readonly ChatMessage[], session: SessionId, runId: RunId,
-  lookup: (id: RunId) => { sessionId: SessionId; status: RunStatus } | undefined) {
+  lookup: (id: RunId) => { sessionId: SessionId; status: RunStatus } | undefined, userIds?: string[]) {
   const textOf = (m: ChatMessage): string =>
     m.content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("");
+  const ids = new Map<string,string>();
   const byRun = new Map<RunId, { user?: string; assistant?: string }>();
   const contradicted = new Set<string>();
   let lastUserId: RunId | undefined;
@@ -18,7 +19,7 @@ export function buildHistory(messages: readonly ChatMessage[], session: SessionI
     if (text.trim() === "") continue;
     const slot = byRun.get(m.runId) ?? {};
     if (m.role === "user") {
-      if (slot.user === undefined) slot.user = text;
+      if (slot.user === undefined) { slot.user = text; if (userIds) ids.set(m.runId,m.id); }
       else if (slot.user !== text) contradicted.add(`${m.runId}\u0000user`);
     } else if (m.role === "assistant") {
       if (slot.assistant === undefined) slot.assistant = text;
@@ -42,6 +43,7 @@ export function buildHistory(messages: readonly ChatMessage[], session: SessionI
       continue;
     }
     if (pair.assistant === undefined) continue;
+    userIds?.push(ids.get(rid)!);
     history.push({ role: "user", text: pair.user }, { role: "assistant", text: pair.assistant });
   }
   const lastStatus = lastUserId === undefined ? undefined : lookup(lastUserId)?.status;

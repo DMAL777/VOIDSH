@@ -38,6 +38,7 @@ import type { PolicyFactory } from "./builtins/policy.ts";
 import { ProfileManager } from "./plugins.ts";
 import type { PluginConfig } from "./plugins.ts";
 import { bashTool, findBash } from './builtins/services/bash.ts';
+import { checkpointFor, prepareCompact, type CompactOptions } from './builtins/services/compaction.ts';
 import { buildHistory } from "./history.ts";
 import { buildSystemPrompt } from "./builtins/prompt.ts";
 
@@ -265,14 +266,48 @@ export class VshRuntime extends Service {
     return (await this.piCommandResult(session, name, args)).text;
   }
 
-  async piCommandResult(session: string, name: string, args: string, currentConnection?: string) {
+  private readonly journaling = new Map<RunId, SessionId>();
+  private readonly compacting = new Map<string, AbortController>();
+
+  private async compactSession(session: string, connection: string, options: CompactOptions, pi?: PiRun, undo = false) {
+    const controller = new AbortController();
+    try {
+      if (this.disposed || this.compacting.has(session) || [...this.journaling.values()].includes(session) || [...this.active.values()].some(run => run.session === session)) throw Error('会话忙');
+      if (!this.sessions.saveCompact || !this.sessions.latestCompact) throw Error('存储不支持压缩');
+      this.compacting.set(session, controller);
+      if (undo) return this.sessions.undoCompact?.(session) ? '已撤销最近一次压缩' : '没有可撤销的压缩';
+      const messages = await this.sessions.history(session);
+      const ids: string[] = [];
+      const { history } = buildHistory(messages,session,'',id => this.runs.get(id),ids);
+      const saved = this.sessions.latestCompact(session);
+      const signal = AbortSignal.any([controller.signal,AbortSignal.timeout(180000)]);
+      const { checkpoint, fromExtension, kept } = await prepareCompact(history,ids,saved,{
+        gateway:this.gateway, connection, signal, instructions:options.customInstructions ?? '',
+      },this.services.get('compaction'),pi);
+      signal.throwIfAborted();
+      if (this.disposed || this.sessions.latestCompact(session)?.id !== saved?.id) throw Error('压缩状态已改变');
+      this.sessions.saveCompact(session,checkpoint);
+      try { await pi?.report({type:'session_compact',reason:'manual',willRetry:false,fromExtension,
+        compactionEntry:{ ...checkpoint,type:'compaction',parentId:messages.at(-1)?.id ?? null }}); } catch { /* 已提交 */ }
+      try { await options.onComplete?.(checkpoint); } catch { /* 已提交 */ }
+      return `摘要已覆盖 ${checkpoint.count/2} 轮，保留最近 ${kept} 轮原文。可用 /compact undo 撤销。`;
+    } catch (error) {
+      try { await options.onError?.(error instanceof Error ? error : Error('压缩失败')); } catch { /* 不覆盖原错误 */ }
+      if (options.onError) return '压缩未完成，历史保持不变';
+      throw error;
+    } finally {
+      if (this.compacting.get(session) === controller) this.compacting.delete(session);
+    }
+  }
+
+  async piCommandResult(session: string, name: string, args: string, currentConnection?: string): Promise<{text:string; editor?:string | undefined; destination?:string; connection?:string}> {
     await this.ready;
-    if (this.disposed || !this.piCommands.some(c => c.name === name)) throw new Error('未知扩展命令');
+    if (this.disposed || (name !== 'compact' && !this.piCommands.some(c => c.name === name))) throw new Error('未知扩展命令');
     const cwd = await this.sessions.sessionCwd(session) ?? this.defaultCwd;
     this.workspacePolicy.assertSafe(cwd);
     let destination: string | undefined;
     const bindings = await this.piBindings(session, currentConnection);
-    const pi = await openPi(this.config.piExtensions!, this.resources.tools, session, cwd, false, {
+    const pi = await openPi(this.config.piExtensions ?? [], this.resources.tools, session, cwd, false, {
       ...bindings, ...(this.profileAllowed ? { allowed: this.profileAllowed } : {}),
       switchSession: async id => {
         if (destination || (id !== undefined && !(await this.sessionList()).includes(id))) return false;
@@ -281,10 +316,18 @@ export class VshRuntime extends Service {
       }, reload: () => this.reloadResources(),
     });
     try {
-      const text = await pi.command(name, args);
+      if (name === 'compact') {
+        try { return { text: await this.compactSession(session,currentConnection ?? this.config.connection.id,{customInstructions:args},pi,args.trim() === 'undo') }; }
+        catch (error) {
+          const reason = error instanceof Error && ['没有新的完整轮次','会话忙','扩展取消压缩','存储不支持压缩'].includes(error.message) ? error.message : '摘要生成或保存失败';
+          return { text:`${reason}，历史保持不变` };
+        }
+      }
+      let text = await pi.command(name, args);
       const selected = pi.info.model;
       const connection = selected && (selected.id !== bindings.current.id || selected.baseUrl !== bindings.current.baseUrl) ? [...this.resources.models].find(([,m]) =>
         m.id === selected.id && m.provider === selected.provider && m.baseUrl === selected.baseUrl)?.[0] : undefined;
+      if (pi.pending.length) text = [text, await this.compactSession(session,connection ?? currentConnection ?? this.config.connection.id,pi.pending.shift()!,pi)].filter(Boolean).join('\n');
       return { text, ...(connection ? { connection } : {}), ...(destination ? { destination } : {}), editor: pi.info.editor?.slice(0, 65536) };
     } finally { await pi.close(); }
   }
@@ -443,6 +486,7 @@ export class VshRuntime extends Service {
         connectionId = match[0]![0];
       }
     }
+    if (pi?.pending.length) await this.compactSession(session,connectionId,pi.pending.shift()!,pi);
     if (controller.signal.aborted) throw Error('Pi 已取消');
     let engine: Engine;
     try {
@@ -453,9 +497,13 @@ export class VshRuntime extends Service {
     }
     const messages = await this.sessions.history(session);
     if (this.disposed) throw new RuntimeUnavailableError();
-    this.runs.create(runId, session);
-    this.publish({ type: "run_started", runId, sessionId: session });
+    if (this.compacting.has(session)) throw Error('正在压缩会话');
     const context = buildHistory(messages, session, runId, id => this.runs.get(id));
+    const saved = checkpointFor(context.history,this.sessions.latestCompact?.(session));
+    if (saved) context.history = context.history.slice(saved.count);
+    this.runs.create(runId, session);
+    this.journaling.set(runId,session);
+    this.publish({ type: "run_started", runId, sessionId: session });
     // journal 落盘失败（recordRunStart / 用户消息 append）就地收口：不留 queued 占位、不发模型请求。
     let started = false;
     try {
@@ -477,7 +525,7 @@ export class VshRuntime extends Service {
       if (started) await this.writeFailure(runId, "VSH_E_STORAGE_WRITE_FAILED");
       this.runs.finish(runId, "failed", "VSH_E_STORAGE_WRITE_FAILED");
       throw error;
-    }
+    } finally { this.journaling.delete(runId); }
 
     if (this.disposed) throw new RuntimeUnavailableError();
     this.active.set(runId, { engine, controller, session, dispatcher });
@@ -486,7 +534,7 @@ export class VshRuntime extends Service {
     // 运行在后台进行；终态由 finish 唯一确定（终态之后的写入会被 registry 拒收）。
     if (handled) this.changeStatus(runId, 'running');
     const completion = handled ? Promise.resolve<RunOutcome>({ status: 'succeeded', text: '' }) :
-      engine.run({ runId, sessionId: session, prompt, ...context, systemPrompt }, controller.signal);
+      engine.run({ runId, sessionId: session, prompt, ...context, ...(saved ? {summary:saved.summary} : {}), systemPrompt }, controller.signal);
     void completion
       .then((outcome: RunOutcome) => {
         // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
@@ -505,11 +553,15 @@ export class VshRuntime extends Service {
         this.runs.finish(runId, "failed", "VSH_E_ENGINE_UNAVAILABLE");
       })
       .finally(() => {
-        release();
         this.active.delete(runId);
         if (!this.disposed) {
           dispatcher.releaseRun(runId);
         }
+        // 摘要请求不持有工具许可，只延长扩展实例的生命周期。
+        if (pi?.pending.length && !this.disposed && !controller.signal.aborted) {
+          return this.compactSession(session,connectionId,pi.pending.shift()!,pi).then(release, release);
+        }
+        release();
       });
 
     return runId;
@@ -593,6 +645,7 @@ export class VshRuntime extends Service {
     for (const interruptedId of this.runs.markUnfinishedInterrupted()) {
       void this.writeFailure(interruptedId, "VSH_E_ENGINE_UNAVAILABLE");
     }
+    for (const controller of this.compacting.values()) controller.abort();
     for (const [runId, run] of this.active) {
       run.controller.abort();
       run.engine.abort();

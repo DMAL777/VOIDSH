@@ -7,6 +7,7 @@ import type {
 } from "@voidsh/contracts";
 import type { RunJournalEntry, SessionRepository } from "@voidsh/core";
 
+import type { Checkpoint } from './compaction.ts';
 import { SQLiteWorkspaces } from "./workspace.ts";
 import type { WorkspaceRegistry } from "./workspace.ts";
 export { validateWorkspacePath } from "./workspace.ts";
@@ -30,6 +31,10 @@ const schema = `
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS compactions (
+    seq INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, payload TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS compaction_order ON compactions(session_id,seq);
   CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     payload TEXT NOT NULL
@@ -124,6 +129,19 @@ export class SQLiteStore implements SessionRepository {
 
   async deleteSession(id: SessionId): Promise<void> {
     this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
+  }
+
+  latestCompact(id: SessionId): Checkpoint | undefined {
+    const row = this.db.prepare('SELECT payload FROM compactions WHERE session_id=? ORDER BY seq DESC LIMIT 1').get(id);
+    return row ? JSON.parse(String(row.payload)) as Checkpoint : undefined;
+  }
+
+  saveCompact(id: SessionId, value: Checkpoint) {
+    this.db.prepare('INSERT INTO compactions(session_id,payload) VALUES (?,?)').run(id, JSON.stringify(value));
+  }
+
+  undoCompact(id: SessionId) {
+    return this.db.prepare('DELETE FROM compactions WHERE seq=(SELECT max(seq) FROM compactions WHERE session_id=?)').run(id).changes === 1;
   }
 
   async appendMessage(id: SessionId, message: ChatMessage): Promise<void> {

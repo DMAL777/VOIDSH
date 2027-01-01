@@ -2372,7 +2372,7 @@ test('斜杠命令：键盘补全、模型候选、插件撤销和转义发送',
     const type = (text: string) => { input.value = text; input.dispatch('input'); };
     const key = (key: string) => input.dispatch('keydown', { key, preventDefault() {} });
     const send = async (text: string) => { type(text); pressEnter(input); await page.settle(25); };
-    type('/'); assert.equal(menu.children.length, 7);
+    type('/'); assert.equal(menu.children.length, 8);
     key('ArrowDown'); key('Tab'); assert.equal(input.value, '/new ');
     type('/mo'); pressEnter(input, { isComposing: true }); assert.equal(input.value, '/mo');
     key('Tab'); assert.equal(input.value, '/model ');
@@ -2399,6 +2399,7 @@ test('斜杠命令：键盘补全、模型候选、插件撤销和转义发送',
     await send('/new'); await page.settle(80);
     await send('/resume ' + created); await page.settle(80);
     await send('/session'); assert.equal(node('slashText').textContent.split('\n')[0], created);
+    await send('/compact'); assert.match(node('slashText').textContent, /没有新的完整轮次/);
     await send('/tools'); assert.match(node('slashText').textContent, /read/);
     await send('/reload'); assert.ok(page.attempts.some(a => a.path === '/api/resources/reload'));
     assert.equal(submitAttempts(page), 0);

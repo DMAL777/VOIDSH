@@ -1018,3 +1018,79 @@ test('Pi 提供商只能映射已有模型，命令返回宿主连接 ID', async
     assert.deepEqual(seen,['model','thinking']);
   } finally { await h.stop(); }
 });
+
+
+test('手动压缩通过网关生成，重启后续聊只传摘要和近期历史，撤销恢复', async () => {
+  const storeDir = mkdtempSync(path.join(os.tmpdir(),'voidsh-compact-'));
+  let sent = '';
+  let h = await startHost({storeDir});
+  async function turn(text:string, session='a') {
+    assert.equal(await waitTerminal(h.runtime,await h.runtime.startRun(text,session)), 'succeeded');
+  }
+  try {
+    for (const prompt of ['旧内容甲','旧内容乙','近期丙','近期丁']) await turn(prompt);
+    const original = await h.runtime.history('a');
+    assert.match(await h.runtime.piCommand('a','compact','保留文件'), /覆盖 2 轮/);
+    assert.deepEqual(await h.runtime.history('a'),original);
+    assert.match(await h.runtime.piCommand('a','compact',''), /没有新的完整轮次/);
+    await h.stop();
+    h = await startHost({storeDir, services:{context:async messages=>{sent=JSON.stringify(messages); return messages;}}});
+    await turn('继续'); assert.match(sent,/历史摘要/); assert.match(sent,/近期丙/); assert.doesNotMatch(sent,/旧内容甲/);
+    await turn('独立','b'); assert.doesNotMatch(sent,/历史摘要|近期丙/);
+    assert.match(await h.runtime.piCommand('a','compact','undo'),/已撤销/);
+    await turn('还原'); assert.match(sent,/旧内容甲/); assert.doesNotMatch(sent,/历史摘要/);
+  } finally { await h.stop(); rmSync(storeDir,{recursive:true,force:true}); }
+});
+
+test('手动压缩支持 Pi 命令、事件替换、取消与失败回调', async () => {
+  const events:string[] = [];
+  let mode = 'cancel';
+  const h = await startHost({services:{compaction:async()=>{throw Error('failed');}},piExtensions:[pi=>{
+    pi.registerCommand('shrink',{handler(_,ctx){ctx.compact({customInstructions:'重点',onComplete:r=>{events.push(r.summary);},onError:()=>{events.push('error');}});}});
+    pi.on('session_before_compact', event=>{
+      events.push(String(event.customInstructions));
+      if(mode==='cancel') return {cancel:true};
+      if(mode==='replace') return {compaction:{summary:'替换成功'}};
+    });
+    pi.on('session_compact', event=>{events.push(String(event.fromExtension));});
+  }]});
+  try {
+    assert.equal(await waitTerminal(h.runtime,await h.runtime.startRun('第一轮','a')), 'succeeded');
+    for(mode of ['cancel','fail','replace']) await h.runtime.piCommand('a','shrink','');
+    assert.deepEqual(events,['重点','error','重点','error','重点','true','替换成功']);
+    assert.equal((await h.runtime.history('a')).length,2);
+  } finally {await h.stop();}
+});
+
+
+test('压缩时同会话互斥，增量摘要继承上次内容，失败不替换已有版本',async()=>{
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const started = deferred<void>();
+  const finish = deferred<string>();
+  const inputs:string[]=[];
+  const h = await startHost({services:{
+    engine:()=>({abort(){},async run(){return {status:'succeeded',text:'回复'};}}),
+    compaction:async ({previous,messages})=>{
+      inputs.push([previous,messages[0]?.text].join('/'));
+      if(inputs.length===1){started.resolve();return finish.promise;}
+      if(inputs.length===2) throw Error('模拟断流');
+      return '第二次';
+    },
+  }});
+  const turn=async(text:string)=>assert.equal(await waitTerminal(h.runtime,await h.runtime.startRun(text,'a')),'succeeded');
+  try {
+    await turn('甲');
+    const first=h.runtime.piCommand('a','compact','');await started.promise;
+    assert.match(await h.runtime.piCommand('a','compact',''),/会话忙/);
+    await assert.rejects(h.runtime.startRun('并发','a'),/正在压缩/);
+    finish.resolve('第一次');await first;
+    await turn('乙');
+    assert.match(await h.runtime.piCommand('a','compact',''),/失败/);
+    assert.match(await h.runtime.piCommand('a','compact',''),/覆盖 2 轮/);
+    assert.deepEqual(inputs,['/甲','第一次/乙','第一次/乙']);
+  }finally{finish.resolve('结束');await h.stop();}
+});

@@ -4,6 +4,7 @@ import { ModelGateway } from "@voidsh/model-gateway";
 import { FilePolicy } from "@voidsh/policy";
 import { ServiceRegistry } from "../../registry.ts";
 import type { ServiceFactories, ServiceOverrides } from "../../registry.ts";
+import { summarize } from './compaction.ts';
 import { transformContext } from "./context.ts";
 import { FileTools } from "./file-tools.ts";
 import { SQLiteStore } from "./session-store.ts";
@@ -13,6 +14,7 @@ const defaults: ServiceFactories = {
   gateway: options => new ModelGateway(options),
   engine: ports => new PiEngine(ports),
   context: transformContext,
+  compaction: summarize,
   workspace({ protectedDirs }) {
     const guard = new FilePolicy([], protectedDirs);
     return {
