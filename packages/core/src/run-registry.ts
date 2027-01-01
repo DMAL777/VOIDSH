@@ -3,6 +3,8 @@
  * 依赖边界：不引用 Pi / Cordis 等上游类型，不直接访问文件系统或网络（通过注入的 executor 委托）。
  */
 import type {
+  RunBudget,
+  RunUsage,
   RunId,
   RunStatus,
   Seq,
@@ -51,19 +53,45 @@ export interface PublishResult {
     | "VSH_E_FORGED_TERMINAL";
 }
 
-type EventSink = (session: SessionId, event: VshEvent) => void;
-
+type EventSink = (session: SessionId, event: VshEvent, entry: SequencedEvent) => void;
+type WindowLimits = { maxCompletedRuns?: number; maxCompletedEvents?: number };
+type Options = WindowLimits & { onBudget?: (runId: RunId) => void };
+interface Meter {
+  budget?: RunBudget;
+  deadline?: number;
+  timer?: ReturnType<typeof setTimeout>;
+  steps: number;
+  usage?: RunUsage;
+  settling?: boolean;
+}
 
 export class RunRegistry {
   private readonly onEvent: EventSink | undefined;
-
-  constructor(onEvent?: EventSink) {
+  private readonly options: Options;
+  constructor(onEvent?: EventSink, options: Options = {}) {
     this.onEvent = onEvent;
+    this.options = { ...options };
   }
 
   private readonly runs = new Map<RunId, RunRecord>();
-  /** 取消传播到模型与工具（规划：取消向模型和工具传播）。 */
-  private readonly budgets = new Map<RunId, number>();
+  private readonly meters = new WeakMap<RunRecord, Meter>();
+  // 只索引已派发完的终态；不改变 list() 的创建顺序，不截断单个 run 的续传历史。
+  private readonly completed = new Map<RunId, number>();
+  private completedEvents = 0;
+
+  evictCompleted(limits: WindowLimits = {}): RunId[] {
+    const count = limits.maxCompletedRuns ?? this.options.maxCompletedRuns ?? 128;
+    const events = limits.maxCompletedEvents ?? this.options.maxCompletedEvents ?? 20_000;
+    const removed: RunId[] = [];
+    for (const [id, size] of this.completed) {
+      if (this.completed.size <= count && this.completedEvents <= events) break;
+      this.completed.delete(id);
+      this.completedEvents -= size;
+      this.runs.delete(id);
+      removed.push(id);
+    }
+    return removed;
+  }
   /**
    * 实时订阅者。事件只在一处入账（本类），推送也就挂在这一处：
    * 绕过入账点另发一份实时叙述，迟早与 since 的续传分叉（M0-C2 的成因）。
@@ -84,7 +112,8 @@ export class RunRegistry {
    * 返回的退订函数重复调用无害。
    */
   observe(runId: RunId, observer: RunObserver): () => void {
-    if (!this.runs.has(runId)) return () => {};
+    const record = this.runs.get(runId);
+    if (!record || record.terminal) return () => {};
     let set = this.observers.get(runId);
     if (!set) {
       set = new Set();
@@ -93,7 +122,7 @@ export class RunRegistry {
     set.add(observer);
     return () => {
       const current = this.observers.get(runId);
-      if (!current) return;
+      if (!current || current !== set) return;
       current.delete(observer);
       if (current.size === 0) this.observers.delete(runId);
     };
@@ -117,17 +146,18 @@ export class RunRegistry {
    * 把已入账的事件交给订阅者。一个订阅者抛错不影响其余订阅者，也不影响任务；
    * 计数留下痕迹。回调里又产生的事件排在当前批之后同步送达，层数封顶，不会无限递归。
    */
-  private dispatch(runId: RunId, events: readonly SequencedEvent[]): void {
-    const set = this.observers.get(runId);
-    if (!set || set.size === 0 || events.length === 0) return;
+  private dispatch(runId: RunId, events: readonly SequencedEvent[], before?: () => void): void {
     if (this.dispatching.has(runId)) {
       const nested = this.nestedEvents.get(runId) ?? [];
       nested.push(...events);
       this.nestedEvents.set(runId, nested);
+      before?.();
       return;
     }
     this.dispatching.add(runId);
     try {
+      // 持久化钩子与预算收尾也可能同步重入；先排好实时顺序，再执行它们。
+      before?.();
       let batch: SequencedEvent[] = [...events];
       // 单轮最多推 `dispatchBatches` 批：订阅者不断回写时不把派发变成死循环。
       for (let round = 0; batch.length > 0 && round < this.dispatchBatches; round += 1) {
@@ -168,7 +198,6 @@ export class RunRegistry {
   /** 把上一轮打满上限时留下的事件继续按序推出去（每个微任务一轮）。 */
   private drainDeferred(runId: RunId): void {
     const pending = this.takeNested(runId);
-    if (pending.length === 0) return;
     // 让步期间这个 run 保持在「派发中」：新入账的事件排在队列后面，不打乱顺序。
     // 续推前必须摘掉标记，否则 dispatch 会把这批事件再塞回队列，永远推不出去。
     this.dispatching.delete(runId);
@@ -181,11 +210,15 @@ export class RunRegistry {
    * 否则终态叙述会留在队列里没人推。
    */
   private retireObservers(runId: RunId): void {
-    if (!this.runs.get(runId)?.terminal) return;
+    const record = this.runs.get(runId);
+    if (!record?.terminal) return;
     this.observers.delete(runId);
+    this.completed.set(runId, record.events.length);
+    this.completedEvents += record.events.length;
+    this.evictCompleted();
   }
 
-  create(runId: RunId, sessionId: SessionId, budgetTokens?: number): RunRecord {
+  create(runId: RunId, sessionId: SessionId, budget?: number | RunBudget): RunRecord {
     if (this.runs.has(runId)) throw new Error(`run ${runId} already exists`);
     const record: RunRecord = {
       runId,
@@ -199,12 +232,21 @@ export class RunRegistry {
       closing: false,
       cancelRequested: false,
     };
-    if (budgetTokens !== undefined) this.budgets.set(runId, budgetTokens);
     this.runs.set(runId, record);
+    this.meters.set(record, { steps: 0 });
+    if (budget !== undefined && !this.armBudget(runId, budget)) {
+      this.runs.delete(runId);
+      throw new RangeError("invalid run budget");
+    }
     return record;
   }
 
   get(runId: RunId): RunRecord | undefined {
+    const size = this.completed.get(runId);
+    if (size !== undefined) {
+      this.completed.delete(runId);
+      this.completed.set(runId, size);
+    }
     return this.runs.get(runId);
   }
 
@@ -217,7 +259,7 @@ export class RunRegistry {
    * 向指定 run 追加一条事件。四条门（规划 §4 终态唯一、叙述不外泄）：
    * - 事件自带的 runId 必须与目标一致：不能把叙述写进别的任务（串台会污染审计与续传）。
    * - 终态叙述只能由 finish() 写：run_finished 与携带终态的 run_status 都拒收，不给旁路。
-   * - closing（取消/中断正在入账）与 terminal 之后不再往该 run 的叙述追加任何东西；
+   * - closing 与 terminal 后不再追加事件；仅预算收尾钩子能在 abort 前补写审批拒绝；
    *   notice 算「已接受」但不入流、不占序号——连接级诊断照常送达，任务叙述本身不再增删。
    */
   publish(runId: RunId, event: VshEvent): PublishResult {
@@ -227,22 +269,28 @@ export class RunRegistry {
     if (event.type === "run_finished" || (event.type === "run_status" && isTerminal(event.status))) {
       return { accepted: false, code: "VSH_E_FORGED_TERMINAL" };
     }
-    if (record.closing || record.terminal) {
+    const meter = this.meters.get(record)!;
+    const denial = meter.settling && event.type === "authorization_decided" && event.decision === "denied";
+    if (record.terminal || (record.closing && !denial) || (!denial && this.expired(record))) {
       if (event.type === "notice") return { accepted: true };
       return { accepted: false, code: "VSH_E_LATE_WRITE_REJECTED" };
     }
-    record.seq += 1;
-    const sequenced: SequencedEvent = { seq: record.seq, at: new Date().toISOString(), event };
-    record.events.push(sequenced);
-    // 订阅者可能同步取消运行，先通知持久化观察者。
-    this.onEvent?.(record.sessionId, event);
-    // 入账即派发：实时推送与续传读的是同一个对象、同一个序号。
-    this.dispatch(record.runId, [sequenced]);
-    return { accepted: true, seq: record.seq, sequenced };
+    const sequenced = this.append(record, event);
+    const over = event.type === "message_end" && this.account(meter, event.usage, event.stopReason === "toolUse");
+    this.dispatch(record.runId, [sequenced], () => {
+      if (over) record.closing = true;
+      this.persist(record, sequenced);
+      if (over) this.exhaust(record);
+    });
+    return { accepted: true, seq: sequenced.seq, sequenced };
   }
 
-  /** 终态叙述的唯一写入口：调用方必须已把记录置为 closing，迟到写入才会被挡在外面。 */
-  private appendClosing(record: RunRecord, event: VshEvent): SequencedEvent {
+  private persist(record: RunRecord, entry: SequencedEvent): void {
+    try { this.onEvent?.(record.sessionId, entry.event, entry); }
+    catch { this.observerFailures += 1; }
+  }
+
+  private append(record: RunRecord, event: VshEvent): SequencedEvent {
     record.seq += 1;
     const sequenced: SequencedEvent = { seq: record.seq, at: new Date().toISOString(), event };
     record.events.push(sequenced);
@@ -261,17 +309,31 @@ export class RunRegistry {
   ): boolean {
     if (!isTerminal(status)) return false;
     record.closing = true;
+    const meter = this.meters.get(record)!;
+    clearTimeout(meter.timer);
+    delete meter.timer;
+    if (options?.notice === "VSH_E_BUDGET_EXCEEDED" && status === "failed") {
+      meter.settling = true;
+      try { this.options.onBudget?.(record.runId); }
+      catch { this.observerFailures += 1; }
+      finally { meter.settling = false; }
+    }
     const closingEvents: SequencedEvent[] = [];
     if (options?.abortError) record.abort.abort(options.abortError);
     if (options?.notice) {
-      closingEvents.push(this.appendClosing(record, { type: "notice", runId: record.runId, level: "info", code: options.notice }));
+      closingEvents.push(this.append(record, { type: "notice", runId: record.runId, level: "info", code: options.notice }));
     }
-    closingEvents.push(this.appendClosing(record, { type: "run_finished", runId: record.runId, status, ...(reason ? { reason } : {}) }));
+    closingEvents.push(this.append(record, {
+      type: "run_finished", runId: record.runId, status, ...(reason ? { reason } : {}),
+      ...(meter.steps ? { steps: meter.steps } : {}), ...(meter.usage ? { usage: meter.usage } : {}),
+    }));
     record.status = status;
     record.terminal = true;
     record.finishedAt = new Date().toISOString();
     // 顺序要紧：终态标记先立起来，再通知订阅者。回调里回查状态时看到的必须是终态。
-    this.dispatch(record.runId, closingEvents);
+    this.dispatch(record.runId, closingEvents, () => {
+      for (const entry of closingEvents) this.persist(record, entry);
+    });
     return true;
   }
 
@@ -289,7 +351,7 @@ export class RunRegistry {
   }
 
   since(runId: RunId, seq: Seq): SequencedEvent[] {
-    return this.runs.get(runId)?.events.filter((e) => e.seq > seq) ?? [];
+    return this.get(runId)?.events.filter((e) => e.seq > seq) ?? [];
   }
 
   /**
@@ -313,6 +375,7 @@ export class RunRegistry {
     const record = this.runs.get(runId);
     if (!record || record.closing || record.terminal) return false;
     if (record.cancelRequested && status !== "cancelled") return false;
+    if (this.expired(record)) return false;
     return this.close(record, status, reason);
   }
 
@@ -328,7 +391,79 @@ export class RunRegistry {
   }
 
   budget(runId: RunId): number | undefined {
-    return this.budgets.get(runId);
+    const record = this.runs.get(runId);
+    return record && this.meters.get(record)?.budget?.maxTokens;
+  }
+
+  /** 持久化 run 成功后再启动计时；已绑定的预算不能被重置或延长。 */
+  armBudget(runId: RunId, budget: number | RunBudget): boolean {
+    const record = this.runs.get(runId);
+    if (!record || record.closing || record.terminal) return false;
+    const meter = this.meters.get(record)!;
+    const limits = typeof budget === "number" ? { maxTokens: budget } : { ...budget };
+    const ms = limits.timeoutMs;
+    if (meter.budget || (ms !== undefined && ms > 2_147_483_647)) return false;
+    for (const n of [ms, limits.maxTokens, limits.maxSteps]) {
+      if (n !== undefined && (!Number.isSafeInteger(n) || n <= 0)) return false;
+    }
+    meter.budget = limits;
+    if (ms !== undefined) {
+      meter.deadline = performance.now() + ms;
+      meter.timer = setTimeout(() => {
+        if (!record.closing && !record.terminal) this.exhaust(record);
+      }, ms);
+    }
+    return true;
+  }
+
+  /** 引擎返回后先结算超时，再停表；宿主异步落库耗时不计入运行预算。 */
+  stopClock(runId: RunId): void {
+    const record = this.runs.get(runId);
+    if (!record || record.closing || record.terminal || this.expired(record)) return;
+    const meter = this.meters.get(record)!;
+    clearTimeout(meter.timer);
+    delete meter.timer;
+    delete meter.deadline;
+  }
+
+  private exhaust(record: RunRecord): void {
+    const code = "VSH_E_BUDGET_EXCEEDED";
+    this.close(record, "failed", code, { abortError: new Error(code), notice: code });
+  }
+
+  private expired(record: RunRecord): boolean {
+    const deadline = this.meters.get(record)?.deadline;
+    if (deadline === undefined || performance.now() < deadline) return false;
+    this.exhaust(record);
+    return true;
+  }
+
+  /** 每次请求模型前扣一步；恰好用尽额度可以正常回答，但不能再开始下一步。 */
+  beforeStep(runId: RunId): boolean {
+    const record = this.runs.get(runId);
+    if (!record || record.closing || record.terminal || this.expired(record)) return false;
+    const meter = this.meters.get(record)!;
+    if (meter.steps >= (meter.budget?.maxSteps ?? Infinity) ||
+        (meter.usage?.totalTokens ?? 0) >= (meter.budget?.maxTokens ?? Infinity)) {
+      this.exhaust(record);
+      return false;
+    }
+    meter.steps += 1;
+    return true;
+  }
+
+  private account(meter: Meter, usage: RunUsage | undefined, toolUse: boolean): boolean {
+    if (usage && Number.isSafeInteger(usage.totalTokens) && usage.totalTokens > 0) {
+      const sum = meter.usage ??= { totalTokens: 0 };
+      sum.totalTokens += usage.totalTokens;
+      for (const key of ["inputTokens", "outputTokens"] as const) {
+        const n = usage[key];
+        if (n !== undefined && Number.isSafeInteger(n) && n >= 0) sum[key] = (sum[key] ?? 0) + n;
+      }
+    }
+    const total = meter.usage?.totalTokens ?? 0;
+    const max = meter.budget?.maxTokens ?? Infinity;
+    return total > max || (toolUse && (total >= max || meter.steps >= (meter.budget?.maxSteps ?? Infinity)));
   }
 
   /**

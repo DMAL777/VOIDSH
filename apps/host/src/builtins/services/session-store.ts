@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   ApprovalRecord, AuthorizationDecision, AuthorizationRequest, ChatMessage,
-  RequestId, RunId, RunStatus, SessionId, SessionMetadata, VshErrorCode,
+  RequestId, RunId, RunStatus, RunUsage, SequencedEvent, SessionId, SessionMetadata, VshErrorCode, VshEvent,
 } from "@voidsh/contracts";
 import type { RunJournalEntry, SessionRepository } from "@voidsh/core";
 
@@ -24,6 +24,65 @@ const selectSessions = `SELECT s.*, w.cwd FROM sessions s
 function metadata(row: Record<string, unknown>): SessionMetadata {
   return { id: String(row.id), createdAt: String(row.createdAt), updatedAt: String(row.updatedAt),
     ...(typeof row.cwd === "string" ? { cwd: row.cwd } : {}) };
+}
+
+export type ToolTrace = { runId: RunId; seq: number; at: string; callId: string } & (
+  | { type: 'tool_requested'; tool: string }
+  | { type: 'tool_finished'; ok: boolean }
+);
+
+type StoredRun = RunJournalEntry & { lastSeq: number };
+const selectRuns = `SELECT run_id AS runId, session_id AS sessionId, status, reason, reply,
+  (SELECT json_extract(payload, '$.stopReason') FROM messages m WHERE m.session_id = r.session_id
+   AND json_extract(payload, '$.role') = 'assistant' AND json_extract(payload, '$.runId') = r.run_id
+   ORDER BY seq DESC LIMIT 1) AS stopReason,
+  coalesce((SELECT max(seq) FROM run_events WHERE run_id=r.run_id),0) AS lastSeq FROM runs r`;
+
+function storedRun({ runId, sessionId, status, reason, reply, stopReason, lastSeq }: Record<string, unknown>): StoredRun {
+  return { runId, sessionId, status, lastSeq, ...(reason ? { reason } : {}),
+    ...(reply ? { assistantText: reply } : {}), ...(stopReason ? { stopReason } : {}) } as StoredRun;
+}
+
+function counter(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function usageFields(usage?: RunUsage) {
+  if (!usage || !counter(usage.totalTokens)) return {};
+  const { totalTokens, inputTokens, outputTokens } = usage;
+  return { usage: { totalTokens, ...(counter(inputTokens) && { inputTokens }), ...(counter(outputTokens) && { outputTokens }) } };
+}
+
+// 工具名称及调用 ID 可能来自模型，拒绝路径、自由文本、对象及常见凭据形状。
+function label(value: string): string {
+  return typeof value === 'string' && /^[\p{L}\p{N}_.:@|~-]{1,256}$/u.test(value) &&
+    !/(?:sk-[\w-]{16,}|AKIA[\dA-Z]{16}|gh[pousr]_|github_pat_|xox[baprs]-|eyJ[\w-]+\.)/i.test(value) ? value : '[redacted]';
+}
+
+// 不序列化上游对象。新增类型必须显式选择可持久化字段，实时预览/目标/摘要均不入账。
+function archiveEvent(e: VshEvent): VshEvent {
+  const { type, runId } = e;
+  switch (type) {
+    case 'run_started': return { type, runId, sessionId: e.sessionId };
+    case 'run_status': return { type, runId, status: e.status };
+    case 'queue_changed': return { type, runId };
+    case 'queue_consumed': return { type, runId, id: e.id, mode: e.mode, text: '' };
+    case 'message_start': return { type, runId, messageId: e.messageId };
+    case 'text_delta': case 'thinking_delta': return { type, runId, messageId: e.messageId, delta: '' };
+    case 'message_end': return { type, runId, messageId: e.messageId, stopReason: e.stopReason, ...usageFields(e.usage) };
+    case 'tool_requested': return { type, runId, callId: label(e.callId), tool: label(e.tool), argsSummary: '' };
+    case 'tool_finished': return { type, runId, callId: label(e.callId), ok: e.ok, summary: '' };
+    case 'file_change': return { type, runId, callId: label(e.callId), kind: e.kind, bytes: e.bytes, recoverable: e.recoverable, target: '' };
+    case 'authorization_required': {
+      const { id, callId, capability, operation, issuedAt, expiresAt } = e.request;
+      return { type, runId, request: { id, runId, callId: label(callId), capability: label(capability),
+        operation: label(operation), issuedAt, expiresAt, normalizedTarget: '', argsDigest: '' } };
+    }
+    case 'authorization_decided': return { type, runId, requestId: e.requestId, decision: e.decision };
+    case 'notice': return { type, runId, level: e.level, code: e.code };
+    case 'run_finished': return { type, runId, status: e.status, ...(e.reason && { reason: e.reason }),
+      ...usageFields(e.usage), ...(counter(e.steps) && { steps: e.steps }) };
+  }
 }
 
 const schema = `
@@ -55,6 +114,22 @@ const schema = `
     run_id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     status TEXT NOT NULL, reason TEXT, reply TEXT
   );
+  CREATE TABLE IF NOT EXISTS run_events (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK(seq > 0), at TEXT NOT NULL, payload TEXT NOT NULL,
+    chars INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id, seq)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS tool_traces (
+    run_id TEXT NOT NULL, seq INTEGER NOT NULL, call_id TEXT NOT NULL,
+    tool TEXT, ok INTEGER, PRIMARY KEY(run_id, seq),
+    FOREIGN KEY(run_id, seq) REFERENCES run_events(run_id, seq) ON DELETE CASCADE
+  ) WITHOUT ROWID;
+  CREATE TRIGGER IF NOT EXISTS trace_tool AFTER INSERT ON run_events
+    WHEN json_extract(NEW.payload, '$.type') IN ('tool_requested','tool_finished') BEGIN
+    INSERT INTO tool_traces(run_id, seq, call_id, tool, ok) VALUES
+      (NEW.run_id, NEW.seq, json_extract(NEW.payload, '$.callId'),
+       json_extract(NEW.payload, '$.tool'), json_extract(NEW.payload, '$.ok'));
+  END;
   CREATE TABLE IF NOT EXISTS run_queue (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, payload TEXT NOT NULL
   );
@@ -216,16 +291,82 @@ export class SQLiteStore implements SessionRepository {
     if (!result.changes) throw new Error("missing run");
   }
 
+  appendRunEvent({ seq, at, event }: SequencedEvent): void {
+    if (!event.runId || !counter(seq) || !seq) throw new Error('invalid run event');
+    const chars = event.type === 'text_delta' ? event.delta.length : 0;
+    this.db.prepare(`INSERT INTO run_events(run_id,seq,at,payload,chars) VALUES(?,?,?,?,?)`)
+      .run(event.runId, seq, at, JSON.stringify(archiveEvent(event)), chars);
+  }
+
+  readToolTraces(run: RunId): ToolTrace[] {
+    return this.db.prepare(`SELECT seq, at, call_id, tool, ok FROM tool_traces JOIN run_events USING(run_id,seq)
+      WHERE run_id=? ORDER BY seq`).all(run).map(row => ({
+        runId: run, seq: Number(row.seq), at: String(row.at), callId: String(row.call_id),
+        ...(row.ok === null ? { type: 'tool_requested', tool: String(row.tool) } : { type: 'tool_finished', ok: !!row.ok }),
+      }));
+  }
+
+  readRunEvents(run: RunId, after = 0): SequencedEvent[] {
+    const rows = this.db.prepare('SELECT seq, at, payload, chars FROM run_events WHERE run_id=? AND seq>? ORDER BY seq').all(run, after);
+    const events = rows.map(row => ({ seq: Number(row.seq), at: String(row.at), event: JSON.parse(String(row.payload)) as VshEvent }));
+    // 只还原末条助手回复。按 UTF-16 长度还原原分片，断线续传时不重发已读的前缀。
+    const last = events.findLast(({ event }) => 'messageId' in event)?.event;
+    if (!last || !('messageId' in last) || (last.type === 'message_end' && last.stopReason === 'toolUse')) return events;
+    const chunks = events.flatMap(({ event }, i) => event.type === 'text_delta' && event.messageId === last.messageId
+      ? [{ event, length: Number(rows[i]!.chars) }] : []);
+    if (!chunks.length) return events;
+    const reply = this.db.prepare(`SELECT coalesce((SELECT json_extract(payload,'$.content[0].text') FROM messages m
+      WHERE m.session_id=r.session_id AND json_extract(payload,'$.role')='assistant'
+        AND json_extract(payload,'$.runId')=r.run_id ORDER BY seq DESC LIMIT 1),reply) AS text
+      FROM runs r WHERE run_id=? AND reply IS NOT NULL`).get(run)?.text;
+    if (typeof reply === 'string') {
+      let offset = after > 0 ? Number(this.db.prepare(`SELECT coalesce(sum(chars),0) AS prefix FROM run_events
+        WHERE run_id=? AND seq<=? AND chars>0 AND json_extract(payload,'$.messageId')=?`).get(run, after, last.messageId)?.prefix) : 0;
+      for (const [i, { event, length }] of chunks.entries()) {
+        event.delta = reply.slice(offset, i === chunks.length - 1 ? undefined : offset + length);
+        offset += length;
+      }
+    }
+    return events;
+  }
+
+  readRun(run: RunId): StoredRun | undefined {
+    const row = this.db.prepare(`${selectRuns} WHERE r.run_id=?`).get(run);
+    return row && storedRun(row);
+  }
+
+  readSessionRuns(session: SessionId): StoredRun[] {
+    return this.db.prepare(`${selectRuns} WHERE r.session_id=? ORDER BY r.rowid`).all(session).map(storedRun);
+  }
+
   /** 仅由拥有此库的宿主启动时调用，普通查询和重开连接不触发恢复。 */
   recoverInterrupted(): ReadonlySet<string> {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const rows = this.db.prepare(`UPDATE runs SET status='failed', reason='VSH_E_ENGINE_UNAVAILABLE'
         WHERE status IN ('queued','running','awaiting_authorization') RETURNING run_id`).all();
-      this.db.prepare("UPDATE approvals SET decision='denied', resolvedAt=? WHERE decision IS NULL")
-        .run(new Date().toISOString());
+      const interrupted = new Set(rows.map(row => String(row.run_id)));
+      const at = new Date().toISOString();
+      this.db.prepare("UPDATE approvals SET decision='denied', resolvedAt=? WHERE decision IS NULL").run(at);
+      // journal 与事件分两次提交，崩溃也可能发生在两者之间。仅补已有归档的尾部，旧库仍由宿主合成。
+      const tails = this.db.prepare(`SELECT r.run_id, r.status, r.reason, e.seq, json_extract(e.payload,'$.type') AS kind
+        FROM runs r CROSS JOIN run_events e ON e.run_id=r.run_id AND e.seq=(SELECT max(seq) FROM run_events WHERE run_id=r.run_id)
+        WHERE r.status IN ('failed','cancelled','succeeded') AND (json_extract(e.payload,'$.type')!='run_finished'
+          OR json_extract(e.payload,'$.status')!=r.status)`).all();
+      for (const tail of tails) {
+        const runId = String(tail.run_id);
+        let seq = Number(tail.seq);
+        if (tail.kind === 'run_finished') {
+          this.db.prepare('DELETE FROM run_events WHERE run_id=? AND seq=?').run(runId, seq--);
+        }
+        if (interrupted.has(runId)) this.appendRunEvent({ seq: ++seq, at, event: {
+          type: 'notice', runId, level: 'warn', code: 'VSH_E_ENGINE_UNAVAILABLE',
+        } });
+        this.appendRunEvent({ seq: ++seq, at, event: { type: 'run_finished', runId, status: tail.status as RunStatus,
+          ...(tail.reason && { reason: tail.reason as VshErrorCode }) } });
+      }
       this.db.exec("COMMIT");
-      return new Set(rows.map(row => String(row.run_id)));
+      return interrupted;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -234,14 +375,10 @@ export class SQLiteStore implements SessionRepository {
 
   async journal(): Promise<RunJournalEntry[]> {
     // 只取所属会话最后一条助手消息的停止原因，无需逐会话加载历史。
-    return this.db.prepare(`SELECT run_id AS runId, session_id AS sessionId, status, reason, reply,
-      (SELECT json_extract(payload, '$.stopReason') FROM messages m WHERE m.session_id = r.session_id
-       AND json_extract(payload, '$.role') = 'assistant' AND json_extract(payload, '$.runId') = r.run_id
-       ORDER BY seq DESC LIMIT 1) AS stopReason FROM runs r ORDER BY r.rowid`).all()
-      .map(({ runId, sessionId, status, reason, reply, stopReason }) => ({
-        runId, sessionId, status, ...(reason && { reason }), ...(reply && { assistantText: reply }),
-        ...(stopReason && { stopReason }),
-      } as RunJournalEntry));
+    return this.db.prepare(`${selectRuns} ORDER BY r.rowid`).all().map(row => {
+      const { lastSeq, ...entry } = storedRun(row);
+      return entry;
+    });
   }
 
   async runReply(run: RunId): Promise<string | undefined> {

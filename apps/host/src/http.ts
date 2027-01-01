@@ -12,6 +12,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
+import { isTerminal } from "@voidsh/contracts";
 import type { HttpResponses, StartRunRequest, DecisionRequest, SequencedEvent as Sequenced } from "@voidsh/contracts";
 import type { VshRuntime } from "./runtime.ts";
 
@@ -331,7 +332,7 @@ export class HostHttp {
       return reject(400, { error: "VSH_E_TOOL_FAILED", detail: `游标 ${cursor} 超出该运行的叙述末位 ${last}` });
     }
     const status = this.runtime.status(runId)!;
-    if (cursor >= last && isTerminalStatus(status)) {
+    if (cursor >= last && isTerminal(status)) {
       // 终态已经读完：给 204 而不是空流，避免客户端反复重连（规划 §2 事件流续传）。
       res.writeHead(204);
       res.end();
@@ -389,7 +390,7 @@ export class HostHttp {
     replaying = false;
     pump();
     // 补发与冲刷之间运行已收尾（终态事件已在叙述里但被去重跳过，或订阅没接上）：也当场结束。
-    if (!closed && isTerminalStatus(this.runtime.status(runId)!)) finish();
+    if (!closed && isTerminal(this.runtime.status(runId)!)) finish();
     res.on("close", () => {
       closed = true;
       clearInterval(heartbeat);
@@ -454,15 +455,6 @@ function canonicalOriginValue(value: string): string | undefined {
 
 function bracketed(name: string): string {
   return name.includes(":") && !name.startsWith("[") ? `[${name}]` : name;
-}
-
-/** 带 seq 的事件条目：与运行时叙述同一类型，不在这里另造形状。 */
-
-
-const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled"]);
-
-function isTerminalStatus(status: string): boolean {
-  return TERMINAL_STATUSES.has(status);
 }
 
 /**

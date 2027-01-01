@@ -11,7 +11,7 @@
 export { normalizeContext } from "@earendil-works/pi-ai";
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentMessage, AgentTool, AgentToolResult, StreamFn } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { AssistantMessage, JsonValue, Model } from "@earendil-works/pi-ai";
 import type {
   CallId,
   RunId,
@@ -53,7 +53,45 @@ function pruneHistory(history: HistoryTurn[], prefix: HistoryTurn[]): { kept: Hi
   return { kept, omittedMessages: history.length - kept.length };
 }
 
+/** 仅拷贝普通 JSON 数据；不调用插件 getter/toJSON。异常或超界只丢弃附加信息，不改工具结果。 */
+function copyDetails(value: unknown): JsonValue | undefined {
+  let remaining = 16_384;
+  function copy(item: unknown, depth: number): JsonValue {
+    if (--remaining < 0 || depth > 32) throw RangeError(); // 也限制循环引用与共享子树展开
+    if (item === null || typeof item === 'string' || typeof item === 'boolean' || (typeof item === 'number' && Number.isFinite(item))) return item;
+    if (typeof item !== 'object') throw TypeError();
+    const read = (key: string) => {
+      const property = Object.getOwnPropertyDescriptor(item, key);
+      if (!property || !('value' in property)) throw TypeError();
+      return copy(property.value, depth + 1);
+    };
+    if (Array.isArray(item)) {
+      if (item.length > remaining) throw RangeError();
+      return Array.from({ length: item.length }, (_, i) => read(String(i)));
+    }
+    const proto = Object.getPrototypeOf(item);
+    if (proto !== null && proto !== Object.prototype) throw TypeError();
+    return Object.fromEntries(Object.keys(item).map(key => [key, read(key)]));
+  }
+  try { return copy(value, 0); } catch { return undefined; }
+}
+
+/** Pi 会以全零占位；只上报可信计数，不透传供应商扩展、费用等字段。 */
+function meter(usage?: AssistantMessage['usage']) {
+  if (!usage) return {};
+  const valid = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  const { input, output, cacheRead = 0, cacheWrite = 0 } = usage;
+  const inputTokens = [input, cacheRead, cacheWrite].every(valid) ? input + cacheRead + cacheWrite : NaN;
+  const totalTokens = usage.totalTokens || (valid(output) ? inputTokens + output : NaN);
+  if (!valid(totalTokens) || !totalTokens) return {};
+  return { usage: { totalTokens,
+    ...(valid(inputTokens) ? { inputTokens } : {}),
+    ...(valid(output) ? { outputTokens: output } : {}),
+  } };
+}
+
 export interface EnginePorts {
+  beforeStep?: () => boolean;
   steering?: {
     next(canFollow: boolean): {id:string; mode:'steer'|'followUp'; text:string} | undefined;
     consume(id:string, previousReply:string): void;
@@ -192,6 +230,7 @@ export class PiEngine {
       parameters: descriptor.parameters,
       // 工具失败由 execute 返回 isError，不抛异常：Pi 的 loop 会把失败结果回给模型，保留一次自我修正机会。
       execute: async (toolCallId, params, toolSignal): Promise<AgentToolResult> => {
+        if (signal.aborted || toolSignal?.aborted) throw Error('运行已终止');
         const result = await this.ports.runTool(
           runId,
           toolCallId,
@@ -202,7 +241,7 @@ export class PiEngine {
         if (!result.ok) {
           this.ports.emit({ type: "notice", runId, level: "error", code: result.errorCode ?? "VSH_E_TOOL_FAILED", ...(result.summary ? { detail: result.summary } : {}) });
         }
-        return { content: [{ type: "text", text: result.content }], details: descriptor.name !== 'bash' && result.details !== undefined ? JSON.parse(JSON.stringify(result.details)) : { ok: result.ok, summary: result.summary ?? "" }, isError: !result.ok };
+        return { content: [{ type: "text", text: result.content }], details: descriptor.name !== 'bash' && result.details !== undefined ? copyDetails(result.details) : { ok: result.ok, summary: result.summary ?? "" }, isError: !result.ok };
       },
     }));
 
@@ -251,7 +290,11 @@ export class PiEngine {
           return { content: row.content, details: row.details, isError: isError || row.isError === true };
         },
       } : {}),
-      streamFn: this.ports.streamFn,
+      streamFn: (...args) => {
+        if (!signal.aborted && this.ports.beforeStep?.() === false) failure = 'VSH_E_BUDGET_EXCEEDED';
+        if (signal.aborted || failure === 'VSH_E_BUDGET_EXCEEDED') throw Error('运行已终止');
+        return this.ports.streamFn(...args);
+      },
       ...(this.ports.transformContext ? { transformContext: this.ports.transformContext } : {}),
       // 归因头显式关闭：自托管节点不需要知道调用方是 Pi（隐私默认）。
       identity: { attribution: null },
@@ -311,6 +354,8 @@ export class PiEngine {
           if (!isAssistant(event.message)) break;
           const message = event.message;
           stopReason = mapStopReason(message.stopReason);
+          // Pi 按 content 执行工具；兼容节点即便误报 stop，也必须在同一预算闸门前停下。
+          if (stopReason === 'stop' && message.content.some(block => block.type === 'toolCall')) stopReason = 'toolUse';
           if (message.stopReason === "error") failure ??= this.ports.gatewayFailure() ?? "VSH_E_GATEWAY_STREAM_INTERRUPTED";
           const text = message.content
             .filter((block) => block.type === "text")
@@ -320,7 +365,7 @@ export class PiEngine {
           // assistant 先输出暂估再 tool_calls 时，toolUse 停止的消息是过程消息、不作最终答案
           //（清空，避免暂估污染历史）；空末条照实为空、不回退上一条暂估；length 的部分文本保留。
           finalText = stopReason === "toolUse" ? "" : text;
-          this.ports.emit({ type: "message_end", runId, messageId: closeMessage(), stopReason });
+          this.ports.emit({ type: "message_end", runId, messageId: closeMessage(), stopReason, ...meter(message.usage) });
           break;
         }
         // tool_execution_* 不映射成事件：工具结果叙述由宿主的 ToolDispatcher 唯一发布（见 core/tools.ts），
@@ -390,6 +435,9 @@ export class PiEngine {
     // 网关或上游把流打断（Pi 报 aborted 但本次 run 的 signal 并未 abort）算 failed，
     // 原因取网关给出的具体码。两者都不能记成成功。
     if (signal.aborted) {
+      if (signal.reason instanceof Error && signal.reason.message === 'VSH_E_BUDGET_EXCEEDED') {
+        return { status: 'failed', reason: 'VSH_E_BUDGET_EXCEEDED', ...(stopReason ? { stopReason } : {}), text: finalText };
+      }
       return { status: "cancelled", reason: "VSH_E_ENGINE_CANCELLED", ...(stopReason ? { stopReason } : {}), text: finalText };
     }
     if (stopReason === "aborted") {

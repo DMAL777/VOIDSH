@@ -1159,3 +1159,40 @@ test('追加消费落盘失败时阻止下一次模型请求，消息留作未�
     assert.ok(r.since(run,0).some(({event:e})=>e.type==='run_finished' && e.reason==='VSH_E_STORAGE_WRITE_FAILED'));
   } finally {await h.stop();}
 });
+
+test('已淘汰的运行支持按序续传、会话快照和重启冷读', async t => {
+  const storeDir=mkdtempSync(path.join(os.tmpdir(),'voidsh-archive-'));
+  t.after(()=>rmSync(storeDir,{recursive:true,force:true}));
+  let host=await startHost({storeDir, retention:{maxCompletedRuns:0}});
+  try {
+    const id=await host.runtime.startRun('第一轮','cold');
+    assert.equal(await waitTerminal(host.runtime,id),'succeeded');
+    assert.equal(host.runtime.runs.get(id),undefined);
+    const events=host.runtime.since(id,0);
+    assert.equal(events.at(-1)?.event.type,'run_finished');
+    assert.equal(events[0]?.event.type,'run_started');
+    assert.deepEqual(host.runtime.since(id,events.length),[]);
+    assert.deepEqual(host.runtime.since(id,1),events.slice(1));
+    await host.stop();host=await startHost({storeDir});await host.runtime.ready;
+    assert.equal(host.runtime.runs.list().length,0);
+    assert.deepEqual(host.runtime.since(id,0),events);
+    assert.equal(host.runtime.status(id),'succeeded');
+    const second=await host.runtime.startRun('继续','cold');
+    assert.equal(await waitTerminal(host.runtime,second),'succeeded');
+    const snap=await host.runtime.sessionSnapshot('cold');
+    assert.deepEqual(snap?.runs.map(run=>run.runId),[id,second]);
+    assert.equal(snap?.messages[0]?.runStatus,'succeeded');
+  } finally {await host.stop();}
+});
+
+test('步数上限在工具前生效，持久化失败原因不会被引擎取消覆盖', async () => {
+  const host=await startHost({budget:{maxSteps:1}});
+  try {
+    const r=host.runtime, id=await r.startRun('读取文件','limited','local-mock-tool');
+    assert.equal(await waitTerminal(r,id),'failed');
+    const events=r.since(id,0).map(e=>e.event);
+    assert.equal(events.some(e=>e.type==='tool_requested'),false);
+    assert.equal(events.filter(e=>e.type==='run_finished').length,1);
+    assert.equal((await r.sessions.journal())[0]?.reason,'VSH_E_BUDGET_EXCEEDED');
+  } finally {await host.stop();}
+});

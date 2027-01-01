@@ -457,7 +457,8 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
     try {
       assert.equal(second.host.status(id),legacy==='aborted'?'cancelled':legacy?'failed':expected,safeDiag(second.host,id,mode,'reopen-status',seen.length,turns));
       const events = second.host.since(id,0).map(x=>x.event);
-      assert.equal(events.find(e=>e.type==='message_end')?.stopReason,legacy??(cut?'length':mode==='legacy-tool'?'toolUse':'stop'));
+      // 冷读现在保留工具轮次，最终回复对应最后一条 message_end。
+      assert.equal(events.findLast(e=>e.type==='message_end')?.stopReason,legacy??(cut?'length':mode==='legacy-tool'?'toolUse':'stop'));
       if(legacy)assert.deepEqual(events.filter(e=>e.type==='run_finished').map(e=>e.reason),[legacy==='aborted'?'VSH_E_ENGINE_CANCELLED':'VSH_E_ENGINE_UNAVAILABLE']);
       if (cut) assert.equal(events.find(e=>e.type==='run_finished')?.reason,'VSH_E_ENGINE_OUTPUT_LIMIT');
       if(mode!=='legacy-dup-assistant')assert.equal(await second.host.runReply(id),'本轮返回文本');

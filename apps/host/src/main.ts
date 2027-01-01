@@ -152,6 +152,12 @@ let runtime: VshRuntime | undefined;
 await ctx.plugin((nested: Context) => {
   runtime = new VshRuntime(nested, {
     piExtensions: preloadedPiExtensions(),
+    ...(process.env.VSH_AUTO_COMPACT === '0' ? {autoCompact:false} : {}),
+    budget: {
+      ...(process.env.VSH_MAX_TOKENS ? {maxTokens:Number(process.env.VSH_MAX_TOKENS)} : {}),
+      ...(process.env.VSH_MAX_STEPS ? {maxSteps:Number(process.env.VSH_MAX_STEPS)} : {}),
+      ...(process.env.VSH_RUN_TIMEOUT_MS ? {timeoutMs:Number(process.env.VSH_RUN_TIMEOUT_MS)} : {}),
+    },
     ...(connection ? {connection} : {}),
     extraConnections: demoReadonly ? [] : scenarios,
     readOnlyDemo: demoReadonly,

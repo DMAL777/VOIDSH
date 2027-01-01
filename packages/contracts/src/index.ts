@@ -57,6 +57,7 @@ export type VshErrorCode =
   | "VSH_E_GATEWAY_UNAVAILABLE"
   | "VSH_E_ENGINE_CANCELLED"
   | "VSH_E_ENGINE_OUTPUT_LIMIT"
+  | "VSH_E_BUDGET_EXCEEDED"
   | "VSH_I_PI_EXTENSION"
   | "VSH_E_ENGINE_UNAVAILABLE"
   | "VSH_E_POLICY_DENIED"
@@ -134,6 +135,19 @@ export interface AuthorizationRequest {
 
 export type AuthorizationDecision = "approved" | "denied" | "expired" | "mismatch";
 
+/** message_end 为单次请求用量，run_finished 为已知用量之和；未知时省略。 */
+export interface RunUsage {
+  totalTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+export interface RunBudget {
+  maxTokens?: number;
+  maxSteps?: number;
+  timeoutMs?: number;
+}
+
 /** 事件：宿主→WebUI 的唯一对外叙述，带递增序号，终态后拒收迟到写入。 */
 export type VshEvent =
   | { type: 'queue_changed'; runId: RunId }
@@ -143,14 +157,14 @@ export type VshEvent =
   | { type: "message_start"; runId: RunId; messageId: string }
   | { type: "text_delta"; runId: RunId; messageId: string; delta: string }
   | { type: "thinking_delta"; runId: RunId; messageId: string; delta: string }
-  | { type: "message_end"; runId: RunId; messageId: string; stopReason: StopReason }
+  | { type: "message_end"; runId: RunId; messageId: string; stopReason: StopReason; usage?: RunUsage }
   | { type: "tool_requested"; runId: RunId; callId: CallId; tool: string; argsSummary: string }
   | { type: "authorization_required"; runId: RunId; request: AuthorizationRequest }
   | { type: "authorization_decided"; runId: RunId; requestId: RequestId; decision: AuthorizationDecision }
   | { type: "tool_finished"; runId: RunId; callId: CallId; ok: boolean; summary: string }
   | { type: "file_change"; runId: RunId; callId: CallId; kind: "created" | "replaced"; target: string; bytes: number; recoverable: boolean }
   | { type: "notice"; runId: RunId | null; level: "info" | "warn" | "error"; code: VshErrorCode; detail?: string }
-  | { type: "run_finished"; runId: RunId; status: RunStatus; reason?: VshErrorCode };
+  | { type: "run_finished"; runId: RunId; status: RunStatus; reason?: VshErrorCode; usage?: RunUsage; steps?: number };
 
 export interface SequencedEvent {
   seq: Seq;

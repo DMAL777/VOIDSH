@@ -9,6 +9,8 @@ export type PiBindings = {
   enqueue?: (text:string, mode:'steer'|'followUp') => void;
   hasPending?: () => boolean;
   session?: PiSession; history?: ChatMessage[]; signal?: AbortSignal; abort?: () => void;
+  /** 检查点 + 未裁剪有效历史的估值，首个有效 provider usage 到达后替换。 */
+  contextTokens?: number;
   models?: EnginePorts['model'][]; current?: EnginePorts['model']; reload?: () => void;
   flags?: Record<string, boolean | string>; allowed?: ReadonlySet<string>;
   switchSession?: (id?: string) => Promise<boolean>;
@@ -40,6 +42,13 @@ export function makeContext(session: string, cwd: string, opts: PiBindings) {
     if (opts.notify) opts.notify(text); else if (notes.length < 64) notes.push(text);
   };
   const info = { prompt: '', idle: !opts.signal, model: structuredClone(opts.current), editor: undefined as string | undefined };
+  let tokens = opts.contextTokens;
+  const setContextTokens = (count: number) => { if (Number.isSafeInteger(count) && count >= 0) tokens = count; };
+  function getContextUsage() {
+    const contextWindow = info.model?.contextWindow;
+    if (!contextWindow || !Number.isSafeInteger(contextWindow) || contextWindow <= 0) return undefined;
+    return { tokens: tokens ?? null, contextWindow, percent: tokens === undefined ? null : tokens / contextWindow * 100 };
+  }
   async function navigate(id?: string) {
     if (!opts.switchSession || !info.idle) throw Error('仅空闲网页命令支持会话切换');
     return { cancelled: !await opts.switchSession(id) };
@@ -53,7 +62,7 @@ export function makeContext(session: string, cwd: string, opts: PiBindings) {
         find: (provider: string, id: string) => structuredClone(catalog().find(m => m.provider === provider && m.id === id)),
       },
       signal: opts.signal, abort() { opts.abort?.(); }, isIdle: () => info.idle,
-      isProjectTrusted: () => false, hasPendingMessages: () => opts.hasPending?.() ?? false, getContextUsage: () => undefined,
+      isProjectTrusted: () => false, hasPendingMessages: () => opts.hasPending?.() ?? false, getContextUsage,
       compact(options: CompactOptions = {}) {
         if (pending.length) throw Error('本次已请求压缩');
         pending.push(options);
@@ -79,6 +88,6 @@ export function makeContext(session: string, cwd: string, opts: PiBindings) {
       },
     };
   }
-  return { context, pending, info, state, metadata, notes, statuses, notify, aliases, registerProvider };
+  return { context, pending, info, state, metadata, notes, statuses, notify, aliases, registerProvider, setContextTokens };
 }
 export type PiContext = ReturnType<ReturnType<typeof makeContext>['context']>;

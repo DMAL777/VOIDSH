@@ -52,7 +52,7 @@ export function preloadedPiExtensions() { return installed.slice(); }
 export async function openPi(extensions: readonly PiExtension[], tools: ToolDescriptor[], session: string, cwd: string, discover = false, opts: PiBindings = {}) {
   const hooks = new Map<string, Hook[]>(), commands = new Map<string, Command>();
   const events = new EventEmitter();
-  const { context, pending, metadata, state, info, notes, statuses, notify, aliases, registerProvider } = makeContext(session, cwd, opts);
+  const { context, pending, metadata, state, info, notes, statuses, notify, aliases, registerProvider, setContextTokens } = makeContext(session, cwd, opts);
   const ctx = context();
   const extra: RegisteredTool<AuthorizationRequest>[] = [];
   const renderers = new Map<string, Renderer>();
@@ -71,6 +71,17 @@ export async function openPi(extensions: readonly PiExtension[], tools: ToolDesc
     if (closed) return event;
     const { type } = event;
     if (type === 'agent_end') info.idle = true;
+    if (type === 'message_end') {
+      const message = event.message as { role?: string; usage?: { totalTokens?: number } } | undefined;
+      // Pi 用全零 usage 表示未上报；只取最近一次上下文，不累计跨工具轮的计费量。
+      const total = message?.usage?.totalTokens;
+      if (message?.role === 'assistant' && typeof total === 'number' && total > 0) setContextTokens(total);
+    }
+    if (type === 'context' && Array.isArray(event.messages)) {
+      try {
+        setContextTokens(Math.ceil((Buffer.byteLength(info.prompt) + Buffer.byteLength(JSON.stringify(event.messages))) / 3));
+      } catch { /* 自定义工具详情可能不可序列化，估算失败不阻断运行。 */ }
+    }
     if (changes.length && !['thinking_level_select','session_info_changed'].includes(type)) await flush();
     for (const fn of hooks.get(type) ?? []) {
       const patch = await fn(structuredClone(event), ctx);
@@ -236,11 +247,11 @@ ${JSON.stringify(args).slice(0,4096)}`,
     }
   } catch (error) { await close(); throw error; }
   return {
-    close, list, extra, report, info, pending,
-    async beforeCompact(preparation: Args, customInstructions: string, signal: AbortSignal) {
+    close, list, extra, report, info, pending, setContextTokens,
+    async beforeCompact(preparation: Args, customInstructions: string, signal: AbortSignal, reason: 'manual' | 'threshold' = 'manual') {
       let summary: unknown;
       for (const fn of hooks.get('session_before_compact') ?? []) {
-        const value = await fn({type:'session_before_compact', reason:'manual', willRetry:false, signal, customInstructions,
+        const value = await fn({type:'session_before_compact', reason, willRetry:false, signal, customInstructions,
           preparation:structuredClone(preparation), branchEntries:ctx.sessionManager.getBranch()},ctx) as
           { cancel?: boolean; compaction?: { summary:string; firstKeptEntryId?: string } } | undefined;
         if (value?.cancel) throw Error('扩展取消压缩');
