@@ -6,19 +6,13 @@ import {resolve,join} from 'node:path';
 import {mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:net';
+import {consoleEnv} from './console-env.mjs';
 const root=resolve(import.meta.dirname,'..');
 
-export function consoleEnv(source, test=false){
-  const env={...source};
-  if(test)for(const key of Object.keys(env))if(/^VSH_/i.test(key))delete env[key];
-  return env;
-}
-
-if(import.meta.main ?? (process.argv[1] && resolve(process.argv[1])===import.meta.filename)){
-  process.chdir(root);
-  if(process.argv[2]==='serve')await serve();
-  else await menu(process.argv[2]==='test');
-}
+// 桌面入口通过用户目录的中转脚本 import 此文件，此时 import.meta.main 为 false。
+process.chdir(root);
+if(process.argv[2]==='serve')await serve();
+else await menu(process.argv[2]==='test');
 
 async function serve(){
   process.on('disconnect',()=>process.listenerCount('SIGTERM')?process.emit('SIGTERM'):process.exit(0));

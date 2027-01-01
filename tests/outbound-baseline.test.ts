@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { createServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,7 +10,7 @@ import { runInNewContext } from 'node:vm';
 import { API_PATHS } from '@voidsh/contracts';
 
 const root = resolve(import.meta.dirname, '..');
-const { consoleEnv } = await import(new URL('../scripts/console.mjs', import.meta.url).href);
+const { consoleEnv } = await import(new URL('../scripts/console-env.mjs', import.meta.url).href);
 
 if (process.argv[2] === '--exercise-host') {
   await exerciseHost();
@@ -73,6 +74,24 @@ async function exerciseHost() {
 }
 
 function registerTests() {
+  test('桌面中转脚本导入控制台后必须显示菜单，并能输入 0 退出', async () => {
+    const entry = new URL('../scripts/console.mjs', import.meta.url).href;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `import ${JSON.stringify(entry)}`], {
+      cwd: tmpdir(), env: {...consoleEnv(process.env,true), VSH_PORT:'0'}, timeout:10000,
+    });
+    let output = '', answered = false;
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      output += chunk;
+      if (!answered && output.includes('请选择 >')) {
+        answered = true;
+        child.stdin.end('0\n');
+      }
+    });
+    const [code] = await once(child,'close');
+    assert.equal(code,0);
+    assert.ok(answered && output.includes('启动 VoidSH'), '未显示控制台菜单就退出');
+  });
+
   test('控制台正常启动保留用户配置，隔离自测不继承 VSH_*', () => {
     const source = { PATH: 'path', VSH_PORT: '9090', VSH_WORKSPACE_ROOT: 'workspace', VSH_RUNTIME_METER: '0',
       VSH_STORE_DIR: 'store', VSH_BASH: '0', vsh_test_fixtures: '1' };
