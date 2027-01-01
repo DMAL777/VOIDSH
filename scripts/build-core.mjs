@@ -30,6 +30,7 @@ const EXTRA_LOCAL = [
   "apps/web/public/ui-plugins.js",
   "apps/web/public/store.js",
   "apps/web/public/client.js",
+  "apps/web/public/policy-panel.js",
   "apps/web/public/plugin-panel.js",
   "apps/web/public/history-actions.js",
   "apps/web/public/diagnostic-panel.js",

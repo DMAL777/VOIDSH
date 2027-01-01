@@ -2,6 +2,7 @@
 function createHostClient(getToken) {
   const routes = {
     plugins:'/api/plugins',
+    policy:'/api/plugins/policy',
     actions:id=>`/api/sessions/${encodeURIComponent(id)}/actions`,
     context:id=>`/api/sessions/${encodeURIComponent(id)}/context`,
     diagnostics:id=>`/api/sessions/${encodeURIComponent(id)}/diagnostics`,

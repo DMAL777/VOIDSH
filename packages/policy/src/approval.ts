@@ -10,6 +10,8 @@ export interface Action {
   normalizedTarget: string;
   external: boolean;
 }
+export interface PolicyDecision { decision: 'allow'|'ask'|'deny'; reason: string }
+export type PolicyHook = (action: Readonly<Action & { sessionId: string }>) => PolicyDecision;
 export type ApprovalRule = (action: Readonly<Action & { sessionId: string }>) => "ask" | "deny" | undefined;
 interface Events {
   get(id: RunId): { sessionId: string } | undefined;
@@ -60,11 +62,19 @@ export class ApprovalService {
 
   /** run 收尾（完成、失败、取消、销毁）时调用：去重集合不得跨 run 残留或无限增长。 */
   releaseRun(runId: RunId): void {
+    this.automatic.delete(runId);
     this.auth.releaseRun(runId);
     this.published.delete(runId);
     this.restrictions.delete(runId);
   }
 
+  private readonly automatic = new Map<RunId, Set<CallId>>();
+  private provider?: PolicyHook;
+  // 嵌入方沿用原审批服务。托管宿主仅在装配期间绑定一次，热更由服务自身负责。
+  bindProvider(provider: PolicyHook) {
+    if (this.provider || typeof provider !== 'function') throw Error('invalid policy binding');
+    this.provider = provider;
+  }
   private readonly rules = new Set<ApprovalRule>();
   private readonly modes = new Map<string, ApprovalMode>();
 
@@ -98,7 +108,19 @@ export class ApprovalService {
   private evaluateRules(action: Action, alreadyRequired: boolean): "allow" | "ask" | "deny" {
     const sessionId = this.runs.get(action.runId)?.sessionId ?? action.runId;
     const input = Object.freeze({ ...action, sessionId });
-    let ask = alreadyRequired || action.external || action.capability !== "file.read";
+    const sensitive = action.external || action.capability !== 'file.read';
+    let ask = alreadyRequired || action.capability === 'pi.approval';
+    if (this.provider) {
+      try {
+        const result = this.provider(input);
+        if (result instanceof Promise) { void result.catch(() => {}); return 'deny'; }
+        const {decision, reason} = result;
+        if (typeof reason !== 'string' || !reason.trim()) return 'deny';
+        if (decision === 'ask') ask = true;
+        else if (decision !== 'allow') return 'deny';
+      } catch { return 'deny'; }
+    } else ask ||= sensitive;
+    if (this.modes.has(sessionId)) ask ||= sensitive;
     const mode = this.modes.get(sessionId) ?? "ask";
     if (ask && mode !== "ask") return "deny";
     try {
@@ -112,7 +134,18 @@ export class ApprovalService {
   }
 
   request(action: Action, args: Record<string, unknown>) {
-    if (this.evaluate(action) !== "ask") return null;
+    const choice = this.evaluate(action);
+    if (choice !== 'ask') {
+      // 自动执行也先绑定目标、参数、时限和一次性槽，不发布虚假的人工批准事件。
+      if (choice === 'allow' && this.provider && (action.external || action.capability !== 'file.read') && !this.auth.hasSlot(action.runId, action.callId)) {
+        const ticket = this.auth.createRequest({ ...action, args });
+        this.auth.decide(ticket.id, true);
+        const ids=this.automatic.get(action.runId) ?? new Set<CallId>();
+        ids.add(action.callId);
+        this.automatic.set(action.runId,ids);
+      }
+      return null;
+    }
     const { runId } = action;
     const request = this.auth.createRequest({ ...action, args });
     // 同一 (runId, callId) 的重复申请复用第一次的请求快照，事件也只发一次；
@@ -128,7 +161,9 @@ export class ApprovalService {
   authorize(action: Action, args: Record<string, unknown>) {
     const choice = this.evaluate(action);
     if (choice === "deny") return { kind: "deny", decision: "denied" } as const;
-    if (choice === "allow" && !this.auth.hasSlot(action.runId, action.callId)) return { kind: "allow" } as const;
+    if (choice === 'allow' && !this.auth.hasSlot(action.runId, action.callId) &&
+        (!this.provider || (!action.external && action.capability === 'file.read'))) return { kind: 'allow' } as const;
+    if (choice === 'ask' && this.automatic.get(action.runId)?.has(action.callId)) return { kind:'deny', decision:'denied' } as const;
     return this.auth.check({ ...action, args });
   }
 

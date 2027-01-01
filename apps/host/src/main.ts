@@ -147,7 +147,10 @@ try {
   process.exit(1);
 }
 
+import { officialPlugins } from './builtins/plugin-catalog.ts';
+import { builtinPolicyPlugin } from './builtins/policy-plugin.ts';
 const ctx = new Context();
+const storeDir=process.env.VSH_STORE_DIR || path.join(workspaceRoot, '.vsh-store');
 let runtime: VshRuntime | undefined;
 await ctx.plugin((nested: Context) => {
   runtime = new VshRuntime(nested, {
@@ -165,25 +168,18 @@ await ctx.plugin((nested: Context) => {
     readOnlyDemo: demoReadonly,
     fileDiscovery: process.env.VSH_FILE_DISCOVERY === "1",
     bash: process.env.VSH_BASH === '0' ? false : (process.env.VSH_BASH_PATH ?? true),
-    plugins: {
-      initial: process.env.VSH_PROFILE || "default",
-      catalog: {},
-      profiles: {
-        default: { plugins: [] },
-        read: { plugins: [], tools: ["read"] },
-        chat: { plugins: [], tools: [] },
-      },
-    },
+    ...(!demoReadonly ? {managedPolicy:builtinPolicyPlugin} : {}),
+    plugins: officialPlugins(nested, storeDir, process.env.VSH_PROFILE || 'default', demoReadonly),
     fileRoots: [scratch],
     backupDir,
     // S03（task-30）：本地会话存储在显式工作根下、工具 fileRoots（scratch）之外。
-    storeDir: process.env.VSH_STORE_DIR || path.join(workspaceRoot, ".vsh-store"),
+    storeDir,
   });
 });
 if (!runtime) throw new Error("运行时服务未注册");
 
 await runtime.ready;
-const http = new HostHttp(runtime, { host, port, webRoot: path.join(appRoot, "apps", "web", "public") });
+const http = new HostHttp(runtime, { host, port, ...(!demoReadonly && runtime.pluginAdmin ? {pluginAdmin:runtime.pluginAdmin} : {}), webRoot: path.join(appRoot, "apps", "web", "public") });
 const server = createServer((req, res) => {
   http.handle(req, res).catch((error: unknown) => {
     // 单个请求异常不该拖垮宿主；只回类别，不把堆栈与路径写进响应。

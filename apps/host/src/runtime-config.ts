@@ -31,6 +31,7 @@ export interface RuntimeConfig {
   services?: ServiceOverrides;
   piFlags?: Record<string, boolean | string>;
   piExtensions?: readonly PiExtension[];
+  managedPolicy?: import('./builtins/policy-plugin.ts').PolicyPlugin;
   policy?: PolicyFactory | false;
   files?: false;
   fileDiscovery?: boolean;

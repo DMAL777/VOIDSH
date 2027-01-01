@@ -16,7 +16,7 @@ import type {
 import { ApprovalService } from "./approval.ts";
 import type { Action } from "./approval.ts";
 export { ApprovalService };
-export type { ApprovalRule, ApprovalMode, Action } from "./approval.ts";
+export type { PolicyHook, PolicyDecision, ApprovalRule, ApprovalMode, Action } from "./approval.ts";
 
 export interface Grant {
   request: AuthorizationRequest;
@@ -288,7 +288,7 @@ export function createBuiltinPolicy(
     approval,
     interceptor: {
       normalizeTarget,
-      needsPreparation: (action: Action) => approval.evaluate(action) === "ask",
+      needsPreparation: (action: Action) => approval.evaluate(action) !== "deny",
       request: (action: Action, args: ToolArgs) => approval.request(action, args),
       check(action: Action, args: ToolArgs) {
         const result = approval.authorize(action, args);

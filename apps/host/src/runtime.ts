@@ -34,6 +34,8 @@ import type { ApprovalMode, ApprovalRule } from "@voidsh/policy";
 import type { EgressRecord } from "@voidsh/model-gateway";
 import type { Storage, Gateway, ServiceRegistry } from "./registry.ts";
 import { createBuiltinRegistry } from "./builtins/services/index.ts";
+import { createBuiltinPolicy } from '@voidsh/policy';
+import { PolicyController } from './builtins/policy-plugin.ts';
 import { attachPolicy } from "./builtins/policy.ts";
 import { ProfileManager } from "./plugins.ts";
 import { CompactCoordinator } from './compact-coordinator.ts';
@@ -59,6 +61,8 @@ export class VshRuntime extends Service {
   private readonly policy: ReturnType<typeof attachPolicy>;
   get workspaceRegistry() { return this.sessions.workspaces; }
   get defaultCwd() { return path.resolve(this.config.fileRoots[0]!); }
+  readonly policyAdmin?: PolicyController;
+  get pluginAdmin() { return this.profiles; }
   private readonly profiles?: ProfileManager;
   private readonly gateway: Gateway;
   private resources!: {
@@ -100,7 +104,15 @@ export class VshRuntime extends Service {
     }, {...limits,onBudget:id=>this.orchestrator.onBudget(id)});
     this.services = createBuiltinRegistry(config.services, ctx);
     try {
-      this.policy = attachPolicy(this.runs, config.policy, ctx);
+      if(config.managedPolicy){
+        if(config.policy!==undefined || config.readOnlyDemo) throw Error('conflicting policy');
+        const controller=this.policyAdmin=new PolicyController(ctx,config.storeDir??':memory:',config.managedPolicy);
+        this.policy=attachPolicy(this.runs,runs=>{
+          const gate=createBuiltinPolicy(runs);
+          gate.approval.bindProvider(controller.evaluate);
+          return gate;
+        },ctx);
+      } else this.policy = attachPolicy(this.runs, config.policy, ctx);
       const tools=workspaceTools(this.config,this.services,this.runs,this.policy,event=>this.orchestrator.publish(event),warn);
       this.gateway = this.services.get("gateway")({
         // M0：凭据引用从环境变量解析。规划要求接系统凭据库且不落日志 —— 见 docs/PROGRESS.md §5 未测项。
@@ -148,6 +160,7 @@ export class VshRuntime extends Service {
       throw error;
     }
     this.ready = this.archive.restore().then(async () => {
+      if (!this.disposed) await this.policyAdmin?.start();
       if (!this.disposed) await this.pi.probe();
       if (!this.disposed && config.plugins) await this.profiles!.switch(config.plugins.initial);
     }).catch(error => { this.dispose(); throw error; });
@@ -155,7 +168,7 @@ export class VshRuntime extends Service {
   }
 
   private releaseBuiltins() {
-    void Promise.all([this.policy?.dispose(), this.services.dispose()])
+    void Promise.all([this.policyAdmin?.dispose(),this.policy?.dispose(), this.services.dispose()])
       .catch(() => this.ctx.logger.warn("builtin cleanup failed"));
   }
 

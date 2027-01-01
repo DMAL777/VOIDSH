@@ -266,7 +266,16 @@ export interface ResourceSnapshot {
   revision: number;
   readOnlyDemo: boolean;
 }
+export type PolicyMode = 'ask'|'read-only'|'yolo';
+export interface PolicyStatus {
+  enabled: boolean;
+  mode: PolicyMode;
+  effective: PolicyMode|'deny';
+  fault?: 'load'|'reload'|'evaluate'|'storage'|'unloaded';
+  version: number;
+}
 export interface BootstrapResponse extends ResourceSnapshot {
+  policy?: PolicyStatus;
   token: string;
   port: number;
   initialSessionId: SessionId;
@@ -310,6 +319,7 @@ export interface ModelMetadata {
 export const API_PATHS = {
   bootstrap:'/api/bootstrap', profiles:'/api/profiles/switch', reload:'/api/resources/reload',
   plugins:'/api/plugins',
+  policy:'/api/plugins/policy',
   actions:'/api/sessions/:id/actions',
   context:'/api/sessions/:id/context', diagnostics:'/api/sessions/:id/diagnostics',
   piCommand:'/api/pi/command', piRequests:'/api/sessions/:id/pi/requests',
@@ -340,6 +350,7 @@ export type QueueChange = {session:SessionId} & (
 export interface HttpRequests {
   actions:{action:'branch';messageId:string}|{action:'retry';runId:string;confirmed:true;connection:string};
   plugins:{id:string;enabled:boolean;version:number;config:Record<string,boolean|number>};
+  policy:{enabled:boolean;mode:PolicyMode;version:number;confirmYolo?:true};
   startRun:StartRunRequest;
   createSession:{workspaceId?:string};
   manageSession:{action:'rename';title:string}|{action:'move';workspaceId:string|null}|{action:'delete'};
@@ -361,6 +372,7 @@ export interface HttpResponses {
   actions:{destination:string;draft:string}|{runId:string}|{branches:{id:string;parent:string|null}[];choices:{messageId:string;preview:string}[];retry:null|{runId:string;tools:number;changes:number;preview:string}};
   context:{tokens:number;window:number|null;source:'configured'|'unknown';canUndo:boolean};
   diagnostics:{entries:{scope:'host'|'plugin'|'tool';run:number;code:string}[]};
+  policy:PolicyStatus;
   plugins:{version:number;items:{id:string;enabled:boolean;error:boolean;tools:string[];config:Record<string,boolean|number>}[];otherTools:string[]};
   removeAttachment:{ok:true};
   switchProfile:ResourceSnapshot;

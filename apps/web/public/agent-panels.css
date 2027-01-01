@@ -64,3 +64,47 @@
 }
 #piForm button:hover:not(:disabled) { opacity: 0.88; }
 #piForm button:disabled { color: var(--dim); background: var(--panel-2); cursor: default; }
+#policyBadge { color:var(--accent); border:1px solid currentColor; border-radius:var(--radius-md); padding:4px 8px; font-size:12px; background:transparent; cursor:pointer; }
+#policyBadge.policy-alert,.policy-refuse { color:var(--danger,#dd753a); }
+/* 只由右栏滚动，避免插件配置里再出现一条滚动条。 */
+#rightPanel #pluginsBox { padding:0; flex:none; font:12px/1.5 var(--font-sans); color:var(--text); }
+#rightPanel #pluginPanel { max-height:none; overflow:visible; padding:0 12px 12px; }
+#pluginsBox .policy-panel, #pluginsBox .plugin-item {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:9px; padding:12px;
+  background:var(--panel); border:1px solid var(--line); border-radius:8px;
+}
+#pluginsBox .policy-panel { margin:4px 12px 0; }
+#pluginsBox :is(.policy-enable,.plugin-section-title,.plugin-item-head) { font-size:13px; font-weight:600; }
+#pluginsBox .plugin-section-title { margin:16px 0 7px; }
+#pluginsBox :is(.policy-enable,.plugin-enable,.plugin-config) {
+  display:flex; align-items:center; justify-content:space-between; gap:8px; cursor:pointer; min-height:24px;
+}
+#pluginsBox input[type=checkbox] {
+  appearance:none; order:1; flex:none; margin:0; padding:3px; width:32px; height:18px;
+  border:0; border-radius:12px; background:var(--line-strong); cursor:pointer;
+}
+#pluginsBox input[type=checkbox]::before { content:''; display:block; width:12px; height:12px; background:var(--panel); border-radius:50%; }
+#pluginsBox input[type=checkbox]:checked { background:var(--accent); }
+#pluginsBox input[type=checkbox]:checked::before { transform:translateX(14px); background:var(--accent-fg); }
+#pluginsBox .policy-modes { display:grid; grid-template-columns:repeat(3,1fr); padding:3px; gap:3px; border-radius:7px; background:var(--panel-2); }
+#pluginsBox .policy-mode { position:relative; text-align:center; padding:6px 0; font-weight:600; color:var(--muted); cursor:pointer; border-radius:5px; }
+#pluginsBox .policy-mode input { position:absolute; inset:0; margin:0; width:100%; height:100%; opacity:0; cursor:inherit; }
+#pluginsBox .policy-mode:has(:checked) { background:var(--accent); color:var(--accent-fg); }
+#pluginsBox .policy-mode:has(:disabled) { opacity:.48; cursor:default; }
+#pluginsBox :is(.policy-mode:has(:focus-visible),input[type=checkbox]:focus-visible,button:focus-visible) { outline:2px solid var(--accent-warm); outline-offset:2px; }
+#pluginsBox :is(.policy-note,.plugin-hint,.plugin-tools,.plugin-other,.plugin-empty) { color:var(--muted); font-size:11.5px; }
+#pluginsBox .policy-effective { border-top:1px solid var(--line); padding-top:8px; font-size:11px; color:var(--muted); }
+#pluginsBox .line:empty { display:none; }
+#pluginsBox button { width:100%; border:1px solid var(--line); border-radius:5px; font:600 12px/1.4 var(--font-sans); padding:7px; background:var(--accent); color:var(--accent-fg); cursor:pointer; }
+#pluginsBox button.plugin-save { background:var(--accent-soft); color:var(--accent); }
+#pluginsBox button:hover:not(:disabled) { opacity:.85; }
+#pluginsBox button:disabled { opacity:.55; cursor:default; }
+#pluginsBox .basic-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+#pluginsBox .basic-tool { display:flex; align-items:center; justify-content:space-between; padding:7px 9px; background:var(--accent-soft); color:var(--muted); border-radius:5px; font-size:11px; }
+#pluginsBox .basic-tool code { font:600 12px var(--font-mono); color:var(--accent); }
+#pluginsBox :is(.plugin-item + .plugin-item,.plugin-other,.plugin-hint) { margin-top:9px; }
+@media (forced-colors:active) {
+  #pluginsBox input[type=checkbox] { appearance:auto; }
+  #pluginsBox input[type=checkbox]::before { display:none; }
+  #pluginsBox .policy-mode:has(:checked) { outline:2px solid Highlight; }
+}

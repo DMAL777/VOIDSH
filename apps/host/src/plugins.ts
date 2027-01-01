@@ -66,6 +66,7 @@ export interface PluginConfig {
   trustedPlugins?: string[];
   profiles: Record<string, Profile>;
   initial: string;
+  preferences?: {disabled:string[]; save:(profile:string,input:HttpRequests['plugins'])=>void};
 }
 
 const valid = (id: string) => typeof id === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(id);
@@ -192,6 +193,8 @@ export class ProfileManager {
   private readonly warn = () => this.ctx.logger.warn('plugin cleanup failed');
 
   constructor(ctx: Context, config: PluginConfig, guarded: boolean, publish: (name: string, generation: Generation) => void) {
+    this.preferences=config.preferences;
+    for(const key of config.preferences?.disabled??[])this.disabled.add(key);
     this.ctx = ctx;
     this.guarded = guarded;
     this.publish = publish;
@@ -204,6 +207,7 @@ export class ProfileManager {
     this.releaseAdmin=ctx.provide('vshPluginAdmin',{describe:tools=>this.describe(tools),configure:input=>this.configure(input)});
   }
 
+  private readonly preferences: PluginConfig['preferences'];
   private releaseAdmin?:()=>unknown;
   private version=0;
   private readonly disabled=new Set<string>();
@@ -241,7 +245,7 @@ export class ProfileManager {
       profile.plugins[index]={id:input.id,config};
       const key=this.key(name,input.id),disabled=new Set(this.disabled);
       if(input.enabled) disabled.delete(key); else disabled.add(key);
-      try {await this.replace(name,profile,disabled);}
+      try {await this.replace(name,profile,disabled,()=>this.preferences?.save(name,input));}
       catch(e){this.failed.add(key);throw e;}
       this.profiles.set(name,profile);
       if(input.enabled)this.disabled.delete(key);else this.disabled.add(key);
@@ -278,7 +282,7 @@ export class ProfileManager {
     return task;
   }
 
-  private async replace(name: string,profile=this.profiles.get(name),disabled=this.disabled) {
+  private async replace(name: string,profile=this.profiles.get(name),disabled=this.disabled, persist?:()=>void) {
     if (this.closed || !profile) throw new Error('profile unavailable');
     const ids = new Set<string>();
     const plan = profile.plugins.map(entry => {
@@ -307,6 +311,7 @@ export class ProfileManager {
         }, next.scopes);
       }
       if (this.closed) throw new Error('closed');
+      persist?.();
       this.publish(name, next);
     } catch (error) {
       await next.retire(this.warn);

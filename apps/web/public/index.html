@@ -170,6 +170,7 @@
         <div class="conn" id="conn">连接信息加载中…</div>
       </div>
       <div class="topbar-spacer"></div>
+      <button type="button" id="policyBadge" hidden>策略未知</button>
       <button id="themeToggle" class="icon-btn" type="button" title="切换深浅色" aria-label="切换深浅色主题">
         <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="3.5" fill="currentColor"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M13 3l-1.4 1.4M4.4 11.6L3 13" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/></svg>
       </button>
@@ -270,7 +271,7 @@
     <!-- /view:approval -->
     </div>
 
-    <details class="audit" id="pluginsBox"><summary>插件与工具来源</summary><div id="pluginPanel"></div></details>
+    <details class="audit" id="pluginsBox"><summary>插件与工具来源</summary><div id="policyPanel"></div><div id="pluginPanel"></div></details>
     <details class="audit" id="actionsBox"><summary>历史分支与失败重试</summary><div id="actionsPanel"></div></details>
     <details class="audit" id="usageBox"><summary>上下文估算与压缩</summary><div id="usagePanel"></div></details>
     <details class="audit" id="logBox"><summary>排障记录 · 已脱敏</summary><div id="logPanel"></div></details>
@@ -285,6 +286,7 @@
 <script src="/ui-plugins.js"></script>
 <script src="/store.js"></script>
 <script src="/client.js"></script>
+<script src="/policy-panel.js"></script>
 <script src="/plugin-panel.js"></script>
 <script src="/history-actions.js"></script>
 <script src="/diagnostic-panel.js"></script>

@@ -165,11 +165,11 @@ const schema = `
 `;
 
 /** 目录由宿主保护；数据库和 SQLite 辅助文件均不得指向链接。 */
-function databasePath(dir: string): string {
+export function databasePath(dir: string, name:'sessions.sqlite'|'policy.sqlite'='sessions.sqlite'): string {
   if (dir === ":memory:") return dir;
   mkdirSync(dir, { recursive: true });
   if (!lstatSync(dir).isDirectory()) throw new Error("invalid storage directory");
-  const file = path.join(dir, "sessions.sqlite");
+  const file = path.join(dir, name);
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
     const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
     if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("invalid storage file");

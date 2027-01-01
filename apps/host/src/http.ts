@@ -37,6 +37,7 @@ const STATIC: Record<string, string> = {
   "/ui-plugins.js": "ui-plugins.js",
   "/store.js": "store.js",
   "/client.js": "client.js",
+  "/policy-panel.js": "policy-panel.js",
   "/plugin-panel.js": "plugin-panel.js",
   "/history-actions.js": "history-actions.js",
   "/diagnostic-panel.js": "diagnostic-panel.js",
@@ -97,7 +98,7 @@ export class HostHttp {
       const pendingSessions = [...new Set(this.runtime.runs.list()
         .filter(run => !run.terminal && this.runtime.pendingAuthorizations(run.runId).length > 0)
         .map(run => run.sessionId))];
-      return json(200, { ...this.runtime.resourceSnapshot(), token: this.token,
+      return json(200, { ...this.runtime.resourceSnapshot(), ...(this.runtime.policyAdmin?{policy:this.runtime.policyAdmin.status()}:{}), token: this.token,
         ...(pendingSessions.length ? { pendingSessions } : {}),
         defaultCwd: this.runtime.defaultCwd, workspaces: await this.workspaceList(),
         port: Number(url.port || this.config.port), initialSessionId: this.runtime.newSessionId() } satisfies HttpResponses["bootstrap"]);
@@ -160,6 +161,17 @@ export class HostHttp {
         ...(workspaceId ? { workspaceId } : {}),
         ...(duplicate ? { duplicate: true } : {}),
       } satisfies HttpResponses["workspaces"]);
+    }
+    if(url.pathname===API_PATHS.policy && (req.method==='GET'||req.method==='POST')){
+      const write=req.method==='POST';
+      if(!(write?this.authorized(req):this.authorizedRead(req)))return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
+      const admin=this.runtime.policyAdmin;
+      if(!admin)return json(403,{error:'VSH_E_PROFILE_INVALID'});
+      if(!write)return json(200,admin.status());
+      const body=await readJson(req,true,2048);
+      if(!body||Object.keys(body).some(k=>!['enabled','mode','version','confirmYolo'].includes(k)))return json(400,{error:'VSH_E_PROFILE_INVALID'});
+      try{return json(200,await admin.configure(body as unknown as import('@voidsh/contracts').HttpRequests['policy']));}
+      catch{return json(409,{error:'VSH_E_PROFILE_INVALID',detail:'策略版本冲突、缺少确认或策略故障，请核对当前状态'});}
     }
     if(url.pathname===API_PATHS.plugins && (req.method==='GET'||req.method==='POST')){
       const write=req.method==='POST';

@@ -138,6 +138,36 @@ function resetSessionPanels() {
 
 installTheme(themeToggleBtn);
 const pluginsBox=document.getElementById('pluginsBox');
+const policyBadge=document.getElementById('policyBadge'), policyPanel=document.getElementById('policyPanel');
+let policySeq=0, policyView='', policySaving=false;
+function renderPolicy(data,force=false){
+  if(!policyBadge||!policyPanel||typeof showPolicy!=='function')return;
+  policyBadge.hidden=false;
+  policyBadge.textContent=policyLabel(data);
+  policyBadge.className=data?.effective==='yolo'||data?.effective==='deny'?'policy-alert':'';
+  const key=JSON.stringify(data);
+  if(!force&&policyView===key)return;
+  policyView=key;
+  showPolicy(policyPanel,data,async input=>{
+    if(policySaving)throw Error('策略正在保存');
+    policySaving=true; ++policySeq;
+    try{renderPolicy(await api(routes.policy,{method:'POST',body:JSON.stringify(input)}),true);}
+    catch(e){policySaving=false;await pollPolicy();throw e;}
+    finally{policySaving=false;}
+  });
+}
+async function pollPolicy(){
+  if(!policyView||policySaving||pageClosing||!token)return;
+  const seq=++policySeq;
+  try{const data=await api(routes.policy);if(seq===policySeq)renderPolicy(data);}
+  catch{if(seq===policySeq)renderPolicy(null);}
+}
+policyBadge?.addEventListener('click',()=>{
+  setRightPanel(true);
+  pluginsBox.open=true;
+  policyPanel.scrollIntoView?.({block:'nearest'});
+  void pollPolicy();
+});
 let pluginEpoch=0;
 async function refreshPlugins(){
   const root=document.getElementById('pluginPanel'),epoch=++pluginEpoch;
@@ -1409,6 +1439,7 @@ async function boot() {
     body = await api(routes.bootstrap);
     if (!body?.token || !body.initialSessionId) throw new Error("初始化失败");
     token = body.token;
+    if(body.policy)renderPolicy(body.policy);
     state.ready = true;
     state.readOnlyDemo = !!body.readOnlyDemo;
     notify('settings');
@@ -1518,6 +1549,7 @@ async function boot() {
 // 关闭页面只关流：不发取消、不留连接，也不在页面已卸载后继续重连。
 if (typeof window !== "undefined" && window.addEventListener) {
   // 仅有后台运行时刷新清单，避免为每个会话常驻连接。
+  const policyTimer=policyBadge&&window.setInterval?.(()=>{if(!document.hidden)void pollPolicy();},3500);
   const piTimer=piForm && window.setInterval?.(()=>{
     if (state.busy || executingCommand || piActive) void refreshPi();
   }, 650);
@@ -1529,7 +1561,7 @@ if (typeof window !== "undefined" && window.addEventListener) {
   }, 2000);
   window.addEventListener('focus', () => { if (state.ready && !pageClosing) void refreshSessions(); });
   window.addEventListener("pagehide", event => {
-    if (!event?.persisted) { window.clearInterval?.(timer); if(piTimer) window.clearInterval?.(piTimer); }
+    if (!event?.persisted) { window.clearInterval?.(timer); if(policyTimer)window.clearInterval?.(policyTimer); if(piTimer) window.clearInterval?.(piTimer); }
     if (!event?.persisted) {
       for (const cleanup of disposers) cleanup?.();
       ui.dispose();
