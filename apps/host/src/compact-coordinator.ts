@@ -27,6 +27,7 @@ export class CompactCoordinator {
   private disposed = false;
   constructor(ports: Ports) { this.ports = ports; }
   get size() { return this.locks.size; }
+  afterRollback(session:string) { this.defer(session, Infinity); }
   has(session: string) { return this.locks.has(session); }
   dispose() {
     this.disposed = true;

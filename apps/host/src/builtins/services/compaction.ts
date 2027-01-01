@@ -32,7 +32,7 @@ export function autoPlan(history: TurnMessage[], previous: Checkpoint | undefine
   if (eligible < Math.ceil(threshold / 10)) return;
   return { keepRecentTurns, tokens, eligible, threshold };
 }
-const digest = (messages: TurnMessage[]) => createHash('sha256').update(JSON.stringify(messages)).digest('hex');
+export const digest = (messages: TurnMessage[]) => createHash('sha256').update(JSON.stringify(messages)).digest('hex');
 export function checkpointFor(history: TurnMessage[], saved?: Checkpoint) {
   if (saved && Number.isSafeInteger(saved.count) && saved.count > 0 && saved.count % 2 === 0 && saved.count <= history.length &&
       typeof saved.summary === 'string' && saved.summary.trim() && saved.summary.length <= 12000 && saved.digest === digest(history.slice(0,saved.count))) return saved;

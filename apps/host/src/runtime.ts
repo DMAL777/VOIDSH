@@ -3,6 +3,7 @@ import { RuntimeUnavailableError, validateConfig, type RuntimeConfig } from './r
 export { RuntimeUnavailableError, type RuntimeConfig } from './runtime-config.ts';
 import { workspaceTools } from './workspace-tools.ts';
 import { PiHost } from './pi-host.ts';
+import { ContextWorkspace } from './builtins/services/context-workspace.ts';
 import { RunOrchestrator } from './run-orchestrator.ts';
 /**
  * Cordis 服务：VoidSH 运行时的组合根。
@@ -124,7 +125,10 @@ export class VshRuntime extends Service {
         engine:ports=>this.services.get('engine')(ports), transform:this.services.get('context'),
         defaultCwd:this.defaultCwd, bash:tools.bash, warn,
       });
-      this.defaults=tools.defaults;
+      // 清单使用独立描述器；运行实例始终由编排器按会话创建。
+      const catalog = new ContextWorkspace(this.sessions,'',()=>{},warn);
+      this.defaults=config.contextWorkspace && !config.readOnlyDemo && catalog.available
+        ? tools.defaults.fork([catalog.tool()]) : tools.defaults;
       if (!config.readOnlyDemo && this.gateway.removeConnection && this.gateway.discoverModels && this.sessions.readProviders && this.sessions.writeProviders) {
         this.providers = new ProviderSettings(this.gateway,this.sessions,config.storeDir);
       }

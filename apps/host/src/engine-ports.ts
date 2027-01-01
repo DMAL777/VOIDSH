@@ -14,6 +14,7 @@ interface HostPorts {
   bash: boolean;
   active(): boolean;
   beforeStep(): boolean;
+  onStatus?: (status:number) => void;
   publish(event: VshEvent): void;
   changeStatus(run: RunId, status: RunStatus): void;
 }
@@ -32,7 +33,7 @@ export function enginePorts(host: HostPorts, runId: RunId, signal: AbortSignal, 
     // 模型出口只有一个：连接 ID 决定端点与凭据引用，扩展与引擎都拿不到 base URL 之外的自由。
     streamFn: host.gateway.streamFnFor(connectionId, (code) => {
       gatewayFailure = code;
-    }),
+    }, host.onStatus),
     model: host.model,
     ...(pi ? { piEvent: pi.report, thinkingLevel: pi.thinking() } : {}),
     transformContext: pi ? async messages => {

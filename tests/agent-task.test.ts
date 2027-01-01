@@ -110,7 +110,11 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
       let data = '';
       req.setEncoding('utf8');
       for await (const chunk of req) data += chunk;
-      seen.push(JSON.parse(data));
+      const body: Body = JSON.parse(data);
+      // 任务断言比较工具正文，计量后缀由 runtime-meter 测试单独验证。
+      const tail = body.messages.at(-1);
+      if (tail?.role === 'tool' && typeof tail.content === 'string') tail.content = tail.content.replace(/\n\n\[runtime-meter\] [^\n]*$/, '');
+      seen.push(body);
       if(mode==='stale-before' && seen.length===4) writeFileSync(join(scratch,path),external);
       res.writeHead(200, {'Content-Type':'text/event-stream'});
       const emit = (delta:unknown, finish_reason:string|null=null) => res.write(`data: ${JSON.stringify({id:'qa',object:'chat.completion.chunk',created:1,model:'mock/agent',choices:[{index:0,delta,finish_reason}]})}\n\n`);

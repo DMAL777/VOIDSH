@@ -18,6 +18,7 @@ export interface SessionWorkspaces extends WorkspaceRegistry {
   createSession(session: SessionId, workspaceId: string, now: string): void;
 }
 
+const compactHead = `SELECT seq FROM compactions WHERE session_id=? AND state IN ('pending','accepted') ORDER BY seq DESC LIMIT 1`;
 const selectSessions = `SELECT s.*, w.cwd FROM sessions s
   LEFT JOIN session_workspaces w ON w.session_id=s.id`;
 
@@ -173,6 +174,15 @@ export class SQLiteStore implements SessionRepository {
     this.db = new DatabaseSync(databasePath(dir));
     try {
       this.db.exec(schema);
+      // 旧版本已经应用的摘要不应在升级后被误判为待验证。保留撤销记录，防止版本 ID 重用。
+      this.db.exec('BEGIN IMMEDIATE');
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('compactions') WHERE name='state'").get()) {
+        this.db.exec(`ALTER TABLE compactions ADD COLUMN state TEXT NOT NULL DEFAULT 'accepted'
+          CHECK(state IN ('pending','accepted','rejected','undone'))`);
+      }
+      this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS compaction_version ON compactions(session_id,json_extract(payload,'$.id'));
+        CREATE INDEX IF NOT EXISTS compaction_active ON compactions(session_id,seq) WHERE state IN ('pending','accepted');
+        COMMIT`);
       this.registry = createRegistry(this.db);
     } catch (error) {
       this.db.close();
@@ -225,17 +235,30 @@ export class SQLiteStore implements SessionRepository {
     this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
   }
 
-  latestCompact(id: SessionId): Checkpoint | undefined {
-    const row = this.db.prepare('SELECT payload FROM compactions WHERE session_id=? ORDER BY seq DESC LIMIT 1').get(id);
-    return row ? JSON.parse(String(row.payload)) as Checkpoint : undefined;
+  private compact(id: SessionId, pendingOnly: boolean): Checkpoint | undefined {
+    const row = this.db.prepare(`SELECT payload,state FROM compactions WHERE seq=(${compactHead})`).get(id);
+    if (!row || (pendingOnly && row.state !== 'pending')) return;
+    return JSON.parse(String(row.payload)) as Checkpoint;
   }
+
+  latestCompact(id: SessionId) { return this.compact(id, false); }
+  pendingCompact(id: SessionId) { return this.compact(id, true); }
 
   saveCompact(id: SessionId, value: Checkpoint) {
-    this.db.prepare('INSERT INTO compactions(session_id,payload) VALUES (?,?)').run(id, JSON.stringify(value));
+    this.db.prepare(`INSERT INTO compactions(session_id,payload,state) VALUES (?,?,'pending')`).run(id, JSON.stringify(value));
   }
 
+  // 先选当前版本，再校验候选。不能跳过已接受的栈顶，去改更早的待验证版本。
+  private settleCompact(id: SessionId, checkpointId: string, state: 'accepted' | 'rejected') {
+    return this.db.prepare(`UPDATE compactions SET state=? WHERE seq=(${compactHead})
+      AND state='pending' AND json_extract(payload,'$.id')=?`).run(state, id, checkpointId).changes === 1;
+  }
+
+  acceptCompact(id: SessionId, checkpointId: string) { return this.settleCompact(id, checkpointId, 'accepted'); }
+  rejectCompact(id: SessionId, checkpointId: string) { return this.settleCompact(id, checkpointId, 'rejected'); }
+
   undoCompact(id: SessionId) {
-    return this.db.prepare('DELETE FROM compactions WHERE seq=(SELECT max(seq) FROM compactions WHERE session_id=?)').run(id).changes === 1;
+    return this.db.prepare(`UPDATE compactions SET state='undone' WHERE seq=(${compactHead})`).run(id).changes === 1;
   }
 
   async appendMessage(id: SessionId, message: ChatMessage): Promise<void> {

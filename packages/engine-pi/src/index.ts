@@ -8,6 +8,7 @@
  *
  * 上游用法全部照抄自 .upstream-audit 的 d.ts（见 docs/PROGRESS.md §2），改版本时必须重新核对。
  */
+import { RuntimeMeter } from './runtime-meter.ts';
 export { normalizeContext } from "@earendil-works/pi-ai";
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentMessage, AgentTool, AgentToolResult, StreamFn } from "@earendil-works/pi-agent-core";
@@ -91,6 +92,8 @@ function meter(usage?: AssistantMessage['usage']) {
 }
 
 export interface EnginePorts {
+  /** 默认开启：从第二次模型请求开始，在工具结果或追问末尾附加临时运行计量。 */
+  runtimeMeter?: boolean;
   beforeStep?: () => boolean;
   steering?: {
     next(canFollow: boolean): {id:string; mode:'steer'|'followUp'; text:string} | undefined;
@@ -274,6 +277,7 @@ export class PiEngine {
     // P120：仅标记 true 且计数提示已给出且非中断轮时，在计数提示后另起一行追加固定一句；不注入原文。
     if (input.prevReplyMissing === true && missingReplies > 0 && input.prevRunFailed !== true) systemPrompt += `\n上一轮缺少有效回复，任务目标或约束可能缺失。先用可用的只读工具确认文件现状，仍不明确时请用户补充，不要盲目写入。`;
     if (input.prevRunFailed === true) systemPrompt += `\n上一轮失败或取消，不能假定操作已回滚；继续前请核实文件现状。先用可用的只读工具确认，不要盲目重复写入。`;
+    const feedback = this.ports.runtimeMeter === false ? undefined : new RuntimeMeter();
     const report = this.ports.piEvent;
     let turnIndex = -1;
     const agent = new Agent({
@@ -293,6 +297,7 @@ export class PiEngine {
       streamFn: (...args) => {
         if (!signal.aborted && this.ports.beforeStep?.() === false) failure = 'VSH_E_BUDGET_EXCEEDED';
         if (signal.aborted || failure === 'VSH_E_BUDGET_EXCEEDED') throw Error('运行已终止');
+        if (feedback) args[1] = feedback.request(args[1], args[0].contextWindow);
         return this.ports.streamFn(...args);
       },
       ...(this.ports.transformContext ? { transformContext: this.ports.transformContext } : {}),
@@ -353,6 +358,7 @@ export class PiEngine {
         case "message_end": {
           if (!isAssistant(event.message)) break;
           const message = event.message;
+          feedback?.record(message);
           stopReason = mapStopReason(message.stopReason);
           // Pi 按 content 执行工具；兼容节点即便误报 stop，也必须在同一预算闸门前停下。
           if (stopReason === 'stop' && message.content.some(block => block.type === 'toolCall')) stopReason = 'toolUse';

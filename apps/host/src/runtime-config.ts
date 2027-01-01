@@ -8,6 +8,8 @@ import type { AutoCompact } from './compact-coordinator.ts';
 
 
 export interface RuntimeConfig {
+  contextWorkspace?: boolean;
+  runtimeMeter?: boolean;
   autoCompact?: AutoCompact;
   budget?: RunBudget;
   retention?: {maxCompletedRuns?:number; maxCompletedEvents?:number};

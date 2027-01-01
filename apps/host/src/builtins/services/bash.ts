@@ -3,9 +3,10 @@ import { accessSync, constants, statSync } from 'node:fs';
 import path from 'node:path';
 import type { RegisteredTool, ToolExecutor } from '@voidsh/core';
 import type { AuthorizationRequest } from '@voidsh/contracts';
+import { bashOutputStore } from './output-store.ts';
 
 const windows = process.platform === 'win32';
-const defaultMs = 120_000, maxMs = 600_000, maxBytes = 64 * 1024;
+const defaultMs = 120_000, maxMs = 600_000;
 
 /** 仅解析宿主可信配置和系统安装目录，不从项目目录发现解释器。 */
 export function findBash(configured?: string): string | undefined {
@@ -58,16 +59,9 @@ export function bashTool(executable: string, cwd: string, credentials: readonly 
         cwd, env: environment(executable, credentials), windowsHide: true, detached: !windows,
         shell: false, stdio: ['ignore', 'pipe', 'pipe'],
       });
-      const capture = (stream: NodeJS.ReadableStream) => {
-        const bytes = Buffer.alloc(maxBytes);
-        let size = 0;
-        stream.on('data', (chunk: Buffer) => {
-          if (size < maxBytes) chunk.copy(bytes, size);
-          size += chunk.length;
-        });
-        return () => bytes.toString('utf8', 0, Math.min(size, maxBytes)) + (size > maxBytes ? '\n[输出已截断]' : '');
-      };
-      const stdout = capture(child.stdout), stderr = capture(child.stderr);
+      const out = bashOutputStore.capture(), err = bashOutputStore.capture();
+      child.stdout.on('data', out.write);
+      child.stderr.on('data', err.write);
       let stopped = '', done = false, fallback: NodeJS.Timeout | undefined;
       function finish(code: number | null, reason: string) {
         if (done) return;
@@ -77,7 +71,8 @@ export function bashTool(executable: string, cwd: string, credentials: readonly 
         clearTimeout(fallback);
         const summary = stopped || reason || `退出码 ${code}`;
         const ok = !stopped && code === 0;
-        resolve({ ok, summary, details: { stdout: stdout(), stderr: stderr(), code: code ?? -1, killed: !!stopped }, content: `${summary}\nstdout:\n${stdout()}\nstderr:\n${stderr()}`,
+        const stdout = out.finish(), stderr = err.finish();
+        resolve({ ok, summary, details: { stdout, stderr, code: code ?? -1, killed: !!stopped }, content: `${summary}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
           ...(!ok ? { errorCode: stopped === '已取消' ? 'VSH_E_ENGINE_CANCELLED' as const : 'VSH_E_TOOL_FAILED' as const } : {}) });
       }
       function stop(reason: string) {

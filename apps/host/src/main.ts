@@ -152,6 +152,8 @@ let runtime: VshRuntime | undefined;
 await ctx.plugin((nested: Context) => {
   runtime = new VshRuntime(nested, {
     piExtensions: preloadedPiExtensions(),
+    contextWorkspace: process.env.VSH_CONTEXT_WORKSPACE === '1',
+    runtimeMeter: process.env.VSH_RUNTIME_METER !== '0',
     ...(process.env.VSH_AUTO_COMPACT === '0' ? {autoCompact:false} : {}),
     budget: {
       ...(process.env.VSH_MAX_TOKENS ? {maxTokens:Number(process.env.VSH_MAX_TOKENS)} : {}),

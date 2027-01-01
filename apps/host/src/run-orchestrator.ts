@@ -11,6 +11,7 @@ import { runJournal } from './run-journal.ts';
 import { createSteering, type Steering } from './builtins/services/steering.ts';
 import { openPi, type PiRun } from './adapters/pi-events.ts';
 import type { RunOutcome } from "@voidsh/engine-pi";
+import { ContextWorkspace } from './builtins/services/context-workspace.ts';
 import { enginePorts } from './engine-ports.ts';
 import { buildSystemPrompt } from "./builtins/prompt.ts";
 interface ActiveRun {
@@ -22,7 +23,7 @@ interface ActiveRun {
 }
 
 interface RunPorts {
-  config: Pick<RuntimeConfig,'systemPrompt'|'budget'|'piExtensions'>;
+  config: Pick<RuntimeConfig,'systemPrompt'|'budget'|'piExtensions'|'contextWorkspace'|'runtimeMeter'|'readOnlyDemo'>;
   sessions: Storage;
   runs: RunRegistry;
   policy: ReturnType<typeof attachPolicy>;
@@ -93,6 +94,14 @@ export class RunOrchestrator {
     let dispatcher=this.host.dispatcher(cwd);
     const lease=this.host.acquire();
     let pi: PiRun | undefined;
+    const work = new ContextWorkspace(this.host.sessions,session,()=>{
+      this.compacting.afterRollback(session);
+      this.publish({type:'notice',runId,
+      code:'VSH_I_CONTEXT_ROLLBACK',level:'info',detail:'上游拒绝候选上下文，已回退。未自动重试。'});
+    },this.host.warn);
+    if (this.host.config.contextWorkspace && !this.host.config.readOnlyDemo && work.available) {
+      dispatcher = dispatcher.fork([work.tool()]);
+    }
     let handedOff = false;
     try {
       if (lease) dispatcher = lease.generation.bind(dispatcher);
@@ -106,7 +115,7 @@ export class RunOrchestrator {
         });
         if (pi.extra.length) dispatcher = dispatcher.fork(pi.extra);
       }
-      const result = await this.launch(runId, session, controller, selectedConnection, dispatcher, prompt, cwd, () => {
+      const result = await this.launch(runId, session, controller, selectedConnection, dispatcher, prompt, cwd, work, () => {
         void pi?.close(); lease?.release();
       }, pi, lease);
       handedOff = true;
@@ -117,7 +126,7 @@ export class RunOrchestrator {
   }
 
   private async launch(runId: RunId, session: SessionId, controller: AbortController, connectionId: string,
-    dispatcher: ToolDispatcher<AuthorizationRequest>, prompt: string, cwd: string | undefined, release: () => void, pi?: PiRun, lease?: ReturnType<ProfileManager['acquire']>): Promise<RunId> {
+    dispatcher: ToolDispatcher<AuthorizationRequest>, prompt: string, cwd: string | undefined, work: ContextWorkspace, release: () => void, pi?: PiRun, lease?: ReturnType<ProfileManager['acquire']>): Promise<RunId> {
     let systemPrompt = buildSystemPrompt(dispatcher, this.host.config.systemPrompt, cwd, !!this.policy);
     const extra = lease?.beforeRun({runId,sessionId:session,prompt});
     if (extra) systemPrompt += `\n\n${extra}`;
@@ -141,11 +150,17 @@ export class RunOrchestrator {
     try {
       const ports = enginePorts({
         gateway:this.host.gateway, model:this.host.models().get(connectionId) ?? this.host.gateway.buildModel(connectionId),
-        transform:this.host.transform, policy:this.policy, bash:this.host.bash,
+        onStatus:status=>{ if (!controller.signal.aborted && !this.disposed && status>=400) work.response(status); },
+        transform:dispatcher.has('context_compact') ? messages=>this.host.transform(work.project(messages)) : this.host.transform, policy:this.policy, bash:this.host.bash,
         active:()=>this.active.has(runId), beforeStep:()=>this.runs.beforeStep(runId),
-        publish:event=>this.publish(event), changeStatus:(id,status)=>this.changeStatus(id,status),
+        publish:event=>{
+          // HTTP 200 后仍可能断流。仅完整的助手轮才能把候选变为可恢复版本。
+          if (event.type==='message_end' && (event.stopReason==='stop' || event.stopReason==='toolUse') &&
+              !controller.signal.aborted && !this.disposed) work.response(200);
+          this.publish(event);
+        }, changeStatus:(id,status)=>this.changeStatus(id,status),
       },runId,controller.signal,connectionId,dispatcher,pi);
-      engine = this.host.engine({...ports,steering:queue});
+      engine = this.host.engine({...ports,steering:queue,runtimeMeter:this.host.config.runtimeMeter !== false});
     } catch (error) {
       controller.abort();
       throw error;
@@ -174,6 +189,7 @@ export class RunOrchestrator {
       const context = manual ? this.compacting.context(snapshot) :
         await this.compacting.beforeRun(snapshot, runId, connectionId, window, controller.signal, pi);
       controller.signal.throwIfAborted();
+      work.begin(snapshot.context.history,snapshot.ids,context.summary);
       return engine.run({ runId, sessionId: session, prompt, ...context, systemPrompt }, controller.signal);
     })();
     void completion

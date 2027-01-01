@@ -340,7 +340,7 @@ export class ModelGateway {
    * onFailure 把具体失败码交回调用方 —— Pi 会把流错误折叠成 stopReason:"error"，
    * 不在这里给出的话，运行终态就只剩一个笼统的「流中断」，无法区分拒发、鉴权失败与断流。
    */
-  streamFnFor(connectionId: string, onFailure?: (code: VshErrorCode, detail: string) => void): StreamFn {
+  streamFnFor(connectionId: string, onFailure?: (code: VshErrorCode, detail: string) => void, onStatus?: (status:number) => void): StreamFn {
     const connection = this.connection(connectionId);
     return (model, context, options) => {
       // Pi 要求非空凭据；本机占位值只给 SDK，出口重建请求头时一律丢弃。
@@ -373,6 +373,7 @@ export class ModelGateway {
         try {
           const inner = this.controlledFetch(connection, controller.signal, onFailure, true);
           const response = await inner(input, init);
+          if (!controller.signal.aborted) onStatus?.(response.status);
           if (!response.body) return response;
           armIdle();
           // 手动逐块读而不是 pipeThrough：只有在这一层才分得清「上游中途断开」与「根本连不上」。
