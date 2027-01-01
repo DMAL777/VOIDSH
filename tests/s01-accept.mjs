@@ -212,17 +212,19 @@ try{
       const next=await run(marker);assert.equal(next.status,'succeeded');
       const old=await api('/'+runId);assert.equal(old.status,'cancelled');
       assert.equal(old.events.filter(x=>x.event.type==='run_finished').length,1);
-      assert.equal(seen.length,4);assert.deepEqual(seen.map(x=>x.messages.filter(m=>m.role!=='system').map(m=>m.role)),[['user'],['user'],['user'],['user']]);
-      assert.ok(!/bad-key|disconnect|PARTIAL|cancel/.test(JSON.stringify(seen[3].messages.filter(m=>m.role!=='system'))));
+      assert.equal(seen.length,4);assert.deepEqual(seen.map(x=>x.messages.filter(m=>m.role!=='system').map(m=>m.role)),[['user'],['user'],['user'],['user','assistant','user']]);
+      assert.ok(!/bad-key|disconnect/.test(JSON.stringify(seen[3].messages.filter(m=>m.role!=='system'))));
       assert.doesNotMatch(JSON.stringify(seen[3].messages),/历史轮缺少有效回复/);
       for(const i of [1,2,3]){
         const system=JSON.stringify(seen[i].messages.filter(m=>m.role==='system'));
-        assert.match(system,/上一轮失败或取消，不能假定操作已回滚；继续前请核实文件现状/);
+        assert.doesNotMatch(system,/上一轮失败或取消/);
+        assert.match(JSON.stringify(seen[i].messages),/上一轮失败或取消，不能假定操作已回滚；继续前请核实文件现状/);
         assert.doesNotMatch(system,/上一轮缺少有效回复/);
         assert.doesNotMatch(system,/bad-key|disconnect|PARTIAL/);
       }
       assert.equal((await run('continue')).status,'succeeded');
-      assert.doesNotMatch(JSON.stringify(seen[4].messages),/不能假定操作已回滚/);
+      assert.doesNotMatch(JSON.stringify(seen[4].messages.at(-1)),/不能假定操作已回滚/);
+      assert.match(JSON.stringify(seen[4].messages),/PARTIAL.*中止/);
     });
   }else if(mode==='isolation'){
     const other=randomUUID(), follow=randomUUID();
@@ -254,7 +256,7 @@ try{
       assert.doesNotMatch(JSON.stringify(seen[3].messages),/不能假定操作已回滚/);
       assert.equal((await run(third)).status,'succeeded');
       const turns=seen[4].messages.filter(m=>m.role!=='system');assert.equal(turns.length,5);
-      assert.match(JSON.stringify(seen[4].messages.filter(m=>m.role==='system')),/不能假定操作已回滚/);
+      assert.match(JSON.stringify(turns.at(-1)),/不能假定操作已回滚/);
       assert.doesNotMatch(JSON.stringify(seen[4].messages),/pending-qa|never-write-qa|s03\.txt/);
       for(const [i,v] of [marker,answer,second,answer,third].entries())assert.ok(JSON.stringify(turns[i].content).includes(v),'模型历史缺失');
     });

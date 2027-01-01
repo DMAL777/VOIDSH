@@ -1,8 +1,22 @@
 import type { ChatMessage, RunId, RunStatus, SessionId } from "@voidsh/contracts";
 
-/** 仅拼接同会话、成功且无矛盾的完整轮次，异常历史仅传统计信息。 */
+import {visibleMessage, type HistoryTurn, type Transcript} from '@voidsh/engine-pi';
+import type { Storage } from './registry.ts';
+
+// 内部原生记录不进入可枚举的文本投影，避免摘要、日志和异构模型收到专属字段。
+function restored(read:Storage['readTranscript'],session:string,id:string,status:RunStatus): Transcript | undefined {
+  try {
+    const row=read?.(session,id);
+    if(!row || row.status!==status) return;
+    const messages=row.messages.map(visibleMessage).filter(m=>m!==undefined);
+    if(messages.length!==row.messages.length || messages[0]?.role!=='user') return;
+    return {model:row.model,messages};
+  } catch { return; }
+}
+
+/** 旧账只恢复成功对话。主动取消必须另有完整封口记录才能续接。 */
 export function buildHistory(messages: readonly ChatMessage[], session: SessionId, runId: RunId,
-  lookup: (id: RunId) => { sessionId: SessionId; status: RunStatus } | undefined, userIds?: string[]) {
+  lookup: (id: RunId) => { sessionId: SessionId; status: RunStatus } | undefined, userIds?: string[], read?:Storage['readTranscript']) {
   const textOf = (m: ChatMessage): string =>
     m.content.map((b) => {
       if (b.type === "text") return b.text;
@@ -46,16 +60,30 @@ export function buildHistory(messages: readonly ChatMessage[], session: SessionI
     }
     byRun.set(m.runId, slot);
   }
-  const history: { role: "user" | "assistant"; text: string }[] = [];
+  const history:HistoryTurn[]=[];
+  let resumed=false;
   let missingReplies = 0;
   let historyGaps = 0; // task-6 F11：矛盾轮/孤答案被跳过——只传条数供固定提示，不含正文、不拼回可疑历史
   for (const [rid, pair] of byRun) {
-    if (lookup(rid)?.status !== "succeeded") continue;
+    const status=lookup(rid)?.status;
+    if (status!=='succeeded' && status!=='cancelled') continue;
     // task-5：同 run 同角色文本矛盾的整轮不传（不计缺回复、不动原始账本），其他正常轮不受影响。
     if (contradicted.has(`${rid}\u0000user`) || contradicted.has(`${rid}\u0000assistant`)) {
       historyGaps += 1; // F11：矛盾轮
       continue;
     }
+    const native=pair.user!==undefined && rid!==runId ? restored(read,session,rid,status) : undefined;
+    if(native && (status==='cancelled' || native.messages.some(m=>m.role==='toolResult'))) {
+      const prompt=[pair.user!,...[...(additions.get(rid)?.values() ?? [])].map(textOf)].join('\n\n');
+      const fallback=pair.assistant || (status==='cancelled' ? '本轮已中止，操作可能未回滚，继续前请核实文件现状。' : '工具已执行，请核实文件现状。');
+      const answer:HistoryTurn={role:'assistant',text:fallback};
+      Object.defineProperty(answer,'transcript',{value:native});
+      userIds?.push(ids.get(rid)!);
+      history.push({role:'user',text:prompt},answer);
+      if(rid===lastUserId) resumed=true;
+      continue;
+    }
+    if(status==='cancelled') continue;
     if (pair.assistant === undefined && pair.user !== undefined) missingReplies += 1;
     if (pair.user === undefined) {
       if (pair.assistant !== undefined) historyGaps += 1; // F11：孤答案（本轮 user 缺失）
@@ -77,7 +105,7 @@ ${textOf(entry)}`;
     history.push({ role: "user", text: prompt }, { role: "assistant", text: pair.assistant });
   }
   const lastStatus = lastUserId === undefined ? undefined : lookup(lastUserId)?.status;
-  const prevRunBroken = lastStatus === "failed" || lastStatus === "cancelled";
+  const prevRunBroken = lastStatus === 'failed' || (lastStatus === 'cancelled' && !resumed);
   const lastSlot = lastUserId === undefined ? undefined : byRun.get(lastUserId);
   const prevReplyMissing = lastStatus === "succeeded" && lastSlot?.user !== undefined && lastSlot?.assistant === undefined;
   return {

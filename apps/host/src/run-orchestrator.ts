@@ -9,7 +9,7 @@ import type { PiHost } from './pi-host.ts';
 import type { CompactCoordinator } from './compact-coordinator.ts';
 import type { ProfileManager } from './plugins.ts';
 import type { attachPolicy } from './builtins/policy.ts';
-import { runJournal } from './run-journal.ts';
+import { runJournal, transcriptJournal } from './run-journal.ts';
 import { createSteering, type Steering } from './builtins/services/steering.ts';
 import { openPi, type PiRun } from './adapters/pi-events.ts';
 import type { RunOutcome } from "@voidsh/engine-pi";
@@ -19,6 +19,7 @@ import { buildSystemPrompt } from "./builtins/prompt.ts";
 // 终态和资源退出是两件事。只累计提交次数，不在回执里留文件名、命令或输出。
 class RunCleanup {
   fileChanges = 0;
+  readonly changes:string[]=[];
   bash = false;
   uncertain = false;
   readonly tools = new Set<Promise<unknown>>();
@@ -213,6 +214,7 @@ export class RunOrchestrator {
     const queue = createSteering(this.host.sessions,runId,event => this.publish(event));
     let engine: Engine;
     const cleanup = new RunCleanup();
+    let transcript: ReturnType<typeof transcriptJournal>;
     try {
       const ports = enginePorts({
         gateway:this.host.gateway, model:this.host.models().get(connectionId) ?? this.host.gateway.buildModel(connectionId),
@@ -262,7 +264,8 @@ export class RunOrchestrator {
           return result;
         } finally { cleanup.tools.delete(pending); }
       };
-      engine = this.host.engine({...ports,steering:queue,runtimeMeter:this.host.config.runtimeMeter !== false});
+      transcript=transcriptJournal(this.host.sessions,runId,ports.model,this.host.warn);
+      engine = this.host.engine({...ports,transcript:{...transcript.port,projectTail:messages=>this.host.transform(messages)},steering:queue,runtimeMeter:this.host.config.runtimeMeter !== false});
     } catch (error) {
       controller.abort();
       throw error;
@@ -291,7 +294,7 @@ export class RunOrchestrator {
       const context = manual ? this.compacting.context(snapshot) :
         await this.compacting.beforeRun(snapshot, runId, connectionId, window, controller.signal, pi);
       controller.signal.throwIfAborted();
-      work.begin(snapshot.context.history,snapshot.ids,context.summary);
+      work.begin(snapshot.context.history,snapshot.ids,context.summary,transcript.port.model);
       const fileParts = (attachments ?? [])
         .filter((a): a is Extract<RunAttachment, { kind: "file" }> => a.kind === "file")
         .map((a) => `[附件：${a.name}]\n\`\`\`\n${a.text}\n\`\`\``);
@@ -331,7 +334,7 @@ export class RunOrchestrator {
         if (this.disposed || record.terminal) return;
         this.policy?.settlePendingFor(runId);
         // 先持久后收口（QA 中检）；持久失败就地降级存储码，绝不让用户看到成功却未存、绝不外抛。
-        return this.journal.persistAndFinish(runId, session, outcome.status, outcome.reason, outcome.text, outcome.stopReason);
+        return this.journal.persistAndFinish(runId, session, outcome.status, outcome.reason, outcome.text, outcome.stopReason,()=>transcript.seal('succeeded',[]));
       })
       .catch(async () => {
         this.runs.stopClock(runId);
@@ -345,6 +348,10 @@ export class RunOrchestrator {
       })
       .finally(async () => {
         if (cleanup.tools.size) await Promise.allSettled(cleanup.tools);
+        if (record.status==='cancelled' && !this.disposed) {
+          if(cleanup.bash) cleanup.changes.push('命令可能已改变磁盘，结果需核实。');
+          if(!transcript.seal('cancelled',cleanup.changes)) cleanup.uncertain=true;
+        }
         this.active.delete(runId);
         if (!this.disposed) {
           dispatcher.releaseRun(runId);
@@ -385,6 +392,7 @@ export class RunOrchestrator {
       // 只剩 authorization_required），再作废这次攒下的批准，最后才封终态。反过来的话，
       // 终态叙述的同步回调会看到 pending 仍在、decide() 仍返回 true，而 since() 里
       // 根本找不到 authorization_decided。已经被批准过的请求不在 pending 里，不会被改记。
+      if(record.status==='awaiting_authorization') this.active.get(runId)?.cleanup.changes.push('等待审批时停止，待审批操作未获授权。');
       this.policy?.cancel(runId);
       // 以注册表为准：只有它能把未终态的 run 占成 cancelled。
       if (!this.runs.cancel(runId)) return false;
@@ -450,7 +458,10 @@ export class RunOrchestrator {
     }
     // link/rename 已提交后才收到取消时，事件流已封口，仍计入清理回执。
     const active = this.active.get(event.runId);
-    if (active && event.type === 'file_change') active.cleanup.fileChanges++;
+    if (active && event.type === 'file_change') {
+      active.cleanup.fileChanges++;
+      active.cleanup.changes.push(`已${event.kind==='created'?'创建':'替换'} ${JSON.stringify(event.target)}（${event.bytes} 字节），未回滚。`);
+    }
     const result = this.runs.publish(event.runId, event);
     const sequenced = result.sequenced;
     if (!result.accepted || !sequenced) {

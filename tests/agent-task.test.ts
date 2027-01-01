@@ -119,7 +119,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
       res.writeHead(200, {'Content-Type':'text/event-stream'});
       const emit = (delta:unknown, finish_reason:string|null=null) => res.write(`data: ${JSON.stringify({id:'qa',object:'chat.completion.chunk',created:1,model:'mock/agent',choices:[{index:0,delta,finish_reason}]})}\n\n`);
       emit({role:'assistant'});
-      if(resumeWrite && seen.length===turns+1 && seen.at(-1)!.messages.some(m=>m.role==='system' && JSON.stringify(m.content).includes('先用可用的只读工具确认'))){
+      if(resumeWrite && seen.length===turns+1 && seen.at(-1)!.messages.some(m=>m.role==='user' && JSON.stringify(m.content).includes('先用可用的只读工具确认'))){
         emit({tool_calls:[{index:0,id:'resume-read',type:'function',function:{name:'read',arguments:JSON.stringify({path:'report.ts'})}}]});
         emit({},'tool_calls');
       } else if(ambiguous && seen.length<turns){
@@ -486,12 +486,20 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
         const expected='\t// 报告构建标记\r\n\treturn "中文😀";  \r\n\r\n';
         assert.deepEqual(content,Array.isArray(content)?[{type:'text',text:expected}]:expected);
       }
-      const history = JSON.stringify(seen[turns]!.messages);
+      // RF-001：只有此前确实发给同一模型的调用与结果才可原样重现。
+      // 其他角色及事件仍不得包含工具原文、预览、跨会话或矛盾记录。
+      const previous=seen.slice(0,turns).flatMap(body=>body.messages).map(m=>JSON.stringify(m));
+      const history = JSON.stringify(seen[turns]!.messages.filter(m=>{
+        if(m.role!=='tool' && !('tool_calls' in m)) return true;
+        assert.ok(!excluded && previous.includes(JSON.stringify(m)), '工具消息必须与先前模型可见的原文一致');
+        return false;
+      }));
       const warning='上一轮失败或取消，不能假定操作已回滚；继续前请核实文件现状';
       const systems=JSON.stringify(seen[turns]!.messages.filter(m=>m.role==='system'));
       assert.ok(!history.includes('FOREIGN_PRIVATE'));
       if(mode==='legacy-tail')assert.doesNotMatch(systems,/缺少有效回复|上一轮失败或取消/);
-      assert.equal(systems.includes(warning),excluded);
+      assert.equal(systems.includes(warning),false);
+      assert.equal(JSON.stringify(seen[turns]!.messages.at(-1)).includes(warning),excluded);
       assert.equal(history.split(warning).length,excluded?2:1);
       if(previewCase)assert.doesNotMatch(history,/MIDDLE_PRIVATE|END_PRIVATE|OLD_PRIVATE|中间省略|仅含空白|将清空整个文件|将删除匹配原文|创建空文件/);
       if(pageField)assert.doesNotMatch(history,/TARGET_PAGE|OUTSIDE_PAGE/);

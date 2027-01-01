@@ -1,7 +1,38 @@
 import type { AttachmentBlock, ImageBlock, RunAttachment, RunId, SessionId, StopReason, TextBlock, VshErrorCode, VshEvent } from '@voidsh/contracts';
 import type { RunRegistry } from '@voidsh/core';
-import type { RunOutcome } from '@voidsh/engine-pi';
+import { closeTranscript, type RunOutcome, type TranscriptMessage, type EnginePorts } from '@voidsh/engine-pi';
 import type { Storage } from './registry.ts';
+import { createHash } from 'node:crypto';
+
+// 身份只存摘要，切换协议、模型或地址后不向另一端回放供应商专属字段。
+export function transcriptJournal(store:Storage,run:RunId,model:EnginePorts['model'],warn:(message:string)=>void) {
+  const key=createHash('sha256').update(JSON.stringify([model.api,model.provider,model.id,model.baseUrl])).digest('hex');
+  const prior:string[]=[];
+  let tail:readonly TranscriptMessage[]=[];
+  let broken=false;
+  function write(messages:readonly TranscriptMessage[],status?:'cancelled'|'succeeded') {
+    if(broken || !store.writeTranscript || !messages.length) return;
+    try {
+      const rows=[];
+      for(const [index,message] of messages.entries()) {
+        const json=JSON.stringify(message);
+        if(prior[index]!==json) rows.push({index,json});
+      }
+      if(status || rows.length) store.writeTranscript(run,rows,status ? {count:messages.length,status,model:key} : undefined);
+      for(const row of rows) prior[row.index]=row.json;
+    } catch {
+      broken=true;
+      warn(`transcript write failed for ${run}`);
+    }
+  }
+  return {
+    port:{model:key,checkpoint:(messages:readonly TranscriptMessage[])=>write(messages),finish:(messages:readonly TranscriptMessage[])=>{tail=messages;}},
+    seal(status:'cancelled'|'succeeded',changes:string[]) {
+      write(closeTranscript(tail,status==='cancelled',changes),status);
+      return !broken;
+    },
+  };
+}
 
 function userBlocks(originalPrompt: string, attachments?: readonly RunAttachment[]): (TextBlock | ImageBlock | AttachmentBlock)[] {
   const blocks: (TextBlock | ImageBlock | AttachmentBlock)[] = [];
@@ -73,7 +104,7 @@ export function runJournal(sessions:Storage,runs:RunRegistry,warn:(message:strin
    * 接住，catch 里同一故障再抛就是 unhandled rejection，run 反而停在非终态。
    * 取消优先由 registry 保证：cancelRequested 时 finish 拒非 cancelled 终态。
    */
-  async function persistAndFinish(runId: RunId, session: SessionId, status: RunOutcome["status"], reason: VshErrorCode | undefined, text?: string, stopReason?: StopReason): Promise<void> {
+  async function persistAndFinish(runId: RunId, session: SessionId, status: RunOutcome["status"], reason: VshErrorCode | undefined, text?: string, stopReason?: StopReason, seal?:()=>boolean): Promise<void> {
     try {
       if (text) {
         await sessions.appendMessage(session, {
@@ -87,6 +118,8 @@ export function runJournal(sessions:Storage,runs:RunRegistry,warn:(message:strin
       }
       if (runs.get(runId)?.terminal !== false) return;
       await sessions.recordRunFinish(runId, status, reason, text);
+      if (runs.get(runId)?.terminal !== false) return;
+      if (status==='succeeded' && seal && !seal()) throw Error('VSH_E_STORAGE_WRITE_FAILED');
       runs.finish(runId, status, reason);
     } catch {
       if (runs.get(runId)?.terminal !== false) return;

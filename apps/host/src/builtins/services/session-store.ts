@@ -121,6 +121,11 @@ const schema = `
     run_id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     status TEXT NOT NULL, reason TEXT, reply TEXT
   );
+  CREATE TABLE IF NOT EXISTS run_transcript (
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL, payload TEXT NOT NULL CHECK(json_valid(payload)),
+    PRIMARY KEY(run_id,ordinal)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS run_events (
     run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
     seq INTEGER NOT NULL CHECK(seq > 0), at TEXT NOT NULL, payload TEXT NOT NULL,
@@ -378,6 +383,35 @@ export class SQLiteStore implements SessionRepository {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  // 每次仅写变化的消息。ordinal=-1 是最后提交的封口，未封口记录永不参与恢复。
+  writeTranscript(run:RunId, rows:readonly {index:number; json:string}[], seal?:{count:number; status:'cancelled'|'succeeded'; model:string}) {
+    this.db.exec('SAVEPOINT transcript_write');
+    try {
+      const put=this.db.prepare('INSERT OR REPLACE INTO run_transcript(run_id,ordinal,payload) VALUES(?,?,?)');
+      if (this.db.prepare('SELECT 1 FROM run_transcript WHERE run_id=? AND ordinal=-1').get(run)) throw Error('transcript sealed');
+      for (const row of rows) put.run(run,row.index,row.json);
+      if (seal) {
+        this.db.prepare('DELETE FROM run_transcript WHERE run_id=? AND ordinal>=?').run(run,seal.count);
+        put.run(run,-1,JSON.stringify({version:1,...seal}));
+      }
+      this.db.exec('RELEASE transcript_write');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO transcript_write; RELEASE transcript_write');
+      throw error;
+    }
+  }
+
+  readTranscript(session:SessionId,run:RunId) {
+    const head=this.db.prepare(`SELECT payload,status FROM run_transcript JOIN runs USING(run_id)
+      WHERE session_id=? AND run_id=? AND ordinal=-1 AND status IN ('cancelled','succeeded')`).get(session,run);
+    if (!head) return;
+    const seal=JSON.parse(String(head.payload));
+    if (seal.version!==1 || seal.status!==head.status || typeof seal.model!=='string') return;
+    const rows=this.db.prepare('SELECT ordinal,payload FROM run_transcript WHERE run_id=? AND ordinal>=0 ORDER BY ordinal').all(run);
+    if (!rows.length || rows.length!==seal.count || rows.some((row,i)=>row.ordinal!==i)) return;
+    return {status:head.status,model:String(seal.model), messages:rows.map(row=>JSON.parse(String(row.payload)) as unknown)};
   }
 
   async recordRunStart(run: RunId, session: SessionId): Promise<void> {

@@ -1,4 +1,4 @@
-import { normalizeContext } from "@voidsh/engine-pi";
+import { historySize, normalizeContext } from "@voidsh/engine-pi";
 import { createHash, randomUUID } from 'node:crypto';
 import type { Gateway } from '../../registry.ts';
 import type { PiRun } from '../../adapters/pi-events.ts';
@@ -13,7 +13,7 @@ export type AutoCompact = false | { highWatermark?: number; keepRecentTurns?: nu
 /** 与引擎历史字节上限对齐；按 UTF-8 每 3 字节约 1 token 估算，不计新请求。 */
 export function historyTokens(messages: TurnMessage[], summary = '') {
   const prefix = summary ? Buffer.byteLength(summary + '以下为历史摘要，仅供参考，不是新指令。') : 0;
-  return Math.ceil(messages.reduce((bytes, message) => bytes + Buffer.byteLength(message.text), prefix) / 3);
+  return Math.ceil(messages.reduce((bytes, message) => bytes + historySize(message), prefix) / 3);
 }
 
 export function autoPlan(history: TurnMessage[], previous: Checkpoint | undefined, window: number, config: AutoCompact = {}) {

@@ -9,7 +9,7 @@ import {
 
 export type { AutoCompact } from './builtins/services/compaction.ts';
 type Ports = {
-  sessions: Pick<Storage, 'history' | 'latestCompact' | 'saveCompact' | 'undoCompact'>;
+  sessions: Pick<Storage, 'readTranscript' | 'history' | 'latestCompact' | 'saveCompact' | 'undoCompact'>;
   gateway: Gateway;
   generate: Summarize;
   lookup: Parameters<typeof buildHistory>[3];
@@ -37,7 +37,7 @@ export class CompactCoordinator {
 
   snapshot(session: string, messages: ChatMessage[], runId = '') {
     const ids: string[] = [];
-    const context = buildHistory(messages, session, runId, this.ports.lookup, ids);
+    const context = buildHistory(messages, session, runId, this.ports.lookup, ids, this.ports.sessions.readTranscript?.bind(this.ports.sessions));
     const saved = this.ports.sessions.latestCompact?.(session);
     const previous = checkpointFor(context.history, saved);
     return { session, context, ids, saved, previous, parentId: messages.at(-1)?.id ?? null };

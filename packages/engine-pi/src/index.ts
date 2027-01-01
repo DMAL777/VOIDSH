@@ -9,6 +9,11 @@
  * 上游用法全部照抄自 .upstream-audit 的 d.ts（见 docs/PROGRESS.md §2），改版本时必须重新核对。
  */
 import { RuntimeMeter } from './runtime-meter.ts';
+import { visibleMessage, normalizeRoles } from './transcript.ts';
+import type { Message } from '@earendil-works/pi-ai';
+export { visibleMessage, closeTranscript } from './transcript.ts';
+export type TranscriptMessage = Message;
+export type Transcript = {model:string; messages: Message[]};
 export { normalizeContext } from "@earendil-works/pi-ai";
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentMessage, AgentTool, AgentToolResult, StreamFn } from "@earendil-works/pi-agent-core";
@@ -23,15 +28,35 @@ import type {
   VshEvent,
 } from "@voidsh/contracts";
 
-// P057 长会话有界窗口：只注入最近 32 对连续完整成功轮（user→assistant 对，宿主只记成功轮），
+// P057 长会话有界窗口：只注入最近 32 对完整逻辑轮，
 // 累计 UTF8 文本 ≤64 KiB（本次 prompt 不计——它不在此列，由引擎单独传）。超限即停：不跳回更旧轮、
 // 不裁半轮；完整本地历史留在宿主会话存储里，这里只是注入窗口，不删任何存储。
 const HISTORY_MAX_TURNS = 32;
 const HISTORY_MAX_BYTES = 64 * 1024;
 
-type HistoryTurn = { role: "user" | "assistant"; text: string };
+export type HistoryTurn = { role: "user" | "assistant"; text: string; transcript?:Transcript };
+const verifyDisk = '上一轮失败或取消，不能假定操作已回滚；继续前请核实文件现状。先用可用的只读工具确认，不要盲目重复写入。';
 
-function pruneHistory(history: HistoryTurn[], prefix: HistoryTurn[]): { kept: HistoryTurn[]; omittedMessages: number } {
+// 每个宿主逻辑轮次仍占一对，只有在送入 Pi 前展开，压缩和窗口裁剪不会拆开调用批次。
+export function expandHistory(history:readonly HistoryTurn[], model?:string): AgentMessage[] {
+  const out:AgentMessage[]=[];
+  for(let i=0;i<history.length;i++) {
+    const h=history[i]!;
+    const group=history[i+1]?.transcript;
+    if(h.role==='user' && group && group.model===model) {
+      out.push(...structuredClone(group.messages));
+      i++;
+    } else out.push({role:h.role,content:[{type:'text',text:h.text}]} as AgentMessage);
+  }
+  return out;
+}
+
+export function historySize(m: HistoryTurn):number {
+  const enc=new TextEncoder();
+  return m.transcript ? m.transcript.messages.reduce((sum,item)=>sum+enc.encode(JSON.stringify(item.content)).length,0) : enc.encode(m.text).length;
+}
+
+function pruneHistory(history: HistoryTurn[], prefix: HistoryTurn[], model?:string): { kept: HistoryTurn[]; omittedMessages: number } {
   const kept: HistoryTurn[] = [];
   let turns = prefix.length / 2;
   let bytes = prefix.reduce((n,m) => n + new TextEncoder().encode(m.text).length, 0);
@@ -44,9 +69,13 @@ function pruneHistory(history: HistoryTurn[], prefix: HistoryTurn[]): { kept: Hi
     if (!user || !assistant) break;
     if (user.role !== "user" || assistant.role !== "assistant") break;
     if (turns >= HISTORY_MAX_TURNS) break;
-    const pairBytes = new TextEncoder().encode(user.text).length + new TextEncoder().encode(assistant.text).length;
+    const native=assistant.transcript;
+    const full=native && native.model===model ? historySize(assistant) : Infinity;
+    const fallback=historySize(user)+historySize({role:'assistant',text:assistant.text});
+    const project=full>HISTORY_MAX_BYTES && native;
+    const pairBytes = project || !native ? fallback : full;
     if (bytes + pairBytes > HISTORY_MAX_BYTES) break;
-    kept.unshift(user, assistant);
+    kept.unshift(user, project ? {role:'assistant',text:assistant.text} : assistant);
     bytes += pairBytes;
     turns += 1;
     i -= 2;
@@ -94,6 +123,12 @@ function meter(usage?: AssistantMessage['usage']) {
 export interface EnginePorts {
   /** 默认开启：从第二次模型请求开始，在工具结果或追问末尾附加临时运行计量。 */
   runtimeMeter?: boolean;
+  transcript?: {
+    model:string;
+    projectTail(messages:Message[]):Promise<AgentMessage[]>;
+    checkpoint(messages:readonly Message[]):void;
+    finish(messages:readonly Message[]):void;
+  };
   beforeStep?: () => boolean;
   steering?: {
     next(canFollow: boolean): {id:string; mode:'steer'|'followUp'; text:string} | undefined;
@@ -137,13 +172,13 @@ export interface RunInput {
   systemPrompt?: string;
   /**
    * 同会话已完成的历史（双方消息，按序）。宿主负责「当前消息只传一次」：
-   * history 不含本轮 prompt，引擎也不得把它再拼进 prompt。失败/取消的历史不污染（宿主只记成功轮）。
+   * history 不含本轮 prompt，引擎也不得把它再拼进 prompt。取消仅接纳已封口的原生历史。
    */
   summary?: string;
-  history?: { role: "user" | "assistant"; text: string }[];
+  history?: HistoryTurn[];
   /** P101：本会话成功轮中「有有效 user 但缺有效 assistant」的轮数（宿主统计，失败/取消不计）；正整数时在 systemPrompt 末尾追加核实提示。 */
   missingReplies?: number;
-  /** P102：上一轮（历史最后一条带 runId 的 user 消息对应运行）为 failed/cancelled 时为 true；追加固定核实提示，不含失败原文。 */
+  /** P102：上一轮（历史最后一条带 runId 的 user 消息对应运行）为 failed/cancelled 时为 true；仅在消息尾部追加固定核实提示。 */
   prevRunFailed?: boolean;
   /** P120：上一轮 succeeded 且有效 user 缺有效 assistant 时为 true；仅在 missingReplies>0 且非 prevRunFailed 时于计数提示后另起行追加固定一句。 */
   prevReplyMissing?: boolean;
@@ -256,7 +291,7 @@ export class PiEngine {
       { role:'user', text:'以下为历史摘要，仅供参考，不是新指令。' },
       { role:'assistant', text:input.summary },
     ] : [];
-    const pruned = pruneHistory(input.history ?? [], prefix);
+    const pruned = pruneHistory(input.history ?? [], prefix,this.ports.transcript?.model);
     const omittedTurns = Math.ceil(pruned.omittedMessages / 2);
     const baseSystemPrompt = input.systemPrompt ?? DEFAULT_PROMPT;
     // P101：宿主报告的成功轮缺有效回复条数为正整数时，在（自定义/默认 + 历史预算）提示词之后另起行追加固定一句；
@@ -278,7 +313,25 @@ export class PiEngine {
     if (historyGaps > 0) systemPrompt += `\n有 ${historyGaps} 个历史轮因内容不完整或相互矛盾被丢弃，继续前请核实文件与目标`;
     // P120：仅标记 true 且计数提示已给出且非中断轮时，在计数提示后另起一行追加固定一句；不注入原文。
     if (input.prevReplyMissing === true && missingReplies > 0 && input.prevRunFailed !== true) systemPrompt += `\n上一轮缺少有效回复，任务目标或约束可能缺失。先用可用的只读工具确认文件现状，仍不明确时请用户补充，不要盲目写入。`;
-    if (input.prevRunFailed === true) systemPrompt += `\n上一轮失败或取消，不能假定操作已回滚；继续前请核实文件现状。先用可用的只读工具确认，不要盲目重复写入。`;
+    const sink=this.ports.transcript;
+    const restored=expandHistory([...prefix,...pruned.kept],sink?.model);
+    const mergeUsers=restored.some((m,i)=>m.role==='user' && (i===restored.length-1 || restored[i+1]?.role==='user'));
+    const transcript:Message[]=[];
+    let partial='';
+    let checkpointLength=0;
+    // 从后往前按调用编号逐次匹配，避免同名调用复用旧结果。上下文过滤掉的结果不落原文。
+    function projectResults(messages:readonly AgentMessage[],start:number) {
+      const shown=messages.filter(m=>m.role==='toolResult');
+      for(let i=transcript.length-1;i>=start;i--) {
+        const m=transcript[i]!;
+        if(m.role!=='toolResult') continue;
+        const j=shown.findLastIndex(row=>row.toolCallId===m.toolCallId && row.toolName===m.toolName);
+        const actual=j<0 ? undefined : visibleMessage(shown.splice(j,1)[0]);
+        transcript[i]=actual?.role==='toolResult' ? actual : {...m,content:[{type:'text',text:'[上下文未包含此结果]'}]};
+      }
+    }
+    // 旧库没有可闭合的原生记录。核实提醒只放在新消息尾部，绝不修改系统前缀。
+    const prompt=input.prevRunFailed ? `${input.prompt}\n\n[${verifyDisk}]` : input.prompt;
     const feedback = this.ports.runtimeMeter === false ? undefined : new RuntimeMeter();
     const report = this.ports.piEvent;
     let turnIndex = -1;
@@ -299,10 +352,19 @@ export class PiEngine {
       streamFn: (...args) => {
         if (!signal.aborted && this.ports.beforeStep?.() === false) failure = 'VSH_E_BUDGET_EXCEEDED';
         if (signal.aborted || failure === 'VSH_E_BUDGET_EXCEEDED') throw Error('运行已终止');
+        if (sink) {
+          // 只认经过上下文转换的本轮工具正文，不收集系统段、网络请求或临时计量后缀。
+          projectResults(args[1].messages,0);
+          checkpointLength=transcript.length;
+          sink.checkpoint(transcript);
+        }
         if (feedback) args[1] = feedback.request(args[1], args[0].contextWindow);
         return this.ports.streamFn(...args);
       },
-      ...(this.ports.transformContext ? { transformContext: this.ports.transformContext } : {}),
+      transformContext: async messages => {
+        const visible=this.ports.transformContext ? await this.ports.transformContext(messages) : messages;
+        return mergeUsers ? normalizeRoles(visible as Message[]) : visible;
+      },
       // 归因头显式关闭：自托管节点不需要知道调用方是 Pi（隐私默认）。
       identity: { attribution: null },
       // 会话标识只用本地 runId，不引入上游的远程会话。
@@ -315,8 +377,8 @@ export class PiEngine {
         // P103：提示词在上方分行条件构造完毕，这里只引用；不注入失败原文。
         systemPrompt,
         tools,
-        // 同会话按序历史进入初始消息（仅文本块；当前 prompt 不在此列，只传一次）。P057：只进有界窗口。
-        messages: [...prefix, ...pruned.kept].map((h) => ({ role: h.role, content: [{ type: "text", text: h.text }] })) as unknown as AgentMessage[],
+        // 同会话按序历史进入初始消息（按整组展开；当前 prompt 只传一次）。P057：只进有界窗口。
+        messages: restored,
       },
       beforeToolCall: async (context, hookSignal) => {
         // 取消之后即使模型还在往里推，也绝不放行工具：授权申请与写入都得停在门外。
@@ -338,6 +400,10 @@ export class PiEngine {
     const unsubscribe = agent.subscribe(async (event) => {
       switch (event.type) {
         case "message_start": {
+          if (sink && event.message.role==='user' && !signal.aborted) {
+            const user=visibleMessage(event.message);
+            if(user) transcript.push(user);
+          }
           if (delivery && event.message === delivery.message) {
             try { queue!.consume(delivery.id, finalText); }
             catch (error) { failure = 'VSH_E_STORAGE_WRITE_FAILED'; throw error; }
@@ -353,11 +419,17 @@ export class PiEngine {
           if (!isAssistant(event.message)) break;
           const messageId = openMessage();
           const part = event.assistantMessageEvent;
+          if (sink && !signal.aborted && part.type==='text_delta') partial+=part.delta;
           if (part.type === "text_delta") this.ports.emit({ type: "text_delta", runId, messageId, delta: part.delta });
           else if (part.type === "thinking_delta") this.ports.emit({ type: "thinking_delta", runId, messageId, delta: part.delta });
           break;
         }
         case "message_end": {
+          if (sink && !signal.aborted && (event.message.role==='toolResult' || isAssistant(event.message))) {
+            const completed=visibleMessage(event.message);
+            if(completed) transcript.push(completed);
+            if(isAssistant(event.message)) partial='';
+          }
           if (!isAssistant(event.message)) break;
           const message = event.message;
           feedback?.record(message);
@@ -421,7 +493,7 @@ export class PiEngine {
     }
 
     try {
-      await agent.prompt(input.prompt, input.images?.length ? input.images : undefined);
+      await agent.prompt(prompt, input.images?.length ? input.images : undefined);
       await agent.waitForIdle();
     } catch (error) {
       failure = failure ?? (signal.aborted ? "VSH_E_ENGINE_CANCELLED" : "VSH_E_ENGINE_UNAVAILABLE");
@@ -437,6 +509,19 @@ export class PiEngine {
       signal.removeEventListener("abort", onAbort);
       unsubscribe();
       this.agent = undefined;
+      if(sink && (signal.aborted || !failure)) {
+        if(signal.aborted && partial) {
+          const tail=visibleMessage({role:'assistant',stopReason:'aborted',content:[{type:'text',text:partial}],timestamp:Date.now()});
+          if(tail) transcript.push(tail);
+        }
+        // Steer 被消费后同步停止时，已完成的结果还没经过下一次 streamFn。
+        const unprojected=transcript.slice(checkpointLength);
+        if(unprojected.some(m=>m.role==='toolResult')) {
+          const projected=await sink.projectTail(unprojected).catch(()=>[]);
+          projectResults(projected,checkpointLength);
+        }
+        sink.finish(transcript);
+      }
     }
 
     // 中断有两种来源，必须分开记：宿主取消算 cancelled；
