@@ -6,7 +6,7 @@ builtinViews.set('settings', {
     const search = get('providerSearch'), list = get('providerList'), editor = get('settingsEditor');
     const name = get('providerName'), url = get('providerUrl'), protocol = get('providerProtocol'), key = get('providerKey');
     const modelId = get('modelId'), modelsTab = get('modelsTab'), modelList = get('modelList');
-    const save = get('providerSave'), remove = get('providerDelete');
+    const save = get('providerSave'), remove = get('providerDelete'), retry = get('settingsRetry');
     let providers = [], revision, current, models, enabled;
     let epoch = 0, busy = '', dirty = false;
     function note(text, failed = false) {
@@ -15,11 +15,15 @@ builtinViews.set('settings', {
     }
     function edited() {
       dirty = true;
-      note('有未保存的修改');
+      if (revision !== undefined) note('有未保存的修改');
     }
     function lock(operation) {
       busy = operation;
-      editor.inert = get('settingsProviders').inert = save.disabled = !!operation;
+      editor.inert = get('settingsProviders').inert = operation === 'write' || operation === 'discover';
+      save.disabled = !!operation || revision === undefined;
+      retry.hidden = !!operation || revision !== undefined;
+      get('providerDiscover').disabled = !!operation;
+      get('providerNew').disabled = !!operation || revision === undefined;
       get('settingsClose').disabled = operation === 'write';
     }
     function discard() {
@@ -124,27 +128,38 @@ builtinViews.set('settings', {
         if (version === epoch) apply(data);
       } catch (error) {
         if (version !== epoch) return;
-        const hint = error.status === 409 || operation === 'load' ? '。请关闭设置后重新打开' : '';
-        note(actions.describeError(error) + hint, true);
+        if (operation === 'load') {
+          const reason = error.status === 404 ? '当前宿主没有设置接口，请更新并重启 VoidSH' : actions.describeError(error);
+          note(`读取失败，草稿可编辑。${reason}`, true);
+        } else note(actions.describeError(error), true);
       } finally {
-        if (version === epoch && revision !== undefined) lock('');
+        if (version === epoch) lock('');
       }
     }
+    function loadProviders() {
+      return request('load', '正在读取供应商…', actions.providers, data => {
+        if (!Array.isArray(data?.providers) || !Number.isSafeInteger(data.revision)) throw Error('供应商数据无效');
+        providers = data.providers;
+        revision = data.revision;
+        // 初次请求可能比用户输入慢，重试也不能清空已经填写的字段。
+        if (dirty || name.value || url.value || key.value || modelId.value) {
+          renderProviders();
+          note('已加载供应商，保留当前草稿');
+        } else select(providers[0]);
+      });
+    }
+    listen(retry, 'click', loadProviders);
     listen(open, 'click', () => {
       if (dialog.open) return;
       revision = undefined;
       providers = [];
       select();
       dialog.showModal();
-      return request('load', '正在读取供应商…', actions.providers, data => {
-        providers = data.providers;
-        revision = data.revision;
-        select(providers[0]);
-      });
+      return loadProviders();
     });
     listen(dialog, 'keydown', event => event.stopPropagation());
     listen(dialog, 'cancel', event => { event.preventDefault(); close(); });
-    listen(dialog, 'click', event => { if (event.target === dialog) close(); });
+    // inert 子树、滚动条及拖选结束都可能命中 dialog，关闭只接受关闭按钮和 Esc。
     listen(get('settingsClose'), 'click', close);
     listen(search, 'input', renderProviders);
     listen(get('providerNew'), 'click', () => {
@@ -198,7 +213,7 @@ builtinViews.set('settings', {
       });
     });
     function write(fields) {
-      if (busy) return;
+      if (busy || revision === undefined) return;
       return request('write', '正在更新…', () => actions.change({ ...fields, revision }), data => {
         providers = data.providers;
         revision = data.revision;

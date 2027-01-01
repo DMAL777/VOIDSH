@@ -2623,3 +2623,36 @@ test('设置插件：发现、手动增删、保存、换端点校验、删除�
     page.fireWindowEvent('pagehide');
   } finally { await h.stop(); }
 });
+
+test('设置读取失败后点击面板不关闭，允许输入并在重试后保留草稿',async()=>{
+  const h=await startHttpHost();
+  try {
+    let offline=true;
+    const page=await loadPage(h,await h.loadPage(),new Map(),{
+      async intercept(to,body,next){
+        if(to!=='/api/settings/providers') return next();
+        return offline ? {status:404,body:'{}'} : {status:200,body:JSON.stringify({revision:2,providers:[{id:'a',name:'已存在',models:[],enabled:[]}]})};
+      },
+    });
+    const node=(id:string)=>page.byId.get(id)!;
+    node('settingsOpen').dispatch('click');
+    await page.settle(5);
+    const dialog=node('settingsDialog');
+    dialog.dispatch('click',{target:dialog,preventDefault(){}} as DomEvent);
+    assert.equal(dialog.open,true);
+    assert.equal(Reflect.get(node('settingsEditor'),'inert'),false);
+    assert.equal(node('providerSave').disabled,true);
+    assert.equal(node('settingsRetry').hidden,false);
+    assert.match(node('settingsStatus').textContent,/重启/);
+    node('providerName').value='测试草稿';
+    node('providerName').dispatch('input');
+    offline=false;
+    node('settingsRetry').dispatch('click');
+    await page.settle(5);
+    assert.equal(node('providerName').value,'测试草稿');
+    assert.equal(node('providerSave').disabled,false);
+    assert.equal(node('settingsRetry').hidden,true);
+    assert.equal(dialog.open,true);
+    page.fireWindowEvent('pagehide');
+  }finally{await h.stop();}
+});
