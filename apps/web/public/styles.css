@@ -328,6 +328,9 @@ html, body {
 .thread > .hint { text-align: center; margin-top: min(18dvh, 160px); }
 .thread > .hint strong { display: block; color: var(--text); font-size: 24px; margin-bottom: 8px; }
 .conn-row select { flex: 1; min-width: 0; }
+#manageModels { flex: none; font: inherit; font-size: 12px; color: var(--text); background: var(--panel); border-radius: 7px; border: 1px solid var(--line); cursor: pointer; padding: 6px 9px; }
+#manageModels:hover { background: var(--panel-2); }
+@media (max-width: 460px) { .conn-row { flex-wrap: wrap !important; } .conn-row select { flex-basis: 50%; } }
 .buttons { margin-left: auto; }
 .conn-row {
   display: flex;

@@ -55,7 +55,7 @@ declare module "@deepseek-ai/cordis" {
 }
 
 export interface RuntimeConfig {
-  connection: ModelConnectionSpec;
+  connection?: ModelConnectionSpec;
   /**
    * 额外已批准连接。M0 用它注册同一 mock 节点上的场景端点（工具、重定向、断流、鉴权失败），
    * 好让网关与引擎走完全相同的代码路径；真实部署按需注册，不会自动发现。
@@ -164,7 +164,7 @@ export class VshRuntime extends Service {
         // M0：凭据引用从环境变量解析。规划要求接系统凭据库且不落日志 —— 见 docs/PROGRESS.md §5 未测项。
         resolveCredential: (ref) => this.providers?.resolve(ref) ?? process.env[ref],
       });
-      this.gateway.addConnection(config.connection);
+      if (config.connection) this.gateway.addConnection(config.connection);
       for (const spec of config.extraConnections ?? []) this.gateway.addConnection(spec);
       this.workspacePolicy = this.services.get("workspace")({ protectedDirs: [config.backupDir, ...this.protectedDirs()].map(dir => path.resolve(dir)) });
       this.registerTools(this.dispatcher, config.fileRoots);
@@ -214,7 +214,7 @@ export class VshRuntime extends Service {
       files.register(dispatcher, this.config.readOnlyDemo, this.config.fileDiscovery ? "pi-discovery" : "pi");
     }
     if (this.bashPath) {
-      const connections = [this.config.connection, ...this.config.extraConnections ?? []];
+      const connections = [...this.config.connection ? [this.config.connection] : [], ...this.config.extraConnections ?? []];
       dispatcher.register(bashTool(this.bashPath, path.resolve(roots[0]!), connections.map(c => c.credentialRef)));
     }
   }
@@ -271,7 +271,13 @@ export class VshRuntime extends Service {
     return this.sessions.createSession(this.newSessionId(), workspaceId);
   }
 
-  private async piBindings(session: string, connection = this.config.connection.id) {
+  private defaultConnection(): string {
+    const id = this.config.connection?.id ?? this.resources.models.keys().next().value;
+    if (!id) throw Object.assign(new Error('请在设置中启用聊天模型'), {code:'VSH_E_MODEL_REQUIRED'});
+    return id;
+  }
+
+  private async piBindings(session: string, connection = this.defaultConnection()) {
     const history = await this.sessions.history(session);
     const state = this.piSessions.get(session) ?? new PiSession();
     this.piSessions.set(session, state);
@@ -334,7 +340,7 @@ export class VshRuntime extends Service {
     });
     try {
       if (name === 'compact') {
-        try { return { text: await this.compactSession(session,currentConnection ?? this.config.connection.id,{customInstructions:args},pi,args.trim() === 'undo') }; }
+        try { return { text: await this.compactSession(session,currentConnection ?? this.defaultConnection(),{customInstructions:args},pi,args.trim() === 'undo') }; }
         catch (error) {
           const reason = error instanceof Error && ['没有新的完整轮次','会话忙','扩展取消压缩','存储不支持压缩'].includes(error.message) ? error.message : '摘要生成或保存失败';
           return { text:`${reason}，历史保持不变` };
@@ -344,7 +350,7 @@ export class VshRuntime extends Service {
       const selected = pi.info.model;
       const connection = selected && (selected.id !== bindings.current.id || selected.baseUrl !== bindings.current.baseUrl) ? [...this.resources.models].find(([,m]) =>
         m.id === selected.id && m.provider === selected.provider && m.baseUrl === selected.baseUrl)?.[0] : undefined;
-      if (pi.pending.length) text = [text, await this.compactSession(session,connection ?? currentConnection ?? this.config.connection.id,pi.pending.shift()!,pi)].filter(Boolean).join('\n');
+      if (pi.pending.length) text = [text, await this.compactSession(session,connection ?? currentConnection ?? this.defaultConnection(),pi.pending.shift()!,pi)].filter(Boolean).join('\n');
       return { text, ...(connection ? { connection } : {}), ...(destination ? { destination } : {}), editor: pi.info.editor?.slice(0, 65536) };
     } finally { await pi.close(); }
   }
@@ -442,13 +448,14 @@ export class VshRuntime extends Service {
 
   // ---- 运行 ----
 
-  async startRun(prompt: string, session: SessionId = "default", connectionId: string = this.config.connection.id): Promise<RunId> {
+  async startRun(prompt: string, session: SessionId = "default", connectionId?: string): Promise<RunId> {
     await this.ready;
+    const selectedConnection = connectionId ?? this.defaultConnection();
     // 已随所属上下文释放：旧引用不得再开新运行（在建记录之前抛，带 code 供调用方分类）。
     if (this.disposed) throw new RuntimeUnavailableError();
     const runId = `run-${Date.now().toString(36)}-${++this.counter}`;
     const controller = new AbortController();
-    // 先把引擎端口建起来再创建记录：`enginePorts` 里 `gateway.connection(connectionId)` 对未知连接
+    // 先把引擎端口建起来再创建记录：`enginePorts` 里 `gateway.connection(selectedConnection)` 对未知连接
     // 会当场抛 VSH_E_GATEWAY_TARGET_NOT_ALLOWED。校验放在创建之前，失败的 startRun 就不会留下
     // queued 占位、run_started 历史或 active 条目（未知连接的清理路径本来没有 finally 可等）。
     const cwd = await this.sessions.sessionCwd(session);
@@ -471,7 +478,7 @@ export class VshRuntime extends Service {
     try {
       if (lease) dispatcher = lease.generation.bind(dispatcher);
       if (this.config.piExtensions?.length) {
-        const bindings = await this.piBindings(session, connectionId);
+        const bindings = await this.piBindings(session, selectedConnection);
         pi = await openPi(this.config.piExtensions, dispatcher.descriptors(), session, cwd ?? this.defaultCwd, false, {
           enqueue: (text,mode) => this.changeQueue(runId,{session,action:'add',mode,text}),
           hasPending: () => this.active.get(runId)?.queue.hasPending() ?? false,
@@ -480,7 +487,7 @@ export class VshRuntime extends Service {
         });
         if (pi.extra.length) dispatcher = dispatcher.fork(pi.extra);
       }
-      const result = await this.launch(runId, session, controller, connectionId, dispatcher, prompt, cwd, () => {
+      const result = await this.launch(runId, session, controller, selectedConnection, dispatcher, prompt, cwd, () => {
         void pi?.close(); lease?.release();
       }, pi);
       handedOff = true;

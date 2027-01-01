@@ -11,7 +11,7 @@ const server = createMockServer();
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const env = {
-  ...process.env, VSH_PORT: '28787', VSH_MOCK_PORT: String(server.address().port),
+  ...process.env, VSH_TEST_FIXTURES:'1',VSH_PORT: '28787', VSH_MOCK_PORT: String(server.address().port),
   VSH_WORKSPACE_ROOT: root, VSH_STORE_DIR: join(root, '.vsh-store'),
   VSH_MOCK_SCENARIOS: '1', VSH_MODEL_KEY: 'mock-only', VSH_CREDENTIAL_REF: 'VSH_MODEL_KEY',
   VSH_MODEL_ID: 'mock/stream', VSH_CONNECTION_ID: 'local-mock', VSH_DEMO_READONLY: '0',

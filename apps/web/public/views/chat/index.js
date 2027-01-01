@@ -102,7 +102,7 @@ function mount({ actions, read, listen, watch }) {
     if (!parsed) return;
     const [, name, arg] = parsed;
     matches = arg === undefined ? actions.commands().filter(c => c.name.startsWith(name))
-      : actions.choices(name).filter(c => c.value.startsWith(arg)).slice(0, 50).map(c => ({ ...c, name }));
+      : actions.choices(name).filter(c => c.value.startsWith(arg) || (name === 'model' && c.description.toLowerCase().includes(arg.toLowerCase()))).slice(0, 50).map(c => ({ ...c, name }));
     active = 0;
     for (const command of matches) {
       const row = el('button', 'slash-item');
@@ -118,6 +118,8 @@ function mount({ actions, read, listen, watch }) {
   listen(window, 'resize', fitInput);
   listen(input, 'input', () => { actions.edit(input.value); fitInput(); suggest(); });
   listen(thread, 'scroll', () => actions.follow(thread.scrollHeight - thread.scrollTop - thread.clientHeight < 48));
+  const manage = document.getElementById('manageModels');
+  listen(manage, 'click', actions.manageModels);
   listen(select, 'change', () => actions.connect(select.value));
   listen(document.getElementById('send'), 'click', () => submit());
   const followUp = document.getElementById('followUp');
@@ -244,12 +246,16 @@ function mount({ actions, read, listen, watch }) {
       connections = signature;
       if (!menu.hidden && input.value.startsWith('/model ')) suggest();
       select.replaceChildren(...s.connections.map(c => {
-        const option = el('option', '', (c.providerName || c.id) + ' · ' + c.modelId);
+        const option = el('option', '', c.providerName ? c.providerName + ' · ' + c.modelId : c.modelId);
         option.value = c.id;
         return option;
       }));
     }
     select.value = s.connection;
+    select.hidden = !s.connections.length;
+    select.disabled = s.busy || !s.connections.length;
+    manage.hidden = s.readOnlyDemo || !document.getElementById('settingsOpen');
+    manage.textContent = s.connections.length ? '管理模型' : '配置模型';
     if (s.readOnlyDemo) {
       input.placeholder = '读取文件（只读演示）';
       const hint = thread.querySelector('.hint');

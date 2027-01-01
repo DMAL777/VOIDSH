@@ -273,7 +273,7 @@ test("产物内的真实宿主能启动并伺服自己的界面，加载来源�
     ["--experimental-strip-types", "--import", "./resolve-hooks.mjs", path.join("apps", "host", "src", "main.ts")],
     {
       cwd: built.outDir,
-      env: { ...process.env, VSH_PORT: String(port), VSH_MOCK_PORT: String(mockPort), VSH_MOCK_SCENARIOS: "0", VSH_LOAD_TRACE: traceFile, VSH_WORKSPACE_ROOT: hostWs },
+      env: { ...process.env, VSH_PORT: String(port), VSH_MOCK_PORT: String(mockPort), VSH_TEST_FIXTURES: "0", VSH_MOCK_SCENARIOS: "1", VSH_MODEL_BASE_URL: "http://127.0.0.1:1/v1", VSH_LOAD_TRACE: traceFile, VSH_WORKSPACE_ROOT: hostWs },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
@@ -291,7 +291,12 @@ test("产物内的真实宿主能启动并伺服自己的界面，加载来源�
     assert.doesNotMatch(html, /__VSH_|vsh-token/);
     const cookie = res.headers.get("set-cookie")!.split(";")[0]!;
     const init = await fetch(`http://127.0.0.1:${port}/api/bootstrap`, { headers: { cookie } });
-    assert.equal((await init.json() as { token: string }).token, cookie.split("=")[1]);
+    const bootstrap = await init.json() as {token:string;connections:unknown[]};
+    assert.equal(bootstrap.token, cookie.split("=")[1]);
+    assert.deepEqual(bootstrap.connections, [], '普通启动不注入环境变量连接或模拟模型');
+    const blocked = await fetch(`http://127.0.0.1:${port}/api/runs`, {method:'POST',headers:{cookie,'x-vsh-token':bootstrap.token,'content-type':'application/json'},body:JSON.stringify({prompt:'未配置模型'})});
+    assert.equal(blocked.status,400);
+    assert.equal((await blocked.json() as {error:string}).error,'VSH_E_MODEL_REQUIRED');
     const loaded = readFileSync(traceFile, "utf8").trim().split("\n");
     const outHref = pathToFileURL(built.outDir).href;
     const outside = loaded.filter((url) => url.startsWith("file://") && !url.startsWith(outHref));

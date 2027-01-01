@@ -58,7 +58,7 @@ async function host(settings,check){
     const hook=`import {registerHooks} from 'node:module';registerHooks({load(url,c,next){const r=next(url,c);if(!url.endsWith('/apps/host/src/runtime.ts'))return r;let n=0;const source=String(r.source).replaceAll('this.sessions.appendMessage(session,',()=>{n++;return 'void(session,'});if(n!==2)throw Error('mutation mismatch');console.log('history mutation hits',n);return {...r,source}}})`;
     args.unshift('--import','data:text/javascript,'+encodeURIComponent(hook));
   }
-  const child=spawn(process.execPath,args,{env:{SystemRoot:process.env.SystemRoot,ProgramFiles:process.env.ProgramFiles,LOCALAPPDATA:process.env.LOCALAPPDATA,VSH_PORT:String(port),VSH_MOCK_PORT:String(mockPort),VSH_WORKSPACE_ROOT:root,...settings},stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.execPath,args,{env:{SystemRoot:process.env.SystemRoot,ProgramFiles:process.env.ProgramFiles,LOCALAPPDATA:process.env.LOCALAPPDATA,VSH_TEST_FIXTURES:'1',VSH_PORT:String(port),VSH_MOCK_PORT:String(mockPort),VSH_WORKSPACE_ROOT:root,...settings},stdio:['ignore','pipe','pipe']});
   let logs=''; for(const s of [child.stdout,child.stderr])s.on('data',b=>logs+=b);
   const closed=once(child,'close');
   try {

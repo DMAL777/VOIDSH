@@ -2576,6 +2576,7 @@ test('设置插件：发现、手动增删、保存、换端点校验、删除�
     assert.deepEqual(last().models, ['a', 'c']);
     assert.equal(last().revision, 0);
     assert.equal(node('providerKey').value, '');
+    assert.equal(node('manageModels').textContent, '管理模型');
     assert.equal(node('connSelect').value, 'p-a');
     assert.equal(node('connSelect').children[0]!.textContent, '本机 · a');
     fill('input', '/model ');
@@ -2608,6 +2609,13 @@ test('设置插件：发现、手动增删、保存、换端点校验、删除�
     await click('providerDelete');
     assert.deepEqual(last(), { action: 'delete', id: 'p', revision: 2 });
     assert.equal(node('connSelect').children.length, 0);
+    assert.equal(node('connSelect').hidden, true);
+    assert.equal(node('manageModels').textContent, '配置模型');
+    fill('input','等待配置的草稿');
+    pressEnter(node('input'));
+    await page.settle(5);
+    assert.equal(node('input').value, '等待配置的草稿');
+    assert.match(node('status').textContent, /草稿已保留/);
     assert.equal(node('slashMenu').children.length, 0);
     assert.ok(!JSON.stringify([...storage]).includes('test-secret'));
     fill('providerKey', 'transient');

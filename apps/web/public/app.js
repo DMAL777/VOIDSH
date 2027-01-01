@@ -112,7 +112,9 @@ profileSelect?.addEventListener("change", async () => {
 // 受控资源重载：右面板一键让宿主重读模型资源，结果如实回报。
 async function reloadResources() {
   try {
-    showProfile(await api("/api/resources/reload", { method: "POST", body: "{}" }));
+    const data = await api("/api/resources/reload", { method: "POST", body: "{}" });
+    showProfile(data);
+    if (Array.isArray(data.connections)) updateConnections(data);
     status("模型资源已重载");
   } catch (error) {
     status(`资源重载失败：${describeError(error)}`);
@@ -176,6 +178,7 @@ async function api(path, options = {}) {
 /** 把宿主错误码翻成中文提示；未知码保留原码，便于用户回报。 */
 function describeError(error) {
   const labels = {
+    VSH_E_MODEL_REQUIRED: '请先在设置中启用聊天模型',
     VSH_E_HOST_UNAUTHENTICATED: "本地会话已失效，刷新页面重新取得令牌",
     VSH_E_HOST_ORIGIN_REJECTED: "请求来源被宿主拒绝",
     VSH_E_WORKSPACE_INVALID: "工作区目录无效或不可用，请核对目录并刷新",
@@ -507,6 +510,17 @@ function builtin(name, description, handler, acceptsArgs = false) {
     return handler(args);
   } });
 }
+function manageModels() {
+  const open = document.getElementById('settingsOpen');
+  if (open && !open.disabled && !open.hidden) open.click?.();
+  else status('设置中心不可用，请检查设置插件是否启用');
+}
+function updateConnections({ connections, selected }) {
+  state.connections = connections;
+  state.connection = [selected, state.connection].find(id => connections.some(c => c.id === id))
+    ?? connections[0]?.id ?? '';
+  describeConnection();
+}
 function selectConnection(id) {
   if (!state.connections.some(c => c.id === id)) return;
   state.connection = id;
@@ -527,7 +541,7 @@ builtin('resume', '列出会话或按 ID 恢复', id => {
 builtin('session', '查看当前会话、目录和模型', () =>
   [state.session, sessionCwds.get(state.session) || state.defaultCwd, connectionSummary].join('\n'));
 builtin('model', '查看模型或按连接 ID 切换', id => {
-  if (!id) return state.connections.map(c => `${state.connection === c.id ? '●' : '○'} ${c.id}  ${modelLabel(c)}`).join('\n') || '暂无模型连接';
+  if (!id) return state.connections.map(c => `${state.connection === c.id ? '●' : '○'} ${c.id}  ${modelLabel(c)}`).join('\n') || '请在设置中添加并启用聊天模型';
   if (!state.connections.some(c => c.id === id)) throw new Error('未知连接，请用 /model 查看连接 ID');
   selectConnection(id);
   return `当前连接 ${id} · ${connectionSummary}`;
@@ -574,6 +588,11 @@ async function submit(mode = 'steer') {
   if (state.draft.startsWith('/') && !state.draft.startsWith('//')) return runCommand(state.draft);
   const prompt = state.draft.startsWith('//') ? state.draft.slice(1) : state.draft;
   if (!prompt.trim()) return;
+  if (!state.connection) {
+    status('请在设置中启用聊天模型，草稿已保留');
+    manageModels();
+    return;
+  }
   // P075：保存本次提交的原始未 trim 草稿（仅内存），version 记录提交时刻的输入编辑计数。
   submitDraft = { text: state.draft, version: inputEditVersion };
   // P077：有效提交一开始就作废旧的启动恢复——即使本次提交随后失败，迟到的旧 GET 也不得覆盖。
@@ -887,7 +906,7 @@ document.querySelector(".audit summary")?.addEventListener("click", async () => 
 
 function describeConnection() {
   const selected = state.connections.find(c => c.id === state.connection);
-  connectionSummary = selected ? `${selected.modelId} · ${new URL(selected.baseUrl).host}` : "没有可用连接";
+  connectionSummary = selected ? `${modelLabel(selected)} · ${new URL(selected.baseUrl).host}` : "请在设置中添加并启用聊天模型";
   connLine.title = selected ? `${selected.id} · ${connectionSummary} · 凭据引用 ${selected.credentialRef}` : connectionSummary;
   try { if (selected) localStorage.setItem('vsh.model', selected.id); } catch {}
   paintConnection();
@@ -1042,7 +1061,7 @@ const ui = createUiPlugins(store, {
     dismiss() { state.commandOutput = ""; notify("chat"); },
     edit(text) { state.commandOutput = ""; state.draft = text; inputEditVersion++; notify('chat'); },
     follow(value) { state.follow = value; },
-    connect: selectConnection,
+    connect: selectConnection, manageModels,
   },
   approval: { decide: approval.decide },
   settings: {
@@ -1051,10 +1070,7 @@ const ui = createUiPlugins(store, {
     async change(fields) {
       const result = await api('/api/settings/providers', { method: 'POST', body: JSON.stringify(fields) });
       if (!Array.isArray(result?.connections)) throw new Error('未收到更新后的连接列表，请重新打开设置核对');
-      state.connections = result.connections;
-      state.connection = [result.selected, state.connection].find(id => state.connections.some(c => c.id === id))
-        ?? state.connections[0]?.id ?? '';
-      describeConnection();
+      updateConnections(result);
       return result;
     },
     describeError,

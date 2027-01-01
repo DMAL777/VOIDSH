@@ -15,7 +15,7 @@ export async function launch(call,assets) {
   const probe=createServer();probe.listen(0,'127.0.0.1');await once(probe,'listening');
   const port=probe.address().port; await new Promise(ok=>probe.close(ok));
   const root=mkdtempSync(join(tmpdir(),'voidsh-we-chat-'));
-  const env={...process.env,VSH_PORT:String(port),VSH_HOST:'127.0.0.1',VSH_MOCK_PORT:String(mock.address().port),
+  const env={...process.env,VSH_TEST_FIXTURES:'1',VSH_PORT:String(port),VSH_HOST:'127.0.0.1',VSH_MOCK_PORT:String(mock.address().port),
     VSH_WORKSPACE_ROOT:root,VSH_STORE_DIR:join(root,'store'),VSH_MOCK_SCENARIOS:'1',VSH_MODEL_KEY:'mock-only',
     VSH_CREDENTIAL_REF:'VSH_MODEL_KEY',VSH_MODEL_ID:'mock/stream',VSH_CONNECTION_ID:'local-mock',VSH_DEMO_READONLY:'0'};
   delete env.VSH_MODEL_BASE_URL;

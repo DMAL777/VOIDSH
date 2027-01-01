@@ -40,8 +40,8 @@ if (process.argv[2] === '--sample') {
     await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
     const port = probe.address().port;
     await new Promise(resolve => probe.close(resolve));
-    const env = { ...process.env, VSH_MOCK_SCENARIOS:'1', VSH_PORT:String(port), VSH_WORKSPACE_ROOT:join(dir,`workspace-${i}`) };
-    for (const k of Object.keys(env)) if (!/^(SystemRoot|TEMP|TMP|HOME|USERPROFILE|PATH|VSH_MOCK_SCENARIOS|VSH_PORT|VSH_WORKSPACE_ROOT)$/i.test(k)) delete env[k];
+    const env = { ...process.env, VSH_MOCK_SCENARIOS:'1', VSH_TEST_FIXTURES:'1',VSH_PORT:String(port), VSH_WORKSPACE_ROOT:join(dir,`workspace-${i}`) };
+    for (const k of Object.keys(env)) if (!/^(SystemRoot|TEMP|TMP|HOME|USERPROFILE|PATH|VSH_TEST_FIXTURES|VSH_MOCK_SCENARIOS|VSH_PORT|VSH_WORKSPACE_ROOT)$/i.test(k)) delete env[k];
     samples.push(run([process.argv[1], '--sample', join(out,'apps/host/src/main.ts'),String(Date.now())],{env, timeout:30000}));
   }
   const median = key => samples.map(s => s[key]).sort((a,b)=>a-b)[1];

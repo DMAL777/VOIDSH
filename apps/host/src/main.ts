@@ -76,52 +76,58 @@ const workspaceRoot = workspace.root;
 
 const host = "127.0.0.1";
 const port = Number(process.env.VSH_PORT ?? 8787);
-const mockPort = Number(process.env.VSH_MOCK_PORT ?? 8788);
-const credentialRef = process.env.VSH_CREDENTIAL_REF ?? "VSH_MODEL_KEY";
+// 普通启动只从设置中心加载模型。独立验收程序显式注入测试夹具。
+function fixtureConnections() {
+  const mockPort = Number(process.env.VSH_MOCK_PORT ?? 8788);
+  const credentialRef = process.env.VSH_CREDENTIAL_REF ?? "VSH_MODEL_KEY";
 
-// 模拟场景仅在 VSH_MOCK_SCENARIOS=1 时显式开启；自定义目标（显式 VSH_MODEL_BASE_URL）
-// 绝不借模拟取得占位值。非模拟连接缺凭据/全空白时不注入占位：首页仍可启动，
-// 模型调用由网关在请求前拒绝（零请求），不默认模拟、不降级。
-const mockExplicit = process.env.VSH_MOCK_SCENARIOS === "1";
-const customBaseUrl = (process.env.VSH_MODEL_BASE_URL ?? "").trim() !== "";
-const credentialValue = (process.env[credentialRef] ?? "").trim();
-if (credentialValue === "") {
-  if (mockExplicit && !customBaseUrl) {
-    // 占位密钥只对显式的内建本机模拟节点有效；真实部署必须显式提供凭据。
-    process.env[credentialRef] = "local-mock-key";
-    console.warn(`[host] 显式本机模拟（VSH_MOCK_SCENARIOS=1），凭据引用 ${credentialRef} 用本机占位值（生产环境必须接凭据库）`);
-  } else {
-    // 全空白原值必须连同变量本身移除：网关按真值解析 process.env，留着一个「三个空格」
-    // 会让自定义回环照常发请求（QA 实测 succeeded + 对端 1 次）。删除后网关解析不到凭据，
-    // 在请求前拒绝（零请求）。只动这一个凭据变量，不碰其他环境变量。
-    delete process.env[credentialRef];
-    console.error(
-      `[host] 凭据引用 ${credentialRef} 缺失或全空白：非模拟/自定义目标不注入占位值，模型调用将在请求前被拒绝（零请求）。首页仍可用。`,
-    );
+  // 模拟场景仅在 VSH_MOCK_SCENARIOS=1 时显式开启；自定义目标（显式 VSH_MODEL_BASE_URL）
+  // 绝不借模拟取得占位值。非模拟连接缺凭据/全空白时不注入占位：首页仍可启动，
+  // 模型调用由网关在请求前拒绝（零请求），不默认模拟、不降级。
+  const mockExplicit = process.env.VSH_MOCK_SCENARIOS === "1";
+  const customBaseUrl = (process.env.VSH_MODEL_BASE_URL ?? "").trim() !== "";
+  const credentialValue = (process.env[credentialRef] ?? "").trim();
+  if (credentialValue === "") {
+    if (mockExplicit && !customBaseUrl) {
+      // 占位密钥只对显式的内建本机模拟节点有效；真实部署必须显式提供凭据。
+      process.env[credentialRef] = "local-mock-key";
+      console.warn(`[host] 显式本机模拟（VSH_MOCK_SCENARIOS=1），凭据引用 ${credentialRef} 用本机占位值（生产环境必须接凭据库）`);
+    } else {
+      // 全空白原值必须连同变量本身移除：网关按真值解析 process.env，留着一个「三个空格」
+      // 会让自定义回环照常发请求（QA 实测 succeeded + 对端 1 次）。删除后网关解析不到凭据，
+      // 在请求前拒绝（零请求）。只动这一个凭据变量，不碰其他环境变量。
+      delete process.env[credentialRef];
+      console.error(
+        `[host] 凭据引用 ${credentialRef} 缺失或全空白：非模拟/自定义目标不注入占位值，模型调用将在请求前被拒绝（零请求）。首页仍可用。`,
+      );
+    }
   }
+
+  const connection: ModelConnectionSpec = {
+    id: process.env.VSH_CONNECTION_ID ?? "local-mock",
+    adapter: "openai-compatible",
+    baseUrl: process.env.VSH_MODEL_BASE_URL ?? `http://127.0.0.1:${mockPort}/v1`,
+    modelId: process.env.VSH_MODEL_ID ?? "mock/stream",
+    credentialRef,
+    ...(process.env.VSH_CONTEXT_WINDOW !== undefined ? { contextWindow: Number(process.env.VSH_CONTEXT_WINDOW) } : {}),
+    connectTimeoutMs: Number(process.env.VSH_CONNECT_TIMEOUT_MS ?? 5000),
+    streamIdleTimeoutMs: Number(process.env.VSH_STREAM_IDLE_MS ?? 20000),
+  };
+
+  // mock 场景连接：同端点、不同 model 名选择节点行为，用于验证网关的四条负路径。
+  // 仅显式 VSH_MOCK_SCENARIOS=1 且内建本机模拟（无自定义 baseUrl）时注册；真实部署不带这些连接。
+  const scenarios =
+    mockExplicit && !customBaseUrl
+      ? ["tool", "redirect", "interrupt", "unauthorized", "idle-timeout"].map((name) => ({
+          ...connection,
+          id: `local-mock-${name}`,
+          modelId: `mock/${name}`,
+        }))
+      : [];
+
+  return [connection, ...scenarios];
 }
-
-const connection: ModelConnectionSpec = {
-  id: process.env.VSH_CONNECTION_ID ?? "local-mock",
-  adapter: "openai-compatible",
-  baseUrl: process.env.VSH_MODEL_BASE_URL ?? `http://127.0.0.1:${mockPort}/v1`,
-  modelId: process.env.VSH_MODEL_ID ?? "mock/stream",
-  credentialRef,
-  ...(process.env.VSH_CONTEXT_WINDOW !== undefined ? { contextWindow: Number(process.env.VSH_CONTEXT_WINDOW) } : {}),
-  connectTimeoutMs: Number(process.env.VSH_CONNECT_TIMEOUT_MS ?? 5000),
-  streamIdleTimeoutMs: Number(process.env.VSH_STREAM_IDLE_MS ?? 20000),
-};
-
-// mock 场景连接：同端点、不同 model 名选择节点行为，用于验证网关的四条负路径。
-// 仅显式 VSH_MOCK_SCENARIOS=1 且内建本机模拟（无自定义 baseUrl）时注册；真实部署不带这些连接。
-const scenarios =
-  mockExplicit && !customBaseUrl
-    ? ["tool", "redirect", "interrupt", "unauthorized", "idle-timeout"].map((name) => ({
-        ...connection,
-        id: `local-mock-${name}`,
-        modelId: `mock/${name}`,
-      }))
-    : [];
+const [connection, ...scenarios] = process.env.VSH_TEST_FIXTURES === '1' ? fixtureConnections() : [];
 
 // S04（task-31）：显式只读演示模式——仅注册 file.read、不显示模拟故障连接。未设即原行为。
 const demoReadonly = process.env.VSH_DEMO_READONLY === "1";
@@ -146,7 +152,7 @@ let runtime: VshRuntime | undefined;
 await ctx.plugin((nested: Context) => {
   runtime = new VshRuntime(nested, {
     piExtensions: preloadedPiExtensions(),
-    connection,
+    ...(connection ? {connection} : {}),
     extraConnections: demoReadonly ? [] : scenarios,
     readOnlyDemo: demoReadonly,
     fileDiscovery: process.env.VSH_FILE_DISCOVERY === "1",
@@ -185,7 +191,7 @@ const server = createServer((req, res) => {
 
 // 只绑回环：规划要求本机界面不经公网，端口也不监听在 0.0.0.0。
 server.listen(port, host, () => {
-  console.log(`[host] http://${host}:${port}  (模型连接 ${connection.id} → ${connection.baseUrl})`);
+  console.log(`[host] http://${host}:${port}`);
   console.log(`[host] 允许的文件根：${scratch}`);
   console.log(`[host] 工作根 ${workspaceRoot}（${workspace.source}）`);
 });
