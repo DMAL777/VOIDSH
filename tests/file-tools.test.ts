@@ -15,17 +15,6 @@ import { FileTools } from "../apps/host/src/file-tools.ts";
 import type { FileChangeNotice } from "../apps/host/src/file-tools.ts";
 
 const SOURCE_FILE = fileURLToPath(new URL("../apps/host/src/builtins/services/file-tools.ts", import.meta.url));
-const source = readFileSync(SOURCE_FILE, "utf8");
-
-/** 取某个 case 分支的源码文本，用于「实现是否真的按预期口径写」的形状断言。 */
-function caseBlock(name: string): string {
-  const start = source.indexOf(`case "${name}"`);
-  assert.notEqual(start, -1, `实现里找不到 ${name} 分支`);
-  const rest = source.slice(start + name.length + 7);
-  const next = rest.search(/\n {8}case |\n {8}default:/);
-  return next === -1 ? rest : rest.slice(0, next);
-}
-
 interface Kit {
   files: FileTools;
   scratch: string;
@@ -110,7 +99,7 @@ test("读取上限：多一个字节就拒，并且上限必须在读之前就�
     assert.equal(result.ok, false, "超过上限的文件被放行");
     assert.match(result.content, /上限/);
     // 时机：不能先把整个文件读进内存再判长度（1 MiB 也照样整读）。
-    const block = caseBlock("file.read");
+    const block = readFileSync(path.join(path.dirname(SOURCE_FILE), "file-read.ts"), "utf8");
     assert.doesNotMatch(block, /readFile\(/, "file.read 仍用 readFile 整读，上限只发生在读满之后");
     assert.match(block, /\.stat\(|\bstat\(/, "file.read 没有先取文件元数据（stat）");
     assert.match(block, /\.read\(|createReadStream|readSync/, "file.read 没有有界读取（只读上限附近字节）");

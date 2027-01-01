@@ -508,7 +508,7 @@ test("releaseRun 之后不得残留旧记账：重新申请是新请求，也未
 // 当成了契约。C2 之后取消只作废批准、去重集合留到 run 的 finally，所以改成按语义分段核验：
 // 完成与销毁两处释放记账；取消不提前释放，但必须撤权、收掉在途等待并防重入。
 test("runtime 授权等待的形状：同号复用、已取消不挂等待、完成与销毁释放记账、取消只作废", () => {
-  const source = readFileSync(new URL("../apps/host/src/runtime.ts", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../apps/host/src/run-orchestrator.ts", import.meta.url), "utf8");
   const core = readFileSync(new URL("../packages/policy/src/approval.ts", import.meta.url), "utf8");
   const needles = [
     'if (signal.aborted) return Promise.resolve("denied");',
@@ -532,8 +532,8 @@ test("runtime 授权等待的形状：同号复用、已取消不挂等待、完
     return source.slice(from, to);
   };
   // 段落边界用「下一节的标题注释」定位：仓库是 CRLF，跨行片段字面量会因行尾而匹配不上。
-  const cancelBody = body("cancel(runId: RunId): boolean {", "// ---- 授权 ----");
-  const disposeBody = body("dispose(): void {", "// ---- 内部接线 ----");
+  const cancelBody = body("cancel(runId: RunId): boolean {", "dispose(): void {");
+  const disposeBody = body("dispose(): void {", "private changeStatus(");
   const finallyBody = body(".finally(() => {", "    });");
 
   // 取消：去重集合留到 finally，但批准必须作废、在途等待必须收干净、重入必须挡住。
