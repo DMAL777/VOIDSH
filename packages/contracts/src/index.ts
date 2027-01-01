@@ -23,6 +23,8 @@ export interface WorkspaceSummary {
 }
 export interface SessionMetadata {
   readonly cwd?: string;
+  readonly title?: string;
+  readonly workspaceId?: string | null;
   id: SessionId;
   createdAt: string;
   updatedAt: string;
@@ -85,6 +87,36 @@ export interface TextBlock {
   type: "text";
   text: string;
 }
+export type AllowedImageMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+export interface ImageBlock {
+  type: "image";
+  mimeType: AllowedImageMimeType;
+  /** 不含 data: 前缀的纯 base64 内容。 */
+  data: string;
+  name?: string;
+  bytes?: number;
+}
+export interface AttachmentBlock {
+  type: "attachment";
+  uploadId?: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  /** UTF-8 文本文件内容（受单文件上限约束）。 */
+  text?: string;
+}
+export interface Upload { kind: 'upload'; id: string; name: string; mimeType: AllowedImageMimeType | 'application/octet-stream'; bytes: number }
+export type RunAttachment =
+  | Upload
+  | { kind: "image"; name: string; mimeType: AllowedImageMimeType; data: string }
+  | { kind: "file"; name: string; mimeType: string; text: string };
+export const ATTACHMENT_LIMITS = {
+  maxCount: 6,
+  maxImageBytes: 5 * 1024 * 1024,
+  maxFileBytes: 256 * 1024,
+  maxTotalFileBytes: 512 * 1024,
+  maxNameLength: 128,
+} as const;
 export interface ToolCallBlock {
   type: "toolCall";
   callId: CallId;
@@ -112,7 +144,7 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   runId?: RunId;
-  content: (TextBlock | ToolCallBlock | ToolResultBlock)[];
+  content: (TextBlock | ImageBlock | AttachmentBlock | ToolCallBlock | ToolResultBlock)[];
   stopReason?: StopReason;
   createdAt: string;
 }
@@ -181,7 +213,7 @@ export interface ModelConnectionSpec {
   baseUrl: string;
   modelId: string;
   credentialRef: string;
-  /** 仅允许回环连接显式免鉴权。 */
+  /** 显式免鉴权时不发送凭据。 */
   noAuth?: boolean;
   connectTimeoutMs: number;
   streamIdleTimeoutMs: number;
@@ -230,7 +262,7 @@ export interface BootstrapResponse extends ResourceSnapshot {
   /** 仅列待审会话标识，不携带预览、正文或决定。 */
   pendingSessions?: SessionId[];
 }
-export interface StartRunRequest { prompt: string; session?: SessionId; connection?: string }
+export interface StartRunRequest { prompt: string; session?: SessionId; connection?: string; attachments?: (RunAttachment | {kind:"upload"; id:string})[] }
 export interface DecisionRequest { decision: Extract<AuthorizationDecision, "approved" | "denied"> }
 export interface RunResponse {
   queue: QueuedInput[];
@@ -262,6 +294,7 @@ export interface ModelMetadata {
   contextWindow?: number;
 }
 export interface HttpResponses {
+  upload: Upload;
   discovery: {models:string[]};
   settings: {revision:number;defaultId:string;providers:Array<{id:string;name:string;protocol:string;baseUrl:string;hasKey:boolean;noAuth:boolean;metadata:Record<string,ModelMetadata>;models:string[];enabled:string[]}>;connections?:ConnectionSummary[];savedId?:string;selected?:string};
   bootstrap: BootstrapResponse;
@@ -270,9 +303,14 @@ export interface HttpResponses {
   reload: ResourceSnapshot;
   piCommand: { text: string };
   egress: { egress: readonly EgressRecord[] };
-  workspaces: { workspaces: WorkspaceSummary[]; workspaceId?: string };
+  workspaces: { workspaces: WorkspaceSummary[]; workspaceId?: string; duplicate?: boolean };
+  pickDir:
+    | { status: "selected"; path: string }
+    | { status: "cancelled" }
+    | { status: "unavailable"; reason: string };
   createSession: { session: SessionMetadata };
   sessions: { sessions: SessionId[]; metadata: SessionMetadata[]; workspaces: WorkspaceSummary[]; activity?: {session: SessionId; pending: boolean}[] };
+  manageSession: { ok: true; sessions: SessionId[]; metadata: SessionMetadata[]; workspaces: WorkspaceSummary[]; activity?: {session: SessionId; pending: boolean}[] };
   history: { sessionId: SessionId; messages: HistoryMessage[] };
   snapshot: SessionSnapshot;
   startRun: { runId: RunId };

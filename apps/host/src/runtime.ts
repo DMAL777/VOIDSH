@@ -1,3 +1,4 @@
+import { UploadStore } from './builtins/services/uploads.ts';
 import { ProviderSettings, SettingsError } from './builtins/services/providers.ts';
 import { RuntimeUnavailableError, validateConfig, type RuntimeConfig } from './runtime-config.ts';
 export { RuntimeUnavailableError, type RuntimeConfig } from './runtime-config.ts';
@@ -53,6 +54,7 @@ export class VshRuntime extends Service {
   readonly runs: RunRegistry;
   private readonly archive: RunArchive;
   readonly sessions: Storage;
+  readonly uploads: UploadStore;
   private readonly services: ServiceRegistry;
   private readonly policy: ReturnType<typeof attachPolicy>;
   get workspaceRegistry() { return this.sessions.workspaces; }
@@ -87,6 +89,7 @@ export class VshRuntime extends Service {
   constructor(ctx: Context, config: RuntimeConfig) {
     super(ctx, "vsh");
     this.config = validateConfig(config);
+    this.uploads = new UploadStore(config.storeDir);
     const warn=(message:string)=>this.ctx.logger.warn(message);
     const limits = config.retention ?? (config.services?.storage ? {maxCompletedRuns:Infinity,maxCompletedEvents:Infinity} : {});
     this.runs = new RunRegistry((session,event,item) => {
@@ -120,7 +123,7 @@ export class VshRuntime extends Service {
         sessionList:()=>this.sessionList(), createSession:()=>this.createSession(), reloadResources:()=>this.reloadResources(),
       });
       this.orchestrator=new RunOrchestrator({
-        config:this.config, sessions:this.sessions, runs:this.runs, policy:this.policy, pi:this.pi, compacting,
+        uploads:this.uploads, config:this.config, sessions:this.sessions, runs:this.runs, policy:this.policy, pi:this.pi, compacting,
         gateway:this.gateway, models:()=>this.resources.models, dispatcher:tools.forRun, acquire:()=>this.profiles?.acquire(),
         engine:ports=>this.services.get('engine')(ports), transform:this.services.get('context'),
         defaultCwd:this.defaultCwd, bash:tools.bash, warn,
@@ -278,10 +281,10 @@ export class VshRuntime extends Service {
 
   // ---- 运行 ----
 
-  async startRun(prompt: string, session: SessionId = "default", connectionId?: string): Promise<RunId> {
+  async startRun(prompt: string, session: SessionId = "default", connectionId?: string, attachments?: readonly import("@voidsh/contracts").RunAttachment[]): Promise<RunId> {
     await this.ready;
     const selectedConnection = connectionId ?? this.defaultConnection();
-    return this.orchestrator.startRun(prompt,session,selectedConnection);
+    return this.orchestrator.startRun(prompt,session,selectedConnection,attachments);
   }
   readQueue(runId: RunId) {
     const rows = this.sessions.readQueue?.(runId) ?? [];
@@ -331,6 +334,7 @@ export class VshRuntime extends Service {
     if (this.disposed) return;
     this.disposed = true;
     this.orchestrator.dispose();
+    this.uploads.dispose();
     this.pi.dispose();
     void this.profiles?.dispose();
     this.releaseBuiltins();

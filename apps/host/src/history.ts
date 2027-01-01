@@ -4,7 +4,19 @@ import type { ChatMessage, RunId, RunStatus, SessionId } from "@voidsh/contracts
 export function buildHistory(messages: readonly ChatMessage[], session: SessionId, runId: RunId,
   lookup: (id: RunId) => { sessionId: SessionId; status: RunStatus } | undefined, userIds?: string[]) {
   const textOf = (m: ChatMessage): string =>
-    m.content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("");
+    m.content.map((b) => {
+      if (b.type === "text") return b.text;
+      if (b.type === "image") return `\n[图片：${b.name ?? b.mimeType}]`;
+      if (b.type === "attachment") {
+        if (b.uploadId && b.mimeType.startsWith('image/')) return `\n[历史图片：${b.name}，id=${b.uploadId}，可用 attachment_read 重新查看]`;
+        if (b.uploadId) return `
+[附件：${b.name}，id=${b.uploadId}]`;
+        return b.text !== undefined
+          ? `\n\n[附件：${b.name}]\n\`\`\`\n${b.text}\n\`\`\``
+          : `\n[附件：${b.name}]`;
+      }
+      return "";
+    }).join("");
   const ids = new Map<string,string>();
   const additions = new Map<RunId, Map<string, ChatMessage>>();
   const byRun = new Map<RunId, { user?: string; assistant?: string }>();

@@ -71,8 +71,8 @@ export function parseConnection(spec: ModelConnectionSpec): GatewayConnection {
   }
   const url = new URL(spec.baseUrl);
   const https = url.protocol === "https:";
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "连接协议不被支持");
+  if (!/^https?:\/\//i.test(spec.baseUrl.trim()) || /[\s\\]/.test(spec.baseUrl.trim()) || (!https && url.protocol !== "http:")) {
+    throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "请填写有效的 HTTP 或 HTTPS 基础地址，不含查询参数或片段");
   }
   if (hasForbiddenUrlParts(url)) {
     throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "连接地址不得含用户信息、查询或片段");
@@ -80,12 +80,8 @@ export function parseConnection(spec: ModelConnectionSpec): GatewayConnection {
   if (hasPathAmbiguity(url.pathname)) {
     throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "连接路径含编码分隔符或点段歧义");
   }
-  if (spec.noAuth !== undefined && (typeof spec.noAuth !== "boolean" || (spec.noAuth && !isLoopback(url.hostname)))) {
-    throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "仅本机回环地址允许免鉴权");
-  }
-  if (!https && !isLoopback(url.hostname)) {
-    // 非回环的明文传输须单独评审（规划：优先使用校验证书的 HTTPS）。
-    throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "非回环明文连接需单独评审");
+  if (spec.noAuth !== undefined && typeof spec.noAuth !== "boolean") {
+    throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "免鉴权设置无效");
   }
   return {
     spec,
@@ -98,23 +94,9 @@ export function parseConnection(spec: ModelConnectionSpec): GatewayConnection {
   };
 }
 
-/**
- * 回环判定：只认字面 `localhost`、真实 127/8 点分 IPv4 与 `[::1]`。
- * 早先用 `host.startsWith("127.")` 会把 `127.example.invalid`、`127.0.0.1.evil` 这类
- * 以 127 开头的域名当成回环，从而放行明文非本机目标；`http://[::1]` 又因 URL.hostname
- * 带方括号而被误判为非回环。这里按字面量与点分段严格判定，不做 DNS 也不发请求。
- */
-export function isLoopback(host: string): boolean {
-  const name = host.replace(/^\[+|\]+$/g, "").toLowerCase();
-  if (name === "localhost" || name === "::1") return true;
-  const parts = name.split(".");
-  if (parts.length !== 4 || parts[0] !== "127") return false;
-  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
-}
-
 /** 用户信息、查询与片段都不在白名单语义内：同 host / port / path 但带上这些就是一次不同的目标。 */
 function hasForbiddenUrlParts(url: URL): boolean {
-  return url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "";
+  return url.username !== "" || url.password !== "" || /[?#]/.test(url.href);
 }
 
 /**
@@ -226,7 +208,7 @@ export class ModelGateway {
       api: connection.spec.protocol ?? "openai-completions",
       provider: "openai",
       baseUrl: connection.spec.baseUrl,
-      input: ["text"],
+      input: ["text", "image"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       reasoning: false,
       contextWindow: connection.spec.contextWindow ?? 32_768,
@@ -241,7 +223,7 @@ export class ModelGateway {
    * OPENAI_CUSTOM_HEADERS 或冒名 authorization 污染的头，一个值都继承不过来。
    */
   private buildOutboundHeaders(connection: GatewayConnection, requireCredential: boolean): Record<string, string> {
-    if (connection.spec.noAuth && isLoopback(connection.allowed.host)) {
+    if (connection.spec.noAuth) {
       return { accept: OUTBOUND_ACCEPT, "content-type": OUTBOUND_CONTENT_TYPE };
     }
     const headers = this.authHeaders(connection);

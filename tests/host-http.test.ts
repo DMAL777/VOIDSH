@@ -1210,7 +1210,7 @@ test('设置中心鉴权、临时发现、启用聊天、更新与删除',async(
     const form={name:'本地',baseUrl,protocol:'openai-completions',apiKey:crypto.randomUUID(),revision:0,action:'save',models:['mock/stream','mock/tool'],enabled:['mock/stream']};
     assert.equal((await h.call(endpoint)).status,401);
     assert.equal((await h.call(discovery,{method:'POST',cookie})).status,401);
-    assert.equal((await post({...form,baseUrl:'http://example.com/v1'},discovery)).status,400);
+    assert.equal((await post({...form,baseUrl:'ftp://example.invalid/v1'},discovery)).status,400);
     assert.deepEqual(JSON.parse((await post(form,discovery)).body).models,['mock/stream']);
     assert.equal(h.runtime.connections().length,1);
     const saved=await post(form);

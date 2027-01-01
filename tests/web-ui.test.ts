@@ -313,7 +313,7 @@ interface Doc {
 function buildDocument(html: string): Doc {
   const byId = new Map<string, Node3>();
   const root = makeNode("body");
-  for (const match of html.matchAll(/<(dialog|button|input|h2|h3|textarea|select|div|span|pre|details|section|p)\b[^>]*id="([^"]+)"/g)) {
+  for (const match of html.matchAll(/<(dialog|form|button|input|h2|h3|textarea|select|div|span|pre|details|section|p)\b[^>]*id="([^"]+)"/g)) {
     const node = makeNode(match[1]!);
     const id = match[2]!;
     node.attrs.set("id", id);
@@ -332,7 +332,9 @@ function buildDocument(html: string): Doc {
   audit.append(summary);
   root.append(audit);
 
+  byId.set('testBody', root);
   const document: Record<string, unknown> = {
+    body: root,
     createElement(tag: string): Node3 {
       return makeNode(tag);
     },
@@ -573,7 +575,7 @@ async function loadPage(
     localStorage: window.localStorage,
     setTimeout,
     clearTimeout,
-    URL,
+    URL, URLSearchParams, TextDecoder, File,
     console,
   };
   const script = Array.from(html.matchAll(/<script src="\/([^"]+)"/g),
@@ -677,6 +679,7 @@ test('授权预览：仅已认证的待决定请求可取，卡片可见，运�
     const card=ui.authCards(id)[0]!;
     const contents=(n:Node3):string=>n.textContent+n.children.map(contents).join('');
     assert.ok(contents(card).includes(marker));
+    assert.ok(ui.byId.get('thread')!.querySelectorAll('.args').some(n=>n.textContent.includes(marker)), '聊天中同步显示现有审批正文');
     card.querySelectorAll('button')[1]!.dispatch('click');
     await ui.settle(450);
     assert.ok(!(await h.call(route,{cookie:page.cookie})).body.includes(marker));
@@ -884,6 +887,23 @@ test("关闭页面只关闭事件流，不得取消运行", async () => {
   }
 });
 // ---------------------------------------------------------- M0-D4 页面单次提交与停止归属
+
+function elText(el: Node3): string {
+  return el.textContent + el.children.map(elText).join('');
+}
+function sessionButtons(page: Page): Node3[] {
+  const root = page.byId.get('sessions');
+  if (!root) return [];
+  return root.querySelectorAll('button').filter(b => b.classList.contains('sess-row-main'));
+}
+function triggerNewSession(page: Page): void {
+  const input = page.byId.get('input')!;
+  const prev = input.value;
+  input.value = '/new';
+  input.dispatch('input');
+  pressEnter(input);
+  if (input.value === '/new') input.value = prev;
+}
 
 function pressEnter(input: Node3, extra: { altKey?: boolean; shiftKey?: boolean; isComposing?: boolean; keyCode?: number } = {}): void {
   let prevented = false;
@@ -1100,7 +1120,7 @@ for(const manual of [false,true])test(`历史缺失回复：${manual?'切换':'�
         return next();
       },
     });
-    await ui.settle(100);if(manual){ui.byId.get('sessions')!.children[0]!.dispatch('click');await ui.settle(100);}
+    await ui.settle(100);if(manual){sessionButtons(ui)[0]!.dispatch('click');await ui.settle(100);}
     const rows=ui.byId.get('thread')!.children.map(n=>n.textContent);
     const note='\n（本轮无有效回复，未纳入后续上下文）';
     assert.deepEqual(rows,['我：空白轮'+note,'我：  代码\n','助手： \n　','我：无回复轮'+note,'助手：  结果\n','我：失败轮\n（本轮失败，未纳入后续上下文）','我：运行中','我：已取消\n（本轮已取消，未纳入后续上下文）','我：旧记录','我：缺少编号','我：多段回复','助手：  <em>代码</em>']);
@@ -1121,7 +1141,7 @@ for(const manual of [false,true])test(`历史代码空白：${manual?'手动切�
       },
     });
     await ui.settle(100);
-    if(manual){ui.byId.get('sessions')!.children[0]!.dispatch('click');await ui.settle(100);}
+    if(manual){sessionButtons(ui)[0]!.dispatch('click');await ui.settle(100);}
     const nodes=ui.byId.get('thread')!.children;
     assert.deepEqual(nodes.map(n=>n.textContent),['我：'+code,'助手：'+code+'\n（回复被截断：模型输出达到长度上限）']);
     for(const n of nodes)assert.ok(n.classList.contains('history-message'),'历史代码未绑定保留空白的样式');
@@ -1150,9 +1170,9 @@ for(const action of ['idle','new','submit','switch-back','switch-fail','blank'])
     });
     await ui.settle(100);assert.equal(reads,1);
     const thread=ui.byId.get('thread')!;
-    if(action==='new')ui.byId.get('newSession')!.dispatch('click');
+    if(action==='new')triggerNewSession(ui);
     if(action==='submit'||action==='blank'){ui.byId.get('input')!.value=action==='blank'?'  ':'新任务';ui.byId.get('send')!.dispatch('click');}
-    if(action.startsWith('switch-'))ui.byId.get('sessions')!.children[0]!.dispatch('click');
+    if(action.startsWith('switch-'))sessionButtons(ui)[0]!.dispatch('click');
     await ui.settle(100);
     if(action.startsWith('switch-'))assert.equal(reads,2);
     if(action==='new')assert.match(ui.statusText(),/新会话 web-.+ 已就绪/);
@@ -1475,6 +1495,24 @@ test("应答缺 decided 字段：按未受理处理，不得报批准", async ()
   } finally {
     await h.stop();
   }
+});
+
+test('文件卡片：变更立即显示，回复只识别本地文件，不加载远程资源', async () => {
+  const h = await startHttpHost({ modelId: 'mock/tool' });
+  try {
+    const page = await h.loadPage(), runId = await startAwaitingRun(h, page);
+    const ui = await loadPage(h, page, storedRun(runId));
+    try {
+      const live = ui.sources.at(-1)!, thread = ui.byId.get('thread')!;
+      let seq = 500;
+      const send = (type:string, extra={})=>live.deliver({seq:++seq,at:new Date().toISOString(),event:{type,runId,messageId:'card',...extra}});
+      send('file_change',{callId:'f',kind:'created',target:'C:\\out\\报告.md',bytes:10});
+      assert.equal(thread.querySelector('.msg-att-file-name')!.textContent,'报告.md');
+      send('text_delta',{delta:'[查看](<out/文件 1.txt>) [外部](https://example.com/) [越界](../etc) [代码](javascript:alert)'});
+      send('message_end',{stopReason:'stop'});
+      assert.deepEqual(thread.querySelectorAll('.msg-att-file-name').map(n=>n.textContent),['报告.md','文件 1.txt']);
+    } finally { closeStreams(ui); }
+  } finally { await h.stop(); }
 });
 
 test("执行体验：消息与调用同名不串块，只读不等待批准，截断提示可恢复", async () => {
@@ -2099,7 +2137,7 @@ test("手动打开待审会话：一次快照恢复审批并从末位续传，�
       },
     });
     // 已有其他会话选择时，不应自动切走。
-    ui.byId.get("sessions")!.children[0]!.dispatch("click");
+    sessionButtons(ui)[0]!.dispatch("click");
     await ui.settle();
     assert.ok(cursor > 0);
     assert.equal(reads.filter(path => path === route).length, 1);
@@ -2119,6 +2157,47 @@ test("手动打开待审会话：一次快照恢复审批并从末位续传，�
 });
 
 
+test('草稿附件点击预览本地文本，HTML 不执行，预览不移除附件', async () => {
+  const h = await startHttpHost();
+  try {
+    const ui = await loadPage(h, await h.loadPage(), new Map(), {
+      async intercept(to, _, next) {
+        if (to.startsWith('/api/attachments?')) return {status:201,body:JSON.stringify({id:'example',name:'example.html',mimeType:'application/octet-stream'})};
+        return next();
+      },
+    });
+    const input=ui.byId.get('attachInput')!, text='<img src=x>你好';
+    Object.assign(input,{files:[new File([text],'example.html')]});
+    input.dispatch('change'); await ui.settle(50);
+    const strip=ui.byId.get('attachments')!;
+    strip.querySelector('.att-open')!.dispatch('click'); await ui.settle(50);
+    const body=ui.byId.get('testBody')!.querySelector('.file-preview-body')!;
+    assert.equal(body.children[0]?.textContent,text);
+    assert.equal(strip.children.length,1);
+  } finally { await h.stop(); }
+});
+
+test('聊天大附件：选择后单独上传，发送只带编号，失败恢复附件', async () => {
+  const h = await startHttpHost();
+  try {
+    const ui = await loadPage(h, await h.loadPage(), new Map(), {
+      async intercept(to, _, next) {
+        if (to.startsWith('/api/attachments?')) return {status:201,body:JSON.stringify({kind:'upload',id:'sample',name:'销售.xlsx',mimeType:'application/octet-stream',bytes:25000000})};
+        if (to==='/api/runs') return {status:400,body:'{}'};
+        return next();
+      },
+    });
+    const picker=ui.byId.get('attachInput')!;
+    Object.assign(picker,{files:[{name:'销售.xlsx',size:25000000}]});
+    picker.dispatch('change'); await ui.settle(50);
+    assert.equal(ui.byId.get('attachments')!.children.length,1);
+    assert.ok(ui.byId.get('attachments')!.querySelector('.att-open'));
+    ui.byId.get('send')!.dispatch('click'); await ui.settle(50);
+    assert.deepEqual(JSON.parse(ui.posts.find(p=>p.path==='/api/runs')!.body).attachments,[{kind:'upload',id:'sample'}]);
+    assert.equal(ui.byId.get('attachments')!.children.length,1);
+  } finally { await h.stop(); }
+});
+
 test("三栏控制：过滤会话、面板开合、主题持久化和授权资源重载", async () => {
   const h = await startHttpHost();
   try {
@@ -2130,10 +2209,13 @@ test("三栏控制：过滤会话、面板开合、主题持久化和授权资�
       },
     });
     const node = (id: string) => ui.byId.get(id)!;
+    node("sidebarSearchBtn").dispatch("click");
+    assert.equal(node("sidebarSearchRow").hidden, false);
     node("sessionSearch").value = "NEXT";
     node("sessionSearch").dispatch("input");
-    assert.equal(node("sessions").children.length, 1);
-    assert.match(node("sessions").children[0]!.textContent, /next/);
+    const matched = sessionButtons(ui);
+    assert.equal(matched.length, 1);
+    assert.match(elText(matched[0]!), /next/);
     for (const [panel, button] of [["sidebar", "sidebarToggle"], ["rightPanel", "rightToggle"]] as const) {
       node(button).dispatch("click");
       assert.ok(node(panel).classList.contains("collapsed"));
@@ -2165,42 +2247,81 @@ test("无缓存浏览器自动恢复唯一待审，既不重发也不替用户�
 });
 
 
-test("1E：工作区选择只作用于新会话，移除保留会话目录，缺失目录不能新建", async () => {
+test("1E：工作区树形新建、目录不可用禁用新建、重命名与移除归入未分组", async () => {
   const h = await startHttpHost();
   try {
-    const missing = { id: "lost", title: "失效项目", path: "/lost", status: "missing-dir", sessionIds: [] };
-    const w = { id: "w", title: "项目一", path: "/project", status: "ok", sessionIds: [] };
+    const missing = { id: "lost", title: "失效项目", path: "/lost", status: "missing-dir", sessionIds: [] as string[] };
+    const w = { id: "w", title: "项目一", path: "/project", status: "ok", sessionIds: [] as string[] };
+    let created = false;
     const page = await loadPage(h, await h.loadPage(), new Map(), {
       async intercept(to, body, next) {
         const reply = (data: unknown) => ({ status: 200, body: JSON.stringify(data) });
         if (to === "/api/bootstrap") return reply({ ...JSON.parse((await next()).body), defaultCwd: "/default", workspaces: [missing] });
-        if (to === "/api/sessions") return body ? reply({session:{id:"web-test-w",cwd:w.path}}) : reply({sessions:[], workspaces:[missing]});
+        if (to === "/api/sessions") {
+          if (body) {
+            created = true;
+            w.sessionIds.unshift("web-test-w");
+            return reply({ session: { id: "web-test-w", cwd: w.path, createdAt: new Date().toISOString() } });
+          }
+          return reply({
+            sessions: created ? ["web-test-w"] : [],
+            metadata: created ? [{ id: "web-test-w", cwd: w.path, workspaceId: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }] : [],
+            workspaces: [missing],
+          });
+        }
+        if (to === "/api/workspaces/pick-dir") return reply({ status: "unavailable", reason: "测试环境无选择器" });
         if (to === "/api/workspaces") {
           const request = JSON.parse(body!);
           if (request.action === "rename") w.title = request.title;
-          return reply({workspaceId:w.id, workspaces: request.action === "delete" ? [missing] : [w, missing]});
+          return reply({ workspaceId: w.id, workspaces: request.action === "delete" ? [missing] : [w, missing] });
         }
         return next();
       },
     });
     const node = (id: string) => page.byId.get(id)!;
-    async function click(id: string) { node(id).dispatch("click"); await page.settle(20); }
-    node("workspaceSelect").value = "lost";
-    node("workspaceSelect").dispatch("change");
-    assert.equal(node("newSession").disabled, true);
-    node("workspaceRoot").value = w.path;
-    await click("workspaceAdd");
+    const wsGroup = (id: string) => node("sessions").querySelectorAll(".ws-group").find(el => el.dataset.workspaceId === id);
+    const lostNew = wsGroup("lost")!.querySelectorAll("button").find(b => b.classList.contains("ws-row-btn"))!;
+    assert.equal(lostNew.disabled, true);
+    // pick-dir 不可用时降级打开自定义模态框手动添加。
+    node("workspaceAddBtn").dispatch("click");
+    await page.settle(30);
+    assert.equal(node("wsModal").open, true);
+    const inputs = node("wsModalFields").querySelectorAll("input");
+    inputs[0]!.value = w.path;
+    inputs[1]!.value = "项目一";
+    node("wsModalForm").dispatch("submit");
+    await page.settle(30);
     assert.match(node("currentCwd").textContent, /default/);
-    node("workspaceTitle").value = "新版项目";
-    await click("workspaceRename");
-    await click("newSession");
+    // 通过工作区行「⋯」重命名。
+    const moreBtn = () => wsGroup("w")!.querySelectorAll("button").find(b => b.getAttribute("aria-label") === `${w.title} 更多操作`)!;
+    moreBtn().dispatch("click");
+    const renameItem = node("sessionsView").querySelectorAll("button").find(b => b.classList.contains("ctx-menu-item") && b.textContent === "重命名")!;
+    renameItem.dispatch("click");
+    assert.equal(node("wsModal").open, true);
+    node("wsModalFields").querySelectorAll("input")[0]!.value = "新版项目";
+    node("wsModalForm").dispatch("submit");
+    await page.settle(30);
+    assert.match(elText(wsGroup("w")!), /新版项目/);
+    // 在该工作区行就地点击「+」新建会话。
+    const addSessBtn = wsGroup("w")!.querySelectorAll("button").find(b => b.classList.contains("ws-row-btn"))!;
+    addSessBtn.dispatch("click");
+    await page.settle(30);
     assert.match(node("currentCwd").textContent, /project/);
-    assert.equal(node("sessions").children[0]!.textContent, "新版项目");
-    await click("workspaceRemove");
-    assert.equal(node("sessions").children.at(-2)?.textContent, "未分组");
+    // 移除工作区后，原会话归入「未分组」，当前 cwd 不变。
+    moreBtn().dispatch("click");
+    const removeItem = node("sessionsView").querySelectorAll("button").find(b => b.classList.contains("ctx-menu-item") && b.textContent === "移除工作区")!;
+    removeItem.dispatch("click");
+    assert.equal(node("wsModal").open, true);
+    node("wsModalForm").dispatch("submit");
+    await page.settle(40);
+    assert.ok(wsGroup("__ungrouped__"));
+    assert.match(elText(wsGroup("__ungrouped__")!), /未分组/);
     assert.match(node("currentCwd").textContent, /project/);
-    assert.deepEqual(page.posts.map(post => JSON.parse(post.body)), [
-      {action:"create",path:w.path}, {action:"rename",id:w.id,title:"新版项目"}, {workspaceId:w.id}, {action:"delete",id:w.id},
+    assert.deepEqual(page.posts.filter(p => p.path !== "/api/workspaces/pick-dir").map(post => JSON.parse(post.body)), [
+      { action: "create", path: w.path, title: "项目一" },
+      { action: "rename", id: w.id, title: "新版项目" },
+      { workspaceId: w.id },
+      { action: "delete", id: w.id },
     ]);
   } finally { await h.stop(); }
 });
@@ -2255,9 +2376,9 @@ test('视图插件：挂载失败回收，乱序撤销，旧动作失效，草�
     assert.equal(send.listeners.get('click')?.length, 1);
     assert.equal(byId.get('chatView')!.hidden, false);
     const restore = plugins.register({ slot: 'workspace', id: 'w', mount() {} });
-    assert.equal(byId.get('workspaceAdd')!.listeners.get('click')?.length, 0);
+    assert.equal(byId.get('workspaceAddBtn')!.listeners.get('click')?.length, 0);
     restore();
-    assert.equal(byId.get('workspaceAdd')!.listeners.get('click')?.length, 1);
+    assert.equal(byId.get('workspaceAddBtn')!.listeners.get('click')?.length, 1);
     const dispose = plugins.register({ slot: 'workspace', id: 'onClose', mount(ctx) { ctx.cleanup(() => cleaned++); } });
     page.fireWindowEvent('pagehide');
     dispose();
@@ -2275,11 +2396,11 @@ test('视图插件：紧凑列表响应新建，卸载恢复分组和搜索', as
     const layout = page.byId.get('sessionLayout')!;
     layout.value = 'compact'; layout.dispatch('change');
     assert.equal(page.byId.get('sessionsView')!.hidden, true);
-    page.byId.get('newSession')!.dispatch('click');
+    triggerNewSession(page);
     await page.settle();
     assert.ok(page.byId.get('sessionsSlot')!.querySelector('button.active'));
     layout.value = 'default'; layout.dispatch('change');
-    assert.ok(page.byId.get('sessions')!.querySelector('button.active'));
+    assert.ok(page.byId.get('sessions')!.querySelector('.sess-row.active'));
     assert.equal(page.byId.get('sessionSearch')!.listeners.get('input')?.length, 1);
   } finally { await h.stop(); }
 });
@@ -2330,8 +2451,11 @@ for (const omitted of views) test(`裁剪 ${omitted} 脚本和专属 DOM 后，�
       assert.ok(!page.plugins.list().some(p => p.slot === omitted));
       assert.equal(page.sources.length, 1);
       assert.equal(page.attempts.length, 0);
-      if (omitted !== 'workspace') assert.equal(page.byId.get('workspaceSelect')!.disabled, false);
-      if (omitted !== 'sessions') assert.equal(page.byId.get('sessionSearch')!.listeners.get('input')?.length, 1);
+      if (omitted !== 'workspace') {
+        assert.equal(page.byId.get('workspaceAddBtn')!.disabled, false);
+        assert.equal(page.byId.get('sessionSearch')!.listeners.get('input')?.length, 1);
+      }
+      if (omitted !== 'sessions') assert.ok(page.byId.has('sessions'));
       if (omitted !== 'chat') assert.match(page.byId.get('thread')!.querySelector('.result')!.textContent, /等待授权/);
       if (omitted === 'approval') {
         assert.equal(page.byId.has('pendingBadge'), false);
@@ -2704,7 +2828,7 @@ test('模型浮层按供应商搜索，默认变化不影响当前会话，删�
     pressEnter(search);
     assert.equal(field.value,'beta');
     assert.equal(n('connPopup').hidden,true);
-    await click('newSession');
+    triggerNewSession(page);await page.settle(30);
     assert.equal(field.value,'alpha');
     defaultId='beta';
     await click('reloadResources');
@@ -2748,7 +2872,8 @@ test('设置子页切换尊重脏草稿、保存失败和离开检查，测试�
     await click('settingsOpen');
     assert.equal(n('settingsEmpty').hidden,false);
     await click('providerStart');
-    fill('providerName','本机');fill('providerUrl','http://localhost:8888');
+    fill('providerName','本机');fill('providerUrl','http://model.example.org:8888');
+    assert.equal(n('noAuthRow').hidden,false);
     n('providerNoAuth').checked=true;n('providerNoAuth').dispatch('change');
     await click('providerTest');
     assert.match(n('providerResult').textContent,/连接失败/);
@@ -2804,6 +2929,11 @@ for (const tabs of [false,true]) test(`并行会话：${tabs?'双标签共享本
   const pages: Page[]=[];
   try {
     const auth=await h.loadPage(), shared=new Map<string,string>(), a=new Map<string,string>(), b=tabs?new Map<string,string>():a;
+    if(!tabs){
+      const boot=JSON.parse((await h.call('/api/bootstrap',{cookie:auth.cookie})).body);
+      const wsRes=await h.call('/api/workspaces',{method:'POST',cookie:auth.cookie,header:boot.token,body:JSON.stringify({action:'create',path:boot.defaultCwd,title:'并行测试'})});
+      assert.equal(wsRes.status,200);
+    }
     async function load(tab:Map<string,string>){const page=await loadPage(h,auth,shared,{tab});pages.push(page);return page;}
     const fill=(page:Page,text:string)=>{const el=page.byId.get('input')!;el.value=text;el.dispatch('input');return el;};
     async function send(page:Page,text:string){pressEnter(fill(page,text));await page.settle(120);const id=postedRunId(page);return {id,request:await waitForPending(h,auth,id)};}
@@ -2811,7 +2941,11 @@ for (const tabs of [false,true]) test(`并行会话：${tabs?'双标签共享本
     const sid=a.get('vsh.session')!;
     fill(first,'A 的私有草稿');
     const second=tabs?await load(b):first;
-    second.byId.get('newSession')!.click();await second.settle(100);
+    if(!tabs){
+      const addBtn=second.byId.get('sessions')!.querySelectorAll('button').find(el=>el.classList.contains('ws-row-btn') && el.getAttribute('aria-label')!=='并行测试 更多操作')!;
+      addBtn.click();
+    }else triggerNewSession(second);
+    await second.settle(100);
     assert.notEqual(b.get('vsh.session'),sid);
     assert.equal(second.byId.get('input')!.value,'');
     const B=await send(second,'BETA 写入 notes/mock.txt');
@@ -2825,7 +2959,7 @@ for (const tabs of [false,true]) test(`并行会话：${tabs?'双标签共享本
       restored=await load(a);const other=await load(b);
       assert.equal(other.authCards(B.request).length,1);assert.equal(other.authCards(A.request).length,0);
     }else{
-      const button=second.byId.get('sessions')!.querySelectorAll('button').find(el=>el.textContent.includes('ALPHA'));
+      const button=sessionButtons(second).find(el=>elText(el).includes('ALPHA'));
       assert.ok(button);button.click();await first.settle(150);restored=first;
       assert.equal(first.byId.get('input')!.value,'A 的私有草稿');
     }
@@ -2852,11 +2986,11 @@ test('并行会话：两路模型均已返回首片且未结束，切回 A 只�
       await until(()=>page.threadText().includes('首片之后'));
       return postedRunId(page);
     }
-    const a=await send('ALPHA');node('newSession').click();await until(()=>page.statusText().includes('已就绪'));
+    const a=await send('ALPHA');triggerNewSession(page);await until(()=>page.statusText().includes('已就绪'));
     const b=await send('BETA');assert.notEqual(a,b);
     const active=async()=>JSON.parse((await h.call('/api/sessions',{cookie:auth.cookie})).body).activity;
     assert.equal((await active()).length,2);
-    node('sessions').querySelectorAll('button').find(el=>el.textContent.includes('ALPHA'))!.click();
+    sessionButtons(page).find(el=>elText(el).includes('ALPHA'))!.click();
     await until(()=>page.statusText().includes('任务进行中'));
     assert.ok(!page.threadText().includes('BETA'));
     assert.ok(page.threadText().includes('首片之后'));
@@ -2864,4 +2998,79 @@ test('并行会话：两路模型均已返回首片且未结束，切回 A 只�
     assert.equal((await active()).length,1);
     assert.ok(page.attempts.some(item=>item.path===`/api/runs/${a}/cancel`));
   } finally {page.fireWindowEvent('pagehide');await h.stop();}
+});
+
+test('侧栏空状态引导、会话折叠上限与菜单重命名移动删除', async () => {
+  const h = await startHttpHost();
+  try {
+    // 1) 无工作区且无会话时展示空状态引导卡片。
+    const emptyPage = await loadPage(h, await h.loadPage(), new Map(), {
+      async intercept(to, _body, next) {
+        if (to === '/api/bootstrap') return { status: 200, body: JSON.stringify({ ...JSON.parse((await next()).body), workspaces: [] }) };
+        if (to === '/api/sessions') return { status: 200, body: JSON.stringify({ sessions: [], metadata: [], workspaces: [] }) };
+        return next();
+      },
+    });
+    assert.ok(emptyPage.byId.get('sessions')!.querySelector('.ws-empty'));
+    assert.match(elText(emptyPage.byId.get('sessions')!.querySelector('.ws-empty')!), /还没有工作区/);
+    emptyPage.fireWindowEvent('pagehide');
+
+    // 2) 工作区下 7 个会话默认折叠显示 5 个，点击「展开其余 2 个会话」显示全部；菜单重命名与移动不丢状态。
+    const ids = Array.from({ length: 7 }, (_, i) => `s-${i + 1}`);
+    const ws = [
+      { id: 'ws-a', title: '主工程', path: '/a', status: 'ok', sessionIds: [...ids] },
+      { id: 'ws-b', title: '副工程', path: '/b', status: 'ok', sessionIds: [] as string[] },
+    ];
+    const meta = ids.map((id, i) => ({
+      id, cwd: '/a', workspaceId: 'ws-a',
+      title: `任务 ${i + 1}`,
+      createdAt: `2026-03-0${i + 1}T00:00:00.000Z`,
+      updatedAt: `2026-03-0${i + 1}T00:00:00.000Z`,
+    }));
+    const page = await loadPage(h, await h.loadPage(), new Map(), {
+      async intercept(to, body, next) {
+        const reply = (data: unknown) => ({ status: 200, body: JSON.stringify(data) });
+        if (to === '/api/bootstrap') return reply({ ...JSON.parse((await next()).body), workspaces: ws });
+        if (to === '/api/sessions' && !body) return reply({ sessions: meta.map(m => m.id), metadata: meta, workspaces: ws });
+        if (to.startsWith('/api/sessions/') && body) {
+          const id = decodeURIComponent(to.split('/')[3]!);
+          const req = JSON.parse(body);
+          const row = meta.find(m => m.id === id);
+          if (req.action === 'rename' && row) row.title = req.title;
+          if (req.action === 'move' && row) row.workspaceId = req.workspaceId;
+          if (req.action === 'delete') {
+            const idx = meta.findIndex(m => m.id === id);
+            if (idx >= 0) meta.splice(idx, 1);
+          }
+          return reply({ ok: true, sessions: meta.map(m => m.id), metadata: meta, workspaces: ws, activity: [] });
+        }
+        return next();
+      },
+    });
+    const node = (id: string) => page.byId.get(id)!;
+    assert.equal(sessionButtons(page).length, 5);
+    const expandBtn = node('sessions').querySelectorAll('button').find(b => b.classList.contains('ws-more-toggle'))!;
+    assert.match(expandBtn.textContent, /展开其余 2 个会话/);
+    expandBtn.dispatch('click');
+    assert.equal(sessionButtons(page).length, 7);
+
+    // 通过会话行「⋯」重命名并移动到「副工程」，验证不改 cwd。
+    const targetMore = () => node('sessions').querySelectorAll('button').find(b => b.classList.contains('sess-more'))!;
+    targetMore().dispatch('click');
+    node('sessionsView').querySelectorAll('button').find(b => b.classList.contains('ctx-menu-item') && b.textContent === '重命名')!.dispatch('click');
+    assert.equal(node('wsModal').open, true);
+    node('wsModalFields').querySelectorAll('input')[0]!.value = '置顶调研';
+    node('wsModalForm').dispatch('submit');
+    await page.settle(30);
+    assert.match(elText(node('sessions')), /置顶调研/);
+
+    targetMore().dispatch('click');
+    const moveSub = node('sessionsView').querySelector('.ctx-menu-sublabel')!;
+    assert.match(moveSub.textContent, /不改会话目录/);
+    node('sessionsView').querySelectorAll('button').find(b => b.classList.contains('ctx-menu-item') && b.textContent === '副工程')!.dispatch('click');
+    await page.settle(30);
+    const groupB = node('sessions').querySelectorAll('.ws-group').find(el => el.dataset.workspaceId === 'ws-b')!;
+    assert.match(elText(groupB), /置顶调研/);
+    page.fireWindowEvent('pagehide');
+  } finally { await h.stop(); }
 });

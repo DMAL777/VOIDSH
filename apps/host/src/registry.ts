@@ -8,7 +8,7 @@ import type { SessionWorkspaces, SQLiteStore } from "./builtins/services/session
 
 // 仅声明宿主消费的结构；替换件不必继承内置类，也不需要实现其私有状态。
 export type Storage = SessionRepository & Partial<Pick<SQLiteStore, "readProviders" | "writeProviders" | "readQueue" | "writeQueue" | "latestCompact" | "saveCompact" | "undoCompact" | "pendingCompact" | "acceptCompact" | "rejectCompact" |
-  "appendRunEvent" | "readRunEvents" | "readToolTraces" | "readRun" | "readSessionRuns">> & { recoverInterrupted?(): ReadonlySet<string> } & Pick<SQLiteStore,
+  "appendRunEvent" | "readRunEvents" | "readToolTraces" | "readRun" | "readSessionRuns" | "renameSession" | "moveSessionGroup">> & { recoverInterrupted?(): ReadonlySet<string> } & Pick<SQLiteStore,
   "workspaces" | "sessionCwd" | "saveApproval" | "resolveApproval" | "listApprovals">;
 export type Gateway = Pick<ModelGateway,
   "addConnection" | "listConnections" | "buildModel" | "streamFnFor" | "egress"> & Partial<Pick<ModelGateway, "removeConnection" | "discoverModels">>;

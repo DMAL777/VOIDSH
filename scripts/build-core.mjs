@@ -977,7 +977,9 @@ module.registerHooks({
   resolve(specifier, context, nextResolve) {
     const bare = !specifier.startsWith(".") && !path.isAbsolute(specifier) && !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(specifier);
     let target;
-    if (bare) {
+    if (bare && module.isBuiltin(specifier)) {
+      target = nextResolve('node:' + specifier, context);
+    } else if (bare) {
       if (!vendored.has(bareName(specifier))) {
         throw new Error(\`[resolve-hooks] 不在裁剪产物清单里的裸名依赖：\${specifier}\`);
       }
@@ -1104,7 +1106,7 @@ function buildForHost() {
   const key = fingerprint(root, inputs);
   try {
     const saved = JSON.parse(readFileSync(cache, "utf8"));
-    if (saved.key === key && typeof saved.dir === "string" && /^voidsh-core-[a-zA-Z0-9]{6}$/.test(saved.dir)) {
+    if (process.env.VSH_FORCE_REBUILD !== '1' && saved.key === key && typeof saved.dir === "string" && /^voidsh-core-[a-zA-Z0-9]{6}$/.test(saved.dir)) {
       const dir = path.join(root, ".tmp", saved.dir);
       if (fsRealpathSync(dir) === dir && fingerprint(dir, ["."]) === saved.output) {
         outDir = dir;

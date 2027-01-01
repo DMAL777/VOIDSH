@@ -1,5 +1,6 @@
+/* 模型选择器：对标 Hermes Agent ModelPickerDialog 双栏结构（左供应商列表 + 右模型列表）。 */
+
 .conn-row { position: relative; }
-.conn-row .hint { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conn-picker:not([hidden]) {
   display: flex;
   align-items: center;
@@ -8,90 +9,265 @@
   gap: 4px;
 }
 .conn-picker button {
-  font: inherit;
-  font-size: 13px;
+  font: 12px/1.2 var(--font-mono);
   color: var(--text);
   background: transparent;
-  border: 0;
-  border-radius: 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
   cursor: pointer;
-  padding: 7px 10px;
+  padding: 5px 9px;
   white-space: nowrap;
 }
-.conn-picker button:disabled { cursor: not-allowed; }
-.conn-picker button:hover:not(:disabled), #connSelect[aria-expanded="true"] { background: var(--panel-2); }
+.conn-picker button:disabled { cursor: not-allowed; opacity: 0.45; }
+.conn-picker button:hover:not(:disabled),
+#connSelect[aria-expanded="true"] {
+  background: var(--panel-hover);
+  border-color: var(--line-strong);
+}
+
 #connSelect {
   position: relative;
-  padding-right: 28px;
+  padding-right: 24px;
   min-width: 0;
   max-width: 280px;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-weight: 550;
+  font-weight: 600;
   background: var(--bg);
+  border-color: var(--line);
 }
 #connSelect::after {
   content: '';
   position: absolute;
-  right: 12px;
+  right: 9px;
   top: calc(50% - 2px);
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border: solid currentColor;
   border-width: 1.5px 1.5px 0 0;
   transform: rotate(-45deg);
-  opacity: .7;
+  opacity: 0.65;
 }
-#connSelect[aria-expanded="true"]::after { transform: translateY(-3px) rotate(135deg); }
-#connSelect.unavailable { color: var(--warn); }
-#useDefault, #configureModels { color: var(--accent); }
+#connSelect[aria-expanded="true"]::after { transform: translateY(-2px) rotate(135deg); }
+#connSelect.unavailable { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+#useDefault, #configureModels { color: var(--accent-warm); border-color: var(--line); }
+
+/* 双栏弹窗 */
 #connPopup:not([hidden]) {
   display: flex;
   flex-direction: column;
   position: absolute;
   bottom: calc(100% + 8px);
   left: 0;
-  z-index: 8;
-  width: min(350px, 100%);
-  max-height: min(440px, 60dvh);
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
+  z-index: 12;
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(460px, 68dvh);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+}
+
+.conn-popup-search {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
   background: var(--panel);
-  box-shadow: 0 12px 38px #10182824, 0 2px 6px #1018280d;
+  flex: none;
 }
 #connSearch {
-  flex: none;
-  margin: 4px;
-  padding: 9px 11px;
+  width: 100%;
+  padding: 8px 10px;
   min-width: 0;
-  font: inherit;
-  font-size: 14px;
+  font: 13px/1.4 var(--font-mono);
   color: var(--text);
   background: var(--bg);
-  border: 1px solid transparent;
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
 }
+#connSearch::placeholder { color: var(--dim); }
 #connSearch:focus { outline: none; border-color: var(--accent); }
-#connList { overflow-y: auto; overscroll-behavior: contain; scroll-padding: 6px; }
-.conn-group-name {
-  padding: 10px 10px 4px;
+
+.conn-popup-body {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+/* 左栏：供应商筛选 */
+#connProviders {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-right: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg) 55%, var(--bg-elevated));
+  padding: 4px 0;
+}
+.conn-provider-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
   color: var(--muted);
-  font-size: 12px;
-  font-weight: 550;
+  gap: 2px;
+}
+.conn-provider-item:hover {
+  background: var(--panel);
+  color: var(--text);
+}
+.conn-provider-item.active {
+  background: var(--accent-soft);
+  border-left-color: var(--accent);
+  color: var(--text);
+}
+.conn-provider-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  font: 600 12px/1.3 var(--font-sans);
+}
+.conn-provider-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conn-provider-meta {
+  font: 10.5px/1.2 var(--font-mono);
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+.conn-current-tag {
+  margin-left: auto;
+  font: 600 9px/1 var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim);
+  flex-shrink: 0;
+}
+
+/* 右栏：模型列表 */
+.conn-popup-models {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+#connList {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+}
+.conn-group-name {
+  padding: 8px 10px 4px;
+  color: var(--dim);
+  font: 600 10px/1.2 var(--font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
   overflow-wrap: anywhere;
 }
-.conn-picker .conn-option { display: flex; width: 100%; align-items: center; gap: 8px; text-align: left; padding-block: 9px; }
-.conn-option.active, .conn-option.active:hover:not(:disabled) { background: var(--accent-soft); }
-.conn-name { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-.conn-name small { display: block; color: var(--muted); margin-top: 2px; font-size: 12px; }
-.conn-check { color: var(--accent); font-weight: 700; }
-.conn-default { color: var(--muted); border: 1px solid var(--line); background: var(--panel); padding: 1px 6px; border-radius: 6px; font-size: 11px; }
-#connEmpty { padding: 22px 6px; font-size: 13px; color: var(--muted); text-align: center; }
-#connPopup #manageModels { margin-top: 6px; padding: 9px 10px; border: 0; text-align: left; font-size: 13px; color: var(--accent); background: var(--bg); }
-#connPopup #manageModels:hover { background: var(--panel-2); }
-.slash-item strong { overflow-wrap: anywhere; }
-@media (max-width: 460px) {
+.conn-picker .conn-option {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+}
+.conn-option.active,
+.conn-option.active:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--line);
+}
+.conn-name { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; font-size: 12.5px; }
+.conn-name small { display: block; color: var(--dim); margin-top: 2px; font-size: 11px; }
+.conn-check { color: var(--ok); font-weight: 700; font-size: 12px; }
+.conn-default {
+  color: var(--muted);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 1px 5px;
+  border-radius: var(--radius);
+  font: 600 9.5px/1.2 var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+#connEmpty {
+  padding: 28px 12px;
+  font: 12px var(--font-mono);
+  color: var(--dim);
+  text-align: center;
+}
+
+.conn-popup-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  flex: none;
+}
+.conn-popup-hint {
+  font: 10.5px var(--font-mono);
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#connPopup #manageModels {
+  padding: 5px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: 600 11.5px/1.25 var(--font-sans);
+  letter-spacing: 0.02em;
+}
+#connPopup #manageModels:hover {
+  background: var(--panel-hover);
+  border-color: var(--accent);
+}
+
+@media (max-width: 560px) {
+  .conn-popup-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  #connProviders {
+    display: flex;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 4px;
+    gap: 4px;
+  }
+  .conn-provider-item {
+    width: auto;
+    flex-direction: row;
+    align-items: center;
+    border-left: 0;
+    border-bottom: 2px solid transparent;
+    padding: 6px 8px;
+    white-space: nowrap;
+  }
+  .conn-provider-item.active { border-left-color: transparent; border-bottom-color: var(--accent); }
+  .conn-provider-meta { display: none; }
   #connSelect { max-width: min(100%, 50vw); }
   #connSearch { font-size: 16px; }
 }

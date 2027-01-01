@@ -87,11 +87,18 @@ for (const protocol of ["openai-completions", "openai-responses"] as const) {
     assert.equal(events.at(-1)?.type, 'done');
     assert.deepEqual(seen, [['/v1/models', undefined], ['/v1/models', undefined],
       [protocol === 'openai-responses' ? '/v1/responses' : '/v1/chat/completions', undefined]]);
-    for (const baseUrl of ['https://example.com', 'https://127.0.0.1.example.com']) {
-      const invalid = { ...localSpec, baseUrl, id: 'invalid' };
-      assert.throws(() => gw.addConnection(invalid), /回环/);
-      await assert.rejects(gw.discoverModels(invalid), /回环/);
+    const outbound = t.mock.method(globalThis, 'fetch', async (url: URL | string, init: RequestInit) => {
+      assert.equal(new Headers(init.headers).has('authorization'), false);
+      assert.equal(init.redirect, 'manual');
+      return Response.json({ data: [{ id: 'remote' }] });
+    });
+    for (const baseUrl of ['http://example.com', 'https://127.0.0.1.example.com']) {
+      const remote = { ...localSpec, baseUrl, id: baseUrl };
+      gw.addConnection(remote);
+      assert.deepEqual(await gw.discoverModels(remote), ['remote']);
+      assert.deepEqual(await gw.probe(remote.id), { ok: true });
     }
+    assert.equal(outbound.mock.callCount(), 4);
   });
 
   test(`${protocol} 和模型发现拒绝重定向、环境代理`, async t => {

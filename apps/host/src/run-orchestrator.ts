@@ -1,4 +1,6 @@
-import type { AuthorizationRequest, RunId, SessionId, RunStatus, VshEvent, SequencedEvent } from '@voidsh/contracts';
+import type { UploadStore } from './builtins/services/uploads.ts';
+import type { Upload } from '@voidsh/contracts';
+import type { AuthorizationRequest, RunAttachment, RunId, SessionId, RunStatus, VshEvent, SequencedEvent } from '@voidsh/contracts';
 import type { RunRegistry, ToolDispatcher } from '@voidsh/core';
 import type { RuntimeConfig } from './runtime-config.ts';
 import { RuntimeUnavailableError } from './runtime-config.ts';
@@ -23,6 +25,7 @@ interface ActiveRun {
 }
 
 interface RunPorts {
+  uploads: UploadStore;
   config: Pick<RuntimeConfig,'systemPrompt'|'budget'|'piExtensions'|'contextWorkspace'|'runtimeMeter'|'readOnlyDemo'>;
   sessions: Storage;
   runs: RunRegistry;
@@ -81,7 +84,7 @@ export class RunOrchestrator {
     this.policy?.cancel(id);
     void this.journal.writeFailure(id,'VSH_E_BUDGET_EXCEEDED');
   }
-  async startRun(prompt:string,session:SessionId,selectedConnection:string):Promise<RunId> {
+  async startRun(prompt:string,session:SessionId,selectedConnection:string,attachments?:readonly RunAttachment[]):Promise<RunId> {
     // 已随所属上下文释放：旧引用不得再开新运行（在建记录之前抛，带 code 供调用方分类）。
     if (this.disposed) throw new RuntimeUnavailableError();
     const runId = `run-${Date.now().toString(36)}-${++this.counter}`;
@@ -92,6 +95,19 @@ export class RunOrchestrator {
     const cwd = await this.host.sessions.sessionCwd(session);
     if (this.disposed) throw new RuntimeUnavailableError();
     let dispatcher=this.host.dispatcher(cwd);
+    const files:Upload[]=(attachments??[]).filter(a=>a.kind==='upload');
+    const readImages=new Map<string,Awaited<ReturnType<UploadStore['image']>>>();
+    if (!this.host.config.readOnlyDemo) {
+      for (const message of await this.host.sessions.history(session)) {
+        if (message.role!=='user') continue;
+        for (const b of message.content) {
+          if (b.type==='attachment' && b.uploadId && !files.some(f=>f.id===b.uploadId)) {
+            files.push({kind:'upload',id:b.uploadId,name:b.name,bytes:b.bytes,mimeType:'application/octet-stream'});
+          }
+        }
+      }
+      if (files.length) dispatcher=dispatcher.fork([this.host.uploads.tool(files,session,readImages)]);
+    }
     const lease=this.host.acquire();
     let pi: PiRun | undefined;
     const work = new ContextWorkspace(this.host.sessions,session,()=>{
@@ -115,9 +131,9 @@ export class RunOrchestrator {
         });
         if (pi.extra.length) dispatcher = dispatcher.fork(pi.extra);
       }
-      const result = await this.launch(runId, session, controller, selectedConnection, dispatcher, prompt, cwd, work, () => {
+      const result = await this.launch(runId, session, controller, selectedConnection, dispatcher, prompt, cwd, work, readImages, () => {
         void pi?.close(); lease?.release();
-      }, pi, lease);
+      }, pi, lease, attachments);
       handedOff = true;
       return result;
     } finally {
@@ -126,7 +142,7 @@ export class RunOrchestrator {
   }
 
   private async launch(runId: RunId, session: SessionId, controller: AbortController, connectionId: string,
-    dispatcher: ToolDispatcher<AuthorizationRequest>, prompt: string, cwd: string | undefined, work: ContextWorkspace, release: () => void, pi?: PiRun, lease?: ReturnType<ProfileManager['acquire']>): Promise<RunId> {
+    dispatcher: ToolDispatcher<AuthorizationRequest>, prompt: string, cwd: string | undefined, work: ContextWorkspace, readImages: Map<string,Awaited<ReturnType<UploadStore['image']>>>, release: () => void, pi?: PiRun, lease?: ReturnType<ProfileManager['acquire']>, attachments?: readonly RunAttachment[]): Promise<RunId> {
     let systemPrompt = buildSystemPrompt(dispatcher, this.host.config.systemPrompt, cwd, !!this.policy);
     const extra = lease?.beforeRun({runId,sessionId:session,prompt});
     if (extra) systemPrompt += `\n\n${extra}`;
@@ -151,7 +167,21 @@ export class RunOrchestrator {
       const ports = enginePorts({
         gateway:this.host.gateway, model:this.host.models().get(connectionId) ?? this.host.gateway.buildModel(connectionId),
         onStatus:status=>{ if (!controller.signal.aborted && !this.disposed && status>=400) work.response(status); },
-        transform:dispatcher.has('context_compact') ? messages=>this.host.transform(work.project(messages)) : this.host.transform, policy:this.policy, bash:this.host.bash,
+        transform:async messages=>{
+          const result=await this.host.transform(dispatcher.has('context_compact') ? work.project(messages) : messages);
+          // 仅在模型调用时补图，不把 base64 写入工具事件、轨迹和历史。并行工具结果必须连续。
+          if (!readImages.size) return result;
+          const seen=new Set(result.flatMap(m=>m.role==='user' && Array.isArray(m.content) ? m.content.filter(p=>p.type==='image').map(p=>p.data) : []));
+          const content=[];
+          for (const m of result) {
+            if (m.role!=='toolResult' || m.toolName!=='attachment_read' || m.isError) continue;
+            const image=readImages.get(m.toolCallId);
+            if (!image || seen.has(image.data)) continue;
+            seen.add(image.data);
+            content.push({type:'text' as const,text:'附件读取结果 '+m.toolCallId+'：'},image);
+          }
+          return content.length ? [...result,{role:'user' as const,content,timestamp:Date.now()}] : result;
+        }, policy:this.policy, bash:this.host.bash,
         active:()=>this.active.has(runId), beforeStep:()=>this.runs.beforeStep(runId),
         publish:event=>{
           // HTTP 200 后仍可能断流。仅完整的助手轮才能把候选变为可恢复版本。
@@ -173,7 +203,7 @@ export class RunOrchestrator {
     record.abort.signal.addEventListener('abort', () => controller.abort(), {once:true});
     this.journaling.set(runId,session);
     if (lease) this.leases.set(runId,lease);
-    try { await this.journal.begin(runId,session,originalPrompt,event=>this.publish(event)); }
+    try { await this.journal.begin(runId,session,originalPrompt,event=>this.publish(event),attachments); }
     catch (error) { controller.abort(); throw error; }
     finally { this.journaling.delete(runId); }
 
@@ -190,7 +220,36 @@ export class RunOrchestrator {
         await this.compacting.beforeRun(snapshot, runId, connectionId, window, controller.signal, pi);
       controller.signal.throwIfAborted();
       work.begin(snapshot.context.history,snapshot.ids,context.summary);
-      return engine.run({ runId, sessionId: session, prompt, ...context, systemPrompt }, controller.signal);
+      const fileParts = (attachments ?? [])
+        .filter((a): a is Extract<RunAttachment, { kind: "file" }> => a.kind === "file")
+        .map((a) => `[附件：${a.name}]\n\`\`\`\n${a.text}\n\`\`\``);
+      const uploads=(attachments??[]).filter(a=>a.kind==='upload');
+      let remaining=32000;
+      for (const item of uploads) {
+        if (item.mimeType.startsWith('image/')) {
+          fileParts.push('[图片：'+item.name+'，id='+item.id+'，原图已随本轮消息发送]');
+          continue;
+        }
+        controller.signal.throwIfAborted();
+        let text='';
+        if (remaining>0) {
+          try { text=await this.host.uploads.page(item); }
+          catch { text=dispatcher.has('attachment_read') ? '[自动预览不可用。可用 attachment_read(mode="raw") 读取原始字节，按需交给其他工具处理。]' : '[没有自动预览，当前配置未启用附件读取工具]'; }
+        }
+        const page=text.slice(0,remaining);
+        const more=dispatcher.has('attachment_read')?'可以用 attachment_read 按需读取':'本次未启用分页工具';
+        fileParts.push(`[附件：${item.name}，id=${item.id}，${item.bytes} 字节；${more}]\n${page}${!page || page.length<text.length?'\n[预览省略]':''}`);
+        remaining-=page.length;
+      }
+      const modelPrompt = fileParts.length ? (prompt ? `${prompt}\n\n${fileParts.join("\n\n")}` : fileParts.join("\n\n")) : prompt;
+      const images = (attachments ?? [])
+        .filter((a): a is Extract<RunAttachment, { kind: "image" }> => a.kind === "image")
+        .map((a) => ({ type: "image" as const, mimeType: a.mimeType, data: a.data }));
+      for (const item of uploads) {
+        controller.signal.throwIfAborted();
+        if (item.mimeType.startsWith('image/')) images.push(await this.host.uploads.image(item));
+      }
+      return engine.run({ runId, sessionId: session, prompt: modelPrompt, ...(images.length ? { images } : {}), ...context, systemPrompt }, controller.signal);
     })();
     void completion
       .then((outcome: RunOutcome) => {

@@ -62,7 +62,7 @@ test('拒绝非法配置，注册失败或写入冲突后原连接与设置保�
     {models:['a','a']},{enabled:['a','a']},{enabled:['x']},{defaultModel:'x'},{metadata:{x:{}}},
     {metadata:{a:{uid:saved.defaultId},b:{uid:saved.defaultId}}},{metadata:{a:{uid:'unknown'}}},
     {metadata:{b:{contextWindow:4096}}},{metadata:{b:{contextWindow:5000.1}}},{metadata:{a:{name:1}}},
-    {baseUrl:'https://localhost.example.org'},{noAuth:'yes'},{noAuth:false,apiKey:'*'.repeat(8)},
+    {baseUrl:'https://localhost.example.org?key=invalid'},{noAuth:'yes'},{noAuth:false,apiKey:'*'.repeat(8)},
   ]) assert.throws(()=>settings.change({...edit,...patch}),SettingsError);
   const add=gw.addConnection.bind(gw);
   gw.addConnection=spec=>{ if(spec.modelId==='b') throw Error('注册失败'); return add(spec); };

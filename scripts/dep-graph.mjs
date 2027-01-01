@@ -224,6 +224,9 @@ const FORBIDDEN = [
  *   （packages/engine-pi/src/index.ts:153），且模型请求只由网关按固定端点白名单发出。
  */
 const ALLOWED_URLS = [
+  { spec: 'saxes', pattern: /^http:\/\/www\.w3\.org\/(XML\/1998\/namespace|2000\/xmlns\/)  ← saxes\.js$/, why: 'XML 和 xmlns 固定命名空间，仅比较字符串' },
+  { spec: '@e965/xlsx', pattern: /^http:\/\/(?:schemas\.(?:openxmlformats|microsoft)\.(?:org|com)|purl\.(?:org|oclc\.org)|www\.w3\.org|docs\.oasis-open\.org|openoffice\.org|sheetjs\.openxmlformats\.org)\/[^ ]+  ← xlsx\.mjs$/, why: '0.20.3 工作簿 XML 命名空间与关系类型常量；只解析本地字节，不解析外部链接' },
+  { spec: '@e965/xlsx', pattern: /^(?:http:\/\/macVmlSchemaUri'|https:\/\/sheetjs\.com\/)  ← xlsx\.mjs$/, why: 'SheetJS 格式标记及产品链接，闭包无网络调用' },
   { spec: '@earendil-works/pi-ai/api/openai-responses', pattern: /^https:\/\/chatgpt\.com\/settings\/usage  ← openai-responses\.js$/, why: 'openai-responses.js:18,182 仅拼入错误提示，不发请求' },
   { spec: '@earendil-works/pi-ai/api/openai-responses', pattern: /^https:\/\/api\.openai\.com\/v1  ← openai-responses\.js$/, why: 'openai-responses.js:28 仅比较模型地址，:237-239 使用传入的 baseUrl 与受控 fetch' },
   { pattern: /^https:\/\/pi\.dev/, why: "上游归因常量，已用 identity.attribution=null 关闭；网关只向白名单端点发请求" },

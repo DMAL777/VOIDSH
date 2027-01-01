@@ -19,12 +19,18 @@ export interface SessionWorkspaces extends WorkspaceRegistry {
 }
 
 const compactHead = `SELECT seq FROM compactions WHERE session_id=? AND state IN ('pending','accepted') ORDER BY seq DESC LIMIT 1`;
-const selectSessions = `SELECT s.*, w.cwd FROM sessions s
+const selectSessions = `SELECT s.*, w.cwd, COALESCE(s.group_workspace_id, w.workspace_id) AS workspace_id FROM sessions s
   LEFT JOIN session_workspaces w ON w.session_id=s.id`;
 
 function metadata(row: Record<string, unknown>): SessionMetadata {
-  return { id: String(row.id), createdAt: String(row.createdAt), updatedAt: String(row.updatedAt),
-    ...(typeof row.cwd === "string" ? { cwd: row.cwd } : {}) };
+  return {
+    id: String(row.id),
+    createdAt: String(row.createdAt),
+    updatedAt: String(row.updatedAt),
+    ...(typeof row.cwd === "string" ? { cwd: row.cwd } : {}),
+    ...(typeof row.title === "string" && row.title.trim() ? { title: row.title } : {}),
+    workspaceId: typeof row.workspace_id === "string" ? row.workspace_id : null,
+  };
 }
 
 export type ToolTrace = { runId: RunId; seq: number; at: string; callId: string } & (
@@ -180,6 +186,12 @@ export class SQLiteStore implements SessionRepository {
         this.db.exec(`ALTER TABLE compactions ADD COLUMN state TEXT NOT NULL DEFAULT 'accepted'
           CHECK(state IN ('pending','accepted','rejected','undone'))`);
       }
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name='title'").get()) {
+        this.db.exec("ALTER TABLE sessions ADD COLUMN title TEXT");
+      }
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name='group_workspace_id'").get()) {
+        this.db.exec("ALTER TABLE sessions ADD COLUMN group_workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL");
+      }
       this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS compaction_version ON compactions(session_id,json_extract(payload,'$.id'));
         CREATE INDEX IF NOT EXISTS compaction_active ON compactions(session_id,seq) WHERE state IN ('pending','accepted');
         COMMIT`);
@@ -229,6 +241,34 @@ export class SQLiteStore implements SessionRepository {
 
   async touchSession(id: SessionId): Promise<void> {
     this.db.prepare("UPDATE sessions SET updatedAt = ? WHERE id = ?").run(new Date().toISOString(), id);
+  }
+
+  async renameSession(id: SessionId, title: string): Promise<boolean> {
+    const clean = title.trim();
+    if (!clean || clean.length > 128) return false;
+    return this.db.prepare("UPDATE sessions SET title = ? WHERE id = ?").run(clean, id).changes === 1;
+  }
+
+  async moveSessionGroup(id: SessionId, workspaceId: string | null): Promise<boolean> {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.db.prepare("SELECT 1 FROM sessions WHERE id=?").get(id)) {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+      if (workspaceId !== null && !this.db.prepare("SELECT 1 FROM workspaces WHERE id=?").get(workspaceId)) {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+      this.db.prepare("UPDATE sessions SET group_workspace_id=? WHERE id=?").run(workspaceId, id);
+      // 仅清空原绑定分组指针，不改 cwd，确保 immutable_cwd 与后续删除工作区不跳回旧组。
+      this.db.prepare("UPDATE session_workspaces SET workspace_id=NULL WHERE session_id=?").run(id);
+      this.db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   async deleteSession(id: SessionId): Promise<void> {

@@ -34,18 +34,18 @@ node apps/host/src/main.ts
 | 入口 | 接入要求 |
 |---|---|
 | [页面骨架](../apps/web/public/index.html) | 普通脚本顺序为 `ui-plugins.js` → `store.js` → 各视图 → `app.js`。保留 `名称Slot` 外壳、`名称View` 内置根以及成对的 `<!-- view:名称 -->` / `<!-- /view:名称 -->`，包括脚本区。宿主缺视图脚本时按标记裁掉对应 HTML。 |
-| [外壳与动作](../apps/web/public/app.js) | `app.js` 仍直接访问侧栏、主题、抽屉、连接信息、工作目录、配置档、审计、重载、新会话等节点。先查 `getElementById` 和 `querySelector` 再改 ID。`manageModels()` 通过 `#settingsOpen` 点击进入；替换设置入口要连同这个桥一起处理，不能只藏掉旧按钮。 |
+| [外壳与动作](../apps/web/public/app.js) | `app.js` 仍直接访问侧栏、主题、抽屉、连接信息、工作目录、配置档、审计、重载与工作区模态框（`#wsModal`）等节点。先查 `getElementById` 和 `querySelector` 再改 ID。`manageModels()` 通过 `#settingsOpen` 点击进入；替换设置入口要连同这个桥一起处理，不能只藏掉旧按钮。 |
 | [样式](../apps/web/public/styles.css) | 设置和模型浮层另见 [settings.css](../apps/web/public/settings.css)、[picker.css](../apps/web/public/picker.css)。检查 `[hidden]`、弹窗顶层、窄屏抽屉、暗色主题、长路径和代码块溢出。 |
 | [静态路由](../apps/host/src/http.ts) + [裁剪构建](../scripts/build-core.mjs) | 新增资源同时登记 `STATIC` 和构建静态清单，再在页面引用。新视图名还需同步两处视图名单、根节点、快照和动作。当前 MIME 仅区分 HTML/CSS/JS；图片、字体等要补正确类型和 CSP 设计。禁止放宽为任意路径读取。 |
 
 ## 3. 五个槽位怎么接
 
-准确字段看 [store.snapshots](../apps/web/public/store.js#L31-L50)，动作入口看 [createUiPlugins 的第二个参数](../apps/web/public/app.js#L1104-L1137)。快照按槽分发，不是全局对象，`Map`、`Set` 不能当普通 JSON 字典使用。
+准确字段看 [store.snapshots](../apps/web/public/store.js#L42-L59)，动作入口看 [createUiPlugins 的第二个参数](../apps/web/public/app.js#L1437-L1477)。快照按槽分发，不是全局对象，`Map`、`Set` 不能当普通 JSON 字典使用。
 
 | 槽位 / 参考实现 | 读取 | 用户动作 |
 |---|---|---|
-| [workspace](../apps/web/public/views/workspace/index.js) | `workspaces, selected, defaultCwd, title, path, managing, note, failed, ready` | `select(id)`、`edit({title,path})`、`manage(action,fields)`、`createSession()`；选择目录只影响新会话。 |
-| [sessions](../apps/web/public/views/sessions/index.js) | `session, sessionIds, names:Map, runningSessions:Set, pendingSessions:Set, search, workspaces` | `open(id)`、`search(value)`、`createSession()`；运行和待审标记可同时存在。 |
+| [workspace](../apps/web/public/views/workspace/index.js) | `workspaces, selected, defaultCwd, title, path, managing, note, failed, ready, search, searchOpen, sortBy, filterBy, highlightWorkspace, hasSessions` | `select(id)`、`edit({title,path})`、`manage(action,fields)`、`createSession(workspaceId?)`、`pickAndCreate()`、`promptAdd(prefill)`、`setSearchOpen(bool)`、`search(value)`、`setSort(mode)`、`setFilter(mode)`；选择目录只影响新会话。 |
+| [sessions](../apps/web/public/views/sessions/index.js) | `session, sessionIds, names:Map, sessionDates:Map, sessionUpdated:Map, sessionGroups:Map, runningSessions:Set, pendingSessions:Set, search, sortBy, filterBy, highlightWorkspace, managing, ready, workspaces` | `open(id)`、`search(value)`、`createSession(workspaceId?)`、`pickAndCreate()`、`manageWorkspace(action,fields)`、`manageSession(action,id,fields)`、`promptRenameWorkspace(w)`、`promptRemoveWorkspace(w)`、`promptRenameSession(id,name)`、`promptDeleteSession(id,name)`；运行和待审标记可同时存在。上下文菜单挂载于视图自身 `root` 内，随卸载销毁。 |
 | [chat](../apps/web/public/views/chat/index.js) | `session, messages, draft, busy, status, follow, focus, queue*, connections, connection, defaultId, commandOutput, readOnlyDemo` | `edit(text)` 后 `submit('steer'或'followUp')`，不是 `submit(text)`；另有 `stop()`、`follow(bool)`、`connect(id)`、`manageModels()`、`commands()`、`choices(name)`、`dismiss()`、`extractDraft(text)`。 |
 | [approval](../apps/web/public/views/approval/index.js) | 快照本身就是审批行数组；按请求 ID 绑定预览、状态、按钮 | `decide(id,'approved'或'denied')`。保留预览、失败和重复点击保护；以宿主结果为准，不按列表位置决定。 |
 | [settings](../apps/web/public/views/settings/index.js) | `ready, readOnlyDemo, connection, defaultId`，不含密钥和供应商草稿 | `providers()` 读取、`discover(fields)` 测试或发现、`change(fields)` 保存或删除、`describeError(error)`。设置弹窗及草稿由该视图管理。 |

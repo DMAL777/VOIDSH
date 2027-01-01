@@ -430,7 +430,7 @@ for (const mode of ['stop','legacy-error','legacy-aborted','legacy-foreign','leg
       const replies = review.filter(m=>m.runId===id&&m.role==='assistant');
       assert.equal(replies.length,1);assert.equal(replies[0].stopReason,'stop');
       const foreign=mode==='legacy-first'?'0':'foreign';
-      db.prepare("INSERT INTO sessions SELECT ?,createdAt,updatedAt FROM sessions WHERE id='review'").run(foreign);
+      db.prepare("INSERT INTO sessions(id,createdAt,updatedAt) SELECT ?,createdAt,updatedAt FROM sessions WHERE id='review'").run(foreign);
       const add = (session:string, m:unknown) => db.prepare('INSERT INTO messages(session_id,payload) VALUES (?,?)').run(session,JSON.stringify(m));
       const content=[{type:'text',text:'FOREIGN_PRIVATE'}];
       if(legacy||mode==='legacy-tool'){

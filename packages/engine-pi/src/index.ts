@@ -132,6 +132,8 @@ export interface RunInput {
   runId: RunId;
   sessionId: string;
   prompt: string;
+  /** 本轮随用户消息附带的图片（不含 data: 前缀的纯 base64）。 */
+  images?: { type: "image"; mimeType: string; data: string }[];
   systemPrompt?: string;
   /**
    * 同会话已完成的历史（双方消息，按序）。宿主负责「当前消息只传一次」：
@@ -419,7 +421,7 @@ export class PiEngine {
     }
 
     try {
-      await agent.prompt(input.prompt);
+      await agent.prompt(input.prompt, input.images?.length ? input.images : undefined);
       await agent.waitForIdle();
     } catch (error) {
       failure = failure ?? (signal.aborted ? "VSH_E_ENGINE_CANCELLED" : "VSH_E_ENGINE_UNAVAILABLE");

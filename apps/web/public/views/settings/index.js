@@ -197,15 +197,11 @@ builtinViews.set('settings', {
       modelId.focus();
     }
 
-    function localHost(host) {
-      return ['localhost', '[::1]'].includes(host) || /^127(?:\.\d+){3}$/.test(host);
-    }
-    function endpoint() {
+    function rawEndpoint() {
       try {
         const address = url.value.trim();
         if (!/^https?:\/\//i.test(address) || address.length > 2048 || /[?#\s\\]/.test(address)) return;
         const parsed = new URL(address);
-        if (parsed.protocol === 'http:' && !localHost(parsed.hostname)) return;
         if (['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password && !parsed.search && !parsed.hash) return parsed;
       } catch { /* 错误在提交时聚焦到地址栏。 */ }
     }
@@ -220,10 +216,6 @@ builtinViews.set('settings', {
       get('providerKeyToggle').textContent = '显示';
     }
     function keyHint() {
-      const host = endpoint()?.hostname ?? '';
-      const local = localHost(host);
-      get('noAuthRow').hidden = !local;
-      if (!local) noAuth.checked = false;
       const keep = reusable() && !replacing;
       get('keySection').hidden = noAuth.checked;
       get('providerKeyChange').hidden = !keep;
@@ -237,8 +229,13 @@ builtinViews.set('settings', {
       if (saving && (name.value.trim().length > 80 || /[\x00-\x1f\x7f]/.test(name.value.trim()))) return fail(name, '供应商名称最多 80 个字符且不能含控制字符');
       if (saving && providers.some(p => p !== current && p.name.toLowerCase() === name.value.trim().toLowerCase())) return fail(name, '供应商名称已存在');
       if (!['openai-completions', 'openai-responses'].includes(protocol.value)) return fail(protocol, '请选择 API 协议');
-      if (!endpoint()) return fail(url, '请输入 HTTPS 或本机 HTTP 地址，不能包含凭据、查询参数或片段');
-      const fields = { id: current?.id, baseUrl: url.value.trim(), protocol: protocol.value, noAuth: noAuth.checked };
+      if (!rawEndpoint()) return fail(url, '请输入 HTTP 或 HTTPS 地址，不能包含凭据、查询参数或片段');
+      const fields = {
+        id: current?.id,
+        baseUrl: url.value.trim(),
+        protocol: protocol.value,
+        noAuth: noAuth.checked,
+      };
       if (!fields.noAuth && (!reusable() || replacing)) {
         if (!key.value.trim()) return fail(key, '请为当前地址和协议输入密钥');
         if (!/^[!-~]{1,8192}$/.test(key.value.trim()) || key.value.includes('***')) return fail(key, '密钥无效，请勿输入掩码或空格');
@@ -478,8 +475,8 @@ builtinViews.set('settings', {
     });
     for (const field of [url, protocol, key, noAuth]) {
       listen(field, field === protocol || field === noAuth ? 'change' : 'input', () => {
-        if (field === key) keyEndpoint = endpoint()?.href;
-        else if (field !== url || (keyEndpoint && keyEndpoint !== endpoint()?.href) || reusable()) clearKey();
+        if (field === key) keyEndpoint = rawEndpoint()?.href;
+        else if (field !== url || (keyEndpoint && keyEndpoint !== rawEndpoint()?.href) || reusable()) clearKey();
         result.textContent = '';
         keyHint();
         edited();

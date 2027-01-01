@@ -262,8 +262,14 @@ export function analyzeSource({ area, relFile, text, root }) {
   for (const entry of collectBindings(text, `${area}/${relFile}`)) {
     const spec = entry.spec;
     if (spec === null) continue; // 含替换模板的说明符不可静态判定（动态形态已在网络模块判定中拦）
-    // 仅 Bash 执行器可静态导入 spawn。其他文件、整模块、再导出及动态导入仍禁止。
-    if (area === 'apps/host' && relFull === 'apps/host/src/builtins/services/bash.ts' &&
+    if (relFull === 'apps/host/src/builtins/services/sheet-preview.ts' && entry.staticImport) {
+      if (['@e965/xlsx', 'saxes', 'yauzl'].includes(spec)) continue;
+      if (spec === 'node:worker_threads' && !entry.hasDefault && !entry.hasNamespace && entry.named.length &&
+          entry.named.every(n => ['Worker','parentPort','workerData'].includes(n.original))) continue;
+    }
+    // 仅 Bash 执行器与系统目录选择/打开外壳可静态具名导入 spawn。其他文件、整模块、再导出及动态导入仍禁止。
+    if (area === 'apps/host' &&
+        (relFull === 'apps/host/src/builtins/services/bash.ts' || relFull === 'apps/host/src/builtins/services/os-shell.ts') &&
         spec === 'node:child_process' && entry.staticImport && !entry.hasDefault && !entry.hasNamespace &&
         entry.named.length === 1 && entry.named[0].original === 'spawn') continue;
     if (FORBIDDEN_MODULES.has(spec)) {

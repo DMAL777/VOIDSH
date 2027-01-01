@@ -2,9 +2,12 @@
 
 更新：2027-01-01 · [当前交接](SESSION-HANDOFF.md) · [WebUI 接入指南](WEBUI-INTEGRATION.md)
 
-## 当前代码基线 4350a32｜准备独立会话重写 WebUI
+## 当前进展｜侧栏「工作区与会话」树形管理已完成（基于 4350a32）
 
-已有五个可替换视图、设置子页与命令注册、供应商管理、会话级模型选择、多会话并行、运行追加与恢复。最近的上下文和工具输出变更见 [运行反馈](CONTEXT-WORKSPACE.md)。基线全检主测试 661 通过、2 跳过，独立产物 18 通过。下一步是前端整体设计与分块接入，尚未开始改版。
+已将左侧栏合并为「工作区与会话」单树管理，并保持既有五个可替换视图、设置子页与命令注册、供应商管理、会话级模型选择、多会话并行、运行追加与恢复契约不变：
+- **后端**：`packages/contracts/src/index.ts` 扩展 `SessionMetadata`（`title`、`workspaceId`）与工作区/会话管理响应；新增 `apps/host/src/builtins/services/os-shell.ts`（仅允许 `bash.ts` 与 `os-shell.ts` 静态具名导入 `{ spawn }` from `node:child_process`，已同步 `scripts/boundary-rules.mjs` 与 `tests/check-boundaries.test.ts`）提供跨平台原生目录选择器与资源管理器打开能力；`SQLiteStore` 幂等迁移 `sessions.title` 与 `sessions.group_workspace_id`，支持 `renameSession`、`moveSessionGroup`（移动分组不改 `session_workspaces.cwd` 且不污染 `updatedAt`，置空时同步清理 `session_workspaces.workspace_id`）；`HostHttp` 新增 `POST /api/workspaces/pick-dir`、`POST /api/workspaces`（支持 `reveal` 与 `create` 重复路径返回 `duplicate: true`）与 `POST /api/sessions/:id`（`rename` / `move` / `delete`，运行或待审会话删除返回 `409 VSH_E_SESSION_BUSY`）。
+- **前端**：合并工具栏（搜索展开、排序/筛选浮层、原生选择添加工作区及降级弹窗）、工作区行悬停操作（`+` 新建会话 / `⋯` 重命名、打开目录、移除工作区）、会话行操作（`⋯` 重命名、移动分组不改 `cwd`、运行态禁删保护）、默认每组显示 5 条会话并支持展开其余项、无工作区且无会话时展示空状态引导；上下文菜单挂在 `sessions` 视图自身 `root` 内，避免裁剪/卸载残留。
+- **验证**：`pnpm.cmd typecheck`、`node scripts/check-boundaries.mjs`、`tests/workspace-sessions.test.ts`、`tests/check-boundaries.test.ts`、`tests/web-ui.test.ts`（79/79）均通过；无头 Edge 实拍确认树形布局、折叠展开、筛选、菜单锚点贴行及暗色模态框无控制台错误。其余完整回归与 `pnpm.cmd check:full` 仍待按需执行。
 
 ## 历史快照（下列“当前”“下一步”不再用于派单）
 

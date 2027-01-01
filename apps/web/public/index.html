@@ -16,27 +16,51 @@
   <div class="sidebar" id="sidebar">
     <div class="sidebar-inner">
       <div class="sidebar-head">
-        <span class="brand">VoidSH</span>
-        <button id="newSession" type="button" title="新建会话">＋ 新会话</button>
+        <span class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2.5L21.5 12L12 21.5L2.5 12Z"/><path d="M12 7.5L16.5 12L12 16.5L7.5 12Z"/></svg>
+          </span>
+          <span class="brand-wordmark">
+            <strong>VoidSH</strong>
+            <small>Local</small>
+          </span>
+        </span>
       </div>
     <div class="ui-slot" id="workspaceSlot">
     <!-- view:workspace -->
     <div class="ui-view" id="workspaceView">
-        <section class="workspaces" aria-label="工作区">
-          <label for="workspaceSelect">新会话使用的目录</label>
-          <select id="workspaceSelect" disabled></select>
-          <div id="workspacePath" class="workspace-path"></div>
-          <details id="workspaceManager">
-            <summary>添加或管理工作区</summary>
-            <label for="workspaceRoot">已有文件夹的绝对路径</label>
-            <input id="workspaceRoot" autocomplete="off" placeholder="例如 D:\Projects\App">
-            <label for="workspaceTitle">工作区名称（添加时可选）</label>
-            <input id="workspaceTitle" autocomplete="off" placeholder="默认使用文件夹名">
-            <button id="workspaceAdd" type="button">添加</button>
-            <button id="workspaceRename" type="button" disabled>重命名</button>
-            <button id="workspaceRemove" type="button" disabled>移除</button>
-            <p class="hint">管理上方所选工作区。移除只取消分组，不删除文件和会话，也不改变已有会话目录。</p>
-          </details>
+        <section class="workspaces" aria-label="工作区与会话">
+          <div class="ws-toolbar">
+            <span class="ws-toolbar-title">工作区与会话</span>
+            <div class="ws-toolbar-actions">
+              <button id="sidebarSearchBtn" class="icon-btn ws-tool-btn" type="button" title="搜索工作区与会话" aria-label="搜索工作区与会话" aria-expanded="false" aria-controls="sidebarSearchRow">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4L13.5 13.5"/></svg>
+              </button>
+              <button id="sidebarFilterBtn" class="icon-btn ws-tool-btn" type="button" title="排序与筛选" aria-label="排序与筛选" aria-haspopup="menu" aria-expanded="false" aria-controls="sidebarFilterPopover">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M4.5 8h7M6.5 12h3"/></svg>
+              </button>
+              <button id="workspaceAddBtn" class="icon-btn ws-tool-btn" type="button" title="新建工作区" aria-label="新建工作区">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5a1 1 0 0 1 1-1h3.2l1.3 1.5H13a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z"/><path d="M8 7.5v3.6M6.2 9.3h3.6"/></svg>
+              </button>
+            </div>
+            <div id="sidebarFilterPopover" class="ws-popover" role="menu" aria-label="排序与筛选" hidden>
+              <div class="ws-popover-group">
+                <div class="ws-popover-label">排序</div>
+                <button type="button" class="ws-popover-item" role="menuitemradio" data-sort="recent" aria-checked="true">最近活跃</button>
+                <button type="button" class="ws-popover-item" role="menuitemradio" data-sort="name" aria-checked="false">名称</button>
+              </div>
+              <div class="ws-popover-divider"></div>
+              <div class="ws-popover-group">
+                <div class="ws-popover-label">筛选</div>
+                <button type="button" class="ws-popover-item" role="menuitemradio" data-filter="all" aria-checked="true">全部工作区</button>
+                <button type="button" class="ws-popover-item" role="menuitemradio" data-filter="nonempty" aria-checked="false">仅显示有会话</button>
+              </div>
+            </div>
+          </div>
+          <div id="sidebarSearchRow" class="sidebar-search" hidden>
+            <input id="sessionSearch" type="search" placeholder="搜索工作区或会话…" autocomplete="off">
+            <button id="sessionSearchClear" class="icon-btn ws-search-clear" type="button" title="清空搜索" aria-label="清空搜索" hidden>×</button>
+          </div>
           <div id="workspaceNote" role="status"></div>
         </section>
     </div>
@@ -45,13 +69,22 @@
     <div class="ui-slot" id="sessionsSlot">
     <!-- view:sessions -->
     <div class="ui-view" id="sessionsView">
-        <div class="sidebar-search">
-          <input id="sessionSearch" type="search" placeholder="搜索会话…" autocomplete="off">
-        </div>
-        <div id="sessions" class="session-list" aria-label="会话列表"></div>
+        <div id="sessions" class="session-list" aria-label="工作区与会话树"></div>
     </div>
     <!-- /view:sessions -->
     </div>
+    <dialog id="wsModal" class="ws-modal" closedby="closerequest" aria-labelledby="wsModalTitle">
+      <form id="wsModalForm" method="dialog">
+        <h3 id="wsModalTitle"></h3>
+        <p id="wsModalMessage" hidden></p>
+        <div id="wsModalFields"></div>
+        <div id="wsModalError" role="alert" hidden></div>
+        <div class="ws-modal-actions">
+          <button id="wsModalCancel" type="button">取消</button>
+          <button id="wsModalConfirm" class="primary" type="submit">确定</button>
+        </div>
+      </form>
+    </dialog>
     <div class="ui-slot" id="settingsSlot">
     <!-- view:settings -->
     <div class="ui-view" id="settingsView">
@@ -91,8 +124,8 @@
                   <option value="openai-completions">openai-completions</option>
                   <option value="openai-responses">openai-responses</option>
                 </select></label>
-                <label>端点地址 · Base URL<input id="providerUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8080/v1"></label>
-                <div class="settings-row" id="noAuthRow" hidden><input id="providerNoAuth" type="checkbox"><label for="providerNoAuth">本机服务无需鉴权</label></div>
+                <label>端点地址 · Base URL<input id="providerUrl" type="url" autocomplete="off" spellcheck="false" placeholder="HTTP 或 HTTPS，例如 http://127.0.0.1:8080/v1"></label>
+                <div class="settings-row" id="noAuthRow"><input id="providerNoAuth" type="checkbox"><label for="providerNoAuth">此服务无需鉴权</label></div>
                 <div id="keySection">
                   <div class="settings-row"><label for="providerKey">密钥 · API Key</label><span id="keyState"></span><button id="providerKeyChange">更换</button><button id="providerKeyCancel">取消更换</button></div>
                   <div class="settings-row" id="keyEntry"><input id="providerKey" type="password" autocomplete="off" spellcheck="false" aria-describedby="keyHint" placeholder="请输入新密钥"><button id="providerKeyToggle">显示</button></div>
@@ -122,6 +155,7 @@
     </div>
     <!-- /view:settings -->
     </div>
+    <div class="sidebar-footer" aria-hidden="true"><span>Localhost</span><span>VoidSH</span></div>
     </div>
   </div>
 
@@ -163,17 +197,32 @@
         </div>
         <div id="slashMenu" class="slash-panel" aria-label="斜杠命令" hidden></div>
         <div id="slashOutput" class="slash-panel" hidden><button id="slashClose" type="button" aria-label="关闭命令结果">×</button><div id="slashText" role="status"></div></div>
-        <textarea id="input" aria-controls="slashMenu" rows="2" aria-label="任务输入框" placeholder="输入 / 查看命令，Enter 发送，Shift + Enter 换行" autocomplete="off"></textarea>
+        <div id="attachments" class="attachment-strip" aria-label="待发送附件" hidden></div>
+        <input id="attachInput" type="file" multiple hidden>
+        <textarea id="input" aria-controls="slashMenu" rows="2" aria-label="任务输入框" placeholder="输入 / 查看命令，Enter 发送，Shift + Enter 换行（支持粘贴或拖拽图片、表格和文件）" autocomplete="off"></textarea>
         <div class="conn-row">
+          <button id="attachBtn" class="icon-btn attach-btn" type="button" title="添加图片、表格或其他文件（支持粘贴/拖拽）" aria-label="添加图片或文件">
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 7.6 7.5 13.3a3.5 3.5 0 0 1-5-5l6-6a2.3 2.3 0 0 1 3.3 3.3l-6 6a1.1 1.1 0 0 1-1.6-1.6l5.4-5.4"/></svg>
+          </button>
           <div id="connPicker" class="conn-picker">
             <button type="button" id="connSelect" aria-haspopup="dialog" aria-expanded="false" aria-controls="connPopup" hidden></button>
             <button type="button" id="useDefault" hidden>使用默认</button>
             <button type="button" id="configureModels" hidden>＋ 配置模型</button>
             <div id="connPopup" role="dialog" aria-label="选择聊天模型" hidden>
-              <input id="connSearch" role="combobox" aria-label="搜索模型或供应商" aria-controls="connList" aria-expanded="true" aria-autocomplete="list" placeholder="搜索模型或供应商" autocomplete="off" spellcheck="false">
-              <div id="connList" role="listbox" aria-label="聊天模型"></div>
-              <div id="connEmpty" role="status" hidden>没有匹配的模型</div>
-              <button type="button" id="manageModels" hidden>管理模型</button>
+              <div class="conn-popup-search">
+                <input id="connSearch" role="combobox" aria-label="搜索模型或供应商" aria-controls="connList" aria-expanded="true" aria-autocomplete="list" placeholder="搜索模型或供应商…" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="conn-popup-body">
+                <div id="connProviders" role="tablist" aria-label="供应商筛选"></div>
+                <div class="conn-popup-models">
+                  <div id="connList" role="listbox" aria-label="聊天模型"></div>
+                  <div id="connEmpty" role="status" hidden>没有匹配的模型</div>
+                </div>
+              </div>
+              <div class="conn-popup-footer">
+                <span class="conn-popup-hint" id="connHint">仅作用于当前会话</span>
+                <button type="button" id="manageModels" hidden>管理模型</button>
+              </div>
             </div>
           </div>
           <span class="hint">Shift + Enter 换行</span>

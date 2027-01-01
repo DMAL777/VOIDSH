@@ -8,7 +8,7 @@ let token = "";
 
 const store = createStore();
 const { state, notify, status } = store;
-const { sessionCwds, pendingSessions, sessionDates, titles } = state;
+const { sessionCwds, pendingSessions, sessionDates, sessionUpdated, sessionTitles, sessionGroups, titles } = state;
 function focusComposer() { state.focus++; notify('chat'); }
 const connLine = document.getElementById("conn");
 const egressBox = document.getElementById("egress");
@@ -182,6 +182,11 @@ function describeError(error) {
     VSH_E_HOST_UNAUTHENTICATED: "本地会话已失效，刷新页面重新取得令牌",
     VSH_E_HOST_ORIGIN_REJECTED: "请求来源被宿主拒绝",
     VSH_E_WORKSPACE_INVALID: "工作区目录无效或不可用，请核对目录并刷新",
+    VSH_E_PICK_DIR_BUSY: "目录选择对话框已打开，请先完成选择",
+    VSH_E_REVEAL_FAILED: "无法打开系统文件管理器",
+    VSH_E_SESSION_BUSY: "会话有进行中的任务，请先停止后再删除",
+    VSH_E_SESSION_INVALID: "会话操作参数无效",
+    VSH_E_SESSION_NOT_FOUND: "该会话已不存在",
     VSH_E_RUN_NOT_FOUND: "这个任务已经不在宿主里了",
   };
   const label = labels[error?.code];
@@ -208,6 +213,7 @@ function approvalCommands({ api, store, describeError, reveal }) {
       if (!current(row)) return;
       row.preview = '内容预览：不可用（获取失败）';
     }
+    store.setToolPreview(request, row.preview);
     notify('approval');
   }
   async function decide(id, decision) {
@@ -495,11 +501,52 @@ function requestStop(id) {
     });
 }
 
+let attachmentEditVersion = 0;
+let uploading = false;
+async function addAttachments(files) {
+  if (uploading || !state.session || !token) return status('请等待连接或当前上传完成');
+  const session = state.session;
+  uploading = true;
+  const errors = [];
+  try {
+    for (const file of Array.from(files)) {
+      if (session !== state.session) break;
+      status('正在上传：' + file.name);
+      try {
+        const query = new URLSearchParams({session, name: file.name || 'attachment'});
+        const item = await api('/api/attachments?' + query, {method:'POST', headers:{'content-type':'application/octet-stream'}, body:file});
+        if (session !== state.session) break;
+        state.attachments.push({...item, localFile:file, kind:item.mimeType.startsWith('image/')?'image':'file'});
+        attachmentEditVersion++;
+        notify('chat');
+      } catch (error) { errors.push(file.name + '：' + error.message); }
+    }
+  } finally {
+    uploading = false;
+    if (session === state.session) status(errors.join('；') || '附件已就绪');
+  }
+}
+function removeAttachment(index) {
+  if (!Number.isInteger(index) || index < 0 || index >= state.attachments.length) return;
+  state.attachments = state.attachments.filter((_, i) => i !== index);
+  attachmentEditVersion++;
+  notify("chat");
+}
+function clearAttachments() {
+  if (!state.attachments.length) return;
+  state.attachments = [];
+  attachmentEditVersion++;
+  notify("chat");
+}
+
 // P075：提交失败时恢复原始草稿——仅当提交后用户没动过输入框（版本未变）且当前为空；
 // 中途清空、输入空白或新文字都不覆盖。不自动重发、不落盘。
 function restoreSubmitDraft() {
   if (submitDraft !== null && inputEditVersion === submitDraft.version && state.draft === "") {
     state.draft = submitDraft.text;
+  }
+  if (submitDraft !== null && attachmentEditVersion === submitDraft.attachmentVersion && !state.attachments.length && submitDraft.attachments?.length) {
+    state.attachments = submitDraft.attachments.map(a => ({ ...a }));
   }
   submitDraft = null;
 }
@@ -596,9 +643,12 @@ async function runCommand(text) {
 }
 
 async function submit(mode = 'steer') {
+  if (uploading) return status('附件上传中，请稍后发送');
+  if (state.busy && state.attachments.length) return status('运行中追加只支持文字，请等当前任务结束再发送附件');
   if (!token || !state.session) { status("尚未连接宿主，请确认服务已启动后刷新。草稿未发送。"); return; }
   if (mode === 'followUp' && !state.busy) return status('任务已结束，请按 Enter 发送新任务');
-  if (state.busy) {
+  const isParallelNew = mode === 'steer' && /^\/new(?:\s|$)/.test(state.draft);
+  if (state.busy && !isParallelNew) {
     if (runId && state.queueReady) return changeQueue('add', { mode });
     status(runId ? "上一次任务还在运行" : "正在提交，请稍候");
     return;
@@ -610,27 +660,39 @@ async function submit(mode = 'steer') {
   if (executingCommand) return status('正在执行命令，请稍候');
   if (state.draft.startsWith('/') && !state.draft.startsWith('//')) return runCommand(state.draft);
   const prompt = state.draft.startsWith('//') ? state.draft.slice(1) : state.draft;
-  if (!prompt.trim()) return;
+  const pendingAttachments = state.attachments.map(a => ({ ...a }));
+  if (!prompt.trim() && !pendingAttachments.length) return;
   if (!state.connection) {
     if (state.connections.length) return status('当前模型已不可用，请重新选择。草稿已保留');
     status('请在设置中启用聊天模型，草稿已保留');
     manageModels();
     return;
   }
-  // P075：保存本次提交的原始未 trim 草稿（仅内存），version 记录提交时刻的输入编辑计数。
-  submitDraft = { text: state.draft, version: inputEditVersion };
+  // P075：保存本次提交的原始未 trim 草稿与待发附件（仅内存），version 记录提交时刻的编辑计数。
+  submitDraft = {
+    text: state.draft,
+    version: inputEditVersion,
+    attachments: pendingAttachments,
+    attachmentVersion: attachmentEditVersion,
+  };
   // P077：有效提交一开始就作废旧的启动恢复——即使本次提交随后失败，迟到的旧 GET 也不得覆盖。
   conversationVersion += 1;
   state.busy = true;
   terminalSeen = false;
   // 提交一开始就清掉旧的活动身份：恢复失败残留的编号不得在提交在途时被停止命中。
   runId = null;
-  const submitted = store.begin(prompt);
+  const payloadAttachments = pendingAttachments.map(({id}) => ({kind:'upload',id}));
+  const submitted = store.begin(prompt, pendingAttachments);
   let body = null;
   try {
     body = await api("/api/runs", {
       method: "POST",
-      body: JSON.stringify({ prompt, session: state.session, ...(state.connection ? { connection: state.connection } : {}) }),
+      body: JSON.stringify({
+        prompt,
+        session: state.session,
+        ...(state.connection ? { connection: state.connection } : {}),
+        ...(payloadAttachments.length ? { attachments: payloadAttachments } : {}),
+      }),
     });
   } catch (error) {
     // 网络异常：不假称已发送、不自动重发，把发送键交还给用户。
@@ -638,6 +700,7 @@ async function submit(mode = 'steer') {
     restoreSubmitDraft();
     state.busy = false;
     stopIntent = false;
+    notify("chat");
     status(`发送失败：${describeError(error)}。重发前请先核实上一条是否已运行，避免重复写入`);
     return;
   }
@@ -645,6 +708,7 @@ async function submit(mode = 'steer') {
     restoreSubmitDraft();
     state.busy = false;
     stopIntent = false;
+    notify("chat");
     status("发送失败：宿主没有返回任务编号。重发前请先核实上一条是否已运行，避免重复写入");
     return;
   }
@@ -654,7 +718,7 @@ async function submit(mode = 'steer') {
   resetQueue(runId);
   state.runningSessions.add(state.session);
   void refreshSessions();
-  rememberTitle(state.session, prompt);
+  rememberTitle(state.session, prompt || pendingAttachments[0]?.name || "");
   renderSessionList();
   lastSeq = 0;
   writeStore(runId);
@@ -688,9 +752,221 @@ function showCwd() {
   cwdEl.textContent = `${missing ? "目录不可用" : "当前目录"} · ${cwd || "未指定"}`;
   cwdEl.classList.toggle("missing", missing);
 }
+let highlightTimer = null;
+function highlightWorkspace(id) {
+  if (highlightTimer !== null && typeof window !== "undefined") window.clearTimeout?.(highlightTimer);
+  state.highlightWorkspace = id || "";
+  notify('workspace', 'sessions');
+  if (id && typeof window !== "undefined" && typeof window.setTimeout === "function") {
+    highlightTimer = window.setTimeout(() => {
+      if (state.highlightWorkspace === id) {
+        state.highlightWorkspace = "";
+        notify('workspace', 'sessions');
+      }
+      highlightTimer = null;
+    }, 2600);
+  }
+}
+function setSearchOpen(open) {
+  state.searchOpen = !!open;
+  if (!state.searchOpen && state.search) {
+    state.search = "";
+    renderSessionList();
+  }
+  notify('workspace');
+}
+function setSidebarSearch(value) {
+  state.search = typeof value === "string" ? value : "";
+  notify('workspace', 'sessions');
+}
+function setSort(sortBy) {
+  if (sortBy !== 'recent' && sortBy !== 'name') return;
+  state.sortBy = sortBy;
+  try { window.localStorage?.setItem('vsh.sidebar.sort', sortBy); } catch {}
+  notify('workspace', 'sessions');
+}
+function setFilter(filterBy) {
+  if (filterBy !== 'all' && filterBy !== 'nonempty') return;
+  state.filterBy = filterBy;
+  try { window.localStorage?.setItem('vsh.sidebar.filter', filterBy); } catch {}
+  notify('workspace', 'sessions');
+}
+function syncSessionMetadata(list) {
+  if (!Array.isArray(list)) return;
+  const seen = new Set();
+  for (const row of list) {
+    if (!row?.id) continue;
+    seen.add(row.id);
+    if (row.cwd) sessionCwds.set(row.id, row.cwd);
+    if (row.createdAt) sessionDates.set(row.id, row.createdAt);
+    if (row.updatedAt) sessionUpdated.set(row.id, row.updatedAt);
+    else if (row.createdAt && !sessionUpdated.has(row.id)) sessionUpdated.set(row.id, row.createdAt);
+    if (typeof row.title === "string" && row.title.trim()) sessionTitles.set(row.id, row.title.trim());
+    else sessionTitles.delete(row.id);
+    if (Object.prototype.hasOwnProperty.call(row, "workspaceId")) sessionGroups.set(row.id, row.workspaceId ?? null);
+  }
+  for (const id of [...sessionGroups.keys()]) if (!seen.has(id)) sessionGroups.delete(id);
+  for (const id of [...sessionTitles.keys()]) if (!seen.has(id)) sessionTitles.delete(id);
+  for (const id of [...sessionUpdated.keys()]) if (!seen.has(id)) sessionUpdated.delete(id);
+}
+
+// 统一深色模态框（重命名、确认移除/删除、目录选择器不可用时的手动路径降级）。
+const wsModal = document.getElementById("wsModal");
+const wsModalForm = document.getElementById("wsModalForm");
+const wsModalTitle = document.getElementById("wsModalTitle");
+const wsModalMessage = document.getElementById("wsModalMessage");
+const wsModalFields = document.getElementById("wsModalFields");
+const wsModalError = document.getElementById("wsModalError");
+const wsModalCancel = document.getElementById("wsModalCancel");
+const wsModalConfirm = document.getElementById("wsModalConfirm");
+let activeModal = null;
+function closeModal() {
+  if (!wsModal) return;
+  activeModal = null;
+  if (wsModalError) { wsModalError.hidden = true; wsModalError.textContent = ""; }
+  try { if (wsModal.open) wsModal.close(); } catch { wsModal.removeAttribute?.("open"); }
+}
+function showModalError(text) {
+  if (!wsModalError) return;
+  wsModalError.textContent = text || "";
+  wsModalError.hidden = !text;
+}
+function openModal({ title, message = "", fields = [], confirmText = "确定", danger = false, onSubmit }) {
+  if (!wsModal || !wsModalForm || !wsModalFields || typeof wsModal.showModal !== "function") return;
+  wsModalTitle.textContent = title;
+  if (message) {
+    wsModalMessage.textContent = message;
+    wsModalMessage.hidden = false;
+  } else {
+    wsModalMessage.textContent = "";
+    wsModalMessage.hidden = true;
+  }
+  wsModalFields.replaceChildren();
+  const inputs = new Map();
+  for (const f of fields) {
+    const label = document.createElement("label");
+    label.className = "ws-modal-field";
+    label.textContent = f.label;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.name = f.name;
+    input.value = f.value ?? "";
+    if (f.placeholder) input.placeholder = f.placeholder;
+    if (f.required) input.required = true;
+    label.appendChild(input);
+    wsModalFields.appendChild(label);
+    inputs.set(f.name, input);
+  }
+  wsModalConfirm.textContent = confirmText;
+  wsModalConfirm.classList.toggle("danger", !!danger);
+  wsModalConfirm.classList.toggle("primary", !danger);
+  showModalError("");
+  activeModal = { inputs, onSubmit, busy: false };
+  wsModal.showModal();
+  const first = inputs.values().next().value;
+  if (first) { first.focus(); first.select?.(); }
+  else wsModalConfirm.focus();
+}
+wsModalCancel?.addEventListener("click", closeModal);
+wsModal?.addEventListener("cancel", () => { activeModal = null; });
+wsModalForm?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!activeModal || activeModal.busy) return;
+  const ctx = activeModal;
+  const values = {};
+  for (const [k, el] of ctx.inputs) values[k] = el.value;
+  ctx.busy = true;
+  wsModalConfirm.disabled = true;
+  showModalError("");
+  try {
+    const ok = await ctx.onSubmit(values, showModalError);
+    if (ok !== false && activeModal === ctx) closeModal();
+  } catch (error) {
+    showModalError(describeError(error));
+  } finally {
+    ctx.busy = false;
+    wsModalConfirm.disabled = false;
+  }
+});
+
+function promptAddWorkspace(reason = "") {
+  openModal({
+    title: "添加工作区",
+    message: reason || "填写本机已有文件夹的绝对路径，名称留空则默认使用文件夹名。",
+    fields: [
+      { name: "path", label: "文件夹绝对路径", placeholder: "例如 D:\\Projects\\App", required: true },
+      { name: "title", label: "显示名称（可选）", placeholder: "默认使用文件夹名" },
+    ],
+    confirmText: "添加",
+    async onSubmit(values, setErr) {
+      const res = await manageWorkspace("create", { path: values.path, title: values.title });
+      if (!res?.ok) { setErr(res?.error || "添加失败"); return false; }
+      return true;
+    },
+  });
+}
+function promptRenameWorkspace(w) {
+  if (!w) return;
+  openModal({
+    title: "重命名工作区",
+    fields: [{ name: "title", label: "工作区名称", value: w.title, required: true }],
+    confirmText: "保存",
+    async onSubmit(values, setErr) {
+      const next = (values.title ?? "").trim();
+      if (!next) { setErr("请输入工作区名称"); return false; }
+      const res = await manageWorkspace("rename", { id: w.id, title: next });
+      if (!res?.ok) { setErr(res?.error || "重命名失败"); return false; }
+      return true;
+    },
+  });
+}
+function promptRemoveWorkspace(w) {
+  if (!w) return;
+  openModal({
+    title: `移除工作区「${w.title}」？`,
+    message: `路径：${w.path}\n仅移除工作区记录，不删除磁盘文件和会话；原会话将归入「未分组」。`,
+    confirmText: "移除",
+    danger: true,
+    async onSubmit(_values, setErr) {
+      const res = await manageWorkspace("delete", { id: w.id });
+      if (!res?.ok) { setErr(res?.error || "移除失败"); return false; }
+      return true;
+    },
+  });
+}
+function promptRenameSession(id, currentName) {
+  if (!id) return;
+  openModal({
+    title: "重命名会话",
+    fields: [{ name: "title", label: "会话名称", value: currentName || "", required: true }],
+    confirmText: "保存",
+    async onSubmit(values, setErr) {
+      const next = (values.title ?? "").trim();
+      if (!next) { setErr("请输入会话名称"); return false; }
+      const res = await manageSession("rename", id, { title: next });
+      if (!res?.ok) { setErr(res?.error || "重命名失败"); return false; }
+      return true;
+    },
+  });
+}
+function promptDeleteSession(id, currentName) {
+  if (!id) return;
+  openModal({
+    title: `删除会话「${currentName || id}」？`,
+    message: "将永久删除该会话的对话记录与历史，无法恢复。",
+    confirmText: "删除",
+    danger: true,
+    async onSubmit(_values, setErr) {
+      const res = await manageSession("delete", id);
+      if (!res?.ok) { setErr(res?.error || "删除失败"); return false; }
+      return true;
+    },
+  });
+}
+
 function showSelection() {
-  const button = document.getElementById('newSession');
-  if (button) button.disabled = state.managing || !token || selectedWorkspace()?.status === 'missing-dir';
   notify('workspace');
 }
 function syncWorkspaces(items, choice = state.selected) {
@@ -705,19 +981,62 @@ function selectWorkspace(id) {
     state.selected = id;
   }
   showSelection();
-  note(selectedWorkspace()?.status === "missing-dir" ? "目录不可用，恢复后请刷新" : "仅用于新会话，当前目录不变");
+  note(selectedWorkspace()?.status === "missing-dir" ? "目录不可用，恢复后请刷新" : "");
+}
+async function pickAndCreateWorkspace() {
+  if (!token || state.managing || switching) return;
+  state.managing = true;
+  note("正在打开目录选择器…");
+  showSelection();
+  let result;
+  try {
+    result = await api("/api/workspaces/pick-dir", {
+      method: "POST",
+      body: JSON.stringify({ defaultPath: selectedWorkspace()?.path || state.defaultCwd || undefined }),
+    });
+  } catch (error) {
+    state.managing = false;
+    showSelection();
+    if (error?.code === "VSH_E_PICK_DIR_BUSY") return note(describeError(error), true);
+    note("目录选择器暂不可用，请手动输入路径", true);
+    promptAddWorkspace("系统目录选择器暂不可用，请填写本机已有文件夹的绝对路径。");
+    return;
+  }
+  state.managing = false;
+  showSelection();
+  if (!result || result.status === "cancelled") {
+    note("");
+    return;
+  }
+  if (result.status === "unavailable") {
+    note(result.reason || "系统目录选择器暂不可用", true);
+    promptAddWorkspace(result.reason || "系统目录选择器暂不可用，请填写本机已有文件夹的绝对路径。");
+    return;
+  }
+  if (result.status === "selected" && result.path) {
+    await manageWorkspace("create", { path: result.path, title: "" });
+  }
 }
 async function manageWorkspace(action, fields = {}) {
-  if (!['create', 'rename', 'delete'].includes(action)) return;
-  if (!token || state.managing || switching) return;
-  const w = selectedWorkspace();
+  if (!['create', 'rename', 'delete', 'reveal'].includes(action)) return { ok: false };
+  if (!token || state.managing || switching) return { ok: false };
+  const targetId = fields.id ?? state.selected;
+  const w = targetId ? state.workspaces.find(item => item.id === targetId) : selectedWorkspace();
   state.title = fields.title ?? state.title;
   state.path = fields.path ?? state.path;
-  const title = state.title.trim(), path = state.path.trim();
-  if (action === "create" && !path) return note("请输入已有目录的绝对路径", true);
-  if (action !== "create" && !w) return;
-  if (action === "rename" && !title) return note("请输入新名称", true);
-  if (action === "delete" && !window.confirm(`移除工作区「${w.title}」？\n${w.path}\n仅取消分组，不删除目录和会话。`)) return;
+  const title = (fields.title ?? state.title).trim();
+  const path = (fields.path ?? state.path).trim();
+  if (action === "create" && !path) {
+    const msg = "请输入已有目录的绝对路径";
+    note(msg, true);
+    return { ok: false, error: msg };
+  }
+  if (action !== "create" && !w) return { ok: false };
+  if (action === "rename" && !title) {
+    const msg = "请输入新名称";
+    note(msg, true);
+    return { ok: false, error: msg };
+  }
   const payload = action === "create" ? { action, path, title: title || undefined }
     : { action, id: w.id, title: action === "rename" ? title : undefined };
   state.managing = true;
@@ -726,15 +1045,80 @@ async function manageWorkspace(action, fields = {}) {
     const result = await api("/api/workspaces", { method: "POST", body: JSON.stringify(payload) });
     if (!Array.isArray(result?.workspaces)) throw new Error("未收到工作区列表");
     listRevision++;
-    syncWorkspaces(result.workspaces, action === "delete" ? "" : result.workspaceId ?? w?.id);
-    renderSessionList();
+    const nextChoice = action === "delete" ? (state.selected === w.id ? "" : state.selected) : (result.workspaceId ?? w?.id);
+    syncWorkspaces(result.workspaces, nextChoice);
+    if (action === "delete") await refreshSessions();
+    else renderSessionList();
     state.title = "";
     if (action === "create") state.path = "";
-    note(action === "create" ? "已选中，点击「新会话」开始" : action === "delete" ? "已移除，原会话和目录保留" : "已重命名");
-  } catch (error) { note(describeError(error), true); }
-  finally { state.managing = false; showSelection(); }
+    if (action === "create" && result.duplicate && result.workspaceId) {
+      highlightWorkspace(result.workspaceId);
+      note("该目录已在工作区中");
+      return { ok: true, duplicate: true, workspaceId: result.workspaceId };
+    }
+    if (action === "create" && result.workspaceId) highlightWorkspace(result.workspaceId);
+    note(action === "create" ? "已添加工作区"
+      : action === "delete" ? "已移除，原会话归入「未分组」"
+      : action === "reveal" ? "已在文件管理器中打开"
+      : "已重命名工作区");
+    return { ok: true, workspaceId: result.workspaceId };
+  } catch (error) {
+    const msg = describeError(error);
+    note(msg, true);
+    return { ok: false, error: msg };
+  } finally {
+    state.managing = false;
+    showSelection();
+  }
 }
-document.getElementById("newSession")?.addEventListener("click", createSession);
+async function manageSession(action, id, payload = {}) {
+  if (!['rename', 'move', 'delete'].includes(action) || !id) return { ok: false };
+  if (!token || state.managing || switching) return { ok: false };
+  if (action === "rename" && !(payload.title ?? "").trim()) return { ok: false, error: "请输入会话名称" };
+  state.managing = true;
+  try {
+    const result = await api(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "POST",
+      body: JSON.stringify({ action, ...payload }),
+    });
+    listRevision++;
+    if (Array.isArray(result?.activity)) {
+      state.runningSessions = new Set(result.activity.map(item => item.session));
+      for (const sid of pendingSessions) if (sid !== state.session) pendingSessions.delete(sid);
+      for (const item of result.activity) if (item.pending && item.session !== state.session) pendingSessions.add(item.session);
+    }
+    if (Array.isArray(result?.sessions)) state.sessionIds = result.sessions;
+    syncSessionMetadata(result?.metadata);
+    syncWorkspaces(result?.workspaces);
+    if (action === "delete" && state.session === id) {
+      conversationVersion += 1;
+      source?.close(); source = null;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      retryTimer = null;
+      runId = null;
+      state.busy = stopIntent = terminalSeen = canceling = false;
+      state.messages = [];
+      state.hint = true;
+      state.draft = "";
+      state.session = "";
+      resetSessionPanels();
+      resetQueue(null);
+      try { window.sessionStorage.removeItem(STORE_KEY); window.sessionStorage.removeItem(SESSION_KEY); } catch {}
+      store.history([]);
+      showCwd();
+      status("会话已删除");
+    }
+    renderSessionList();
+    note(action === "rename" ? "已重命名会话" : action === "move" ? (payload.workspaceId ? "已移动到目标工作区" : "已移至「未分组」") : "已删除会话");
+    return { ok: true };
+  } catch (error) {
+    const msg = describeError(error);
+    note(msg, true);
+    return { ok: false, error: msg };
+  } finally {
+    state.managing = false;
+  }
+}
 // 仅在目标读取成功后交接视图。运行归宿主管理，切走不取消，也不为后台会话占用 SSE。
 const drafts = new Map();
 let restoringRun = false;
@@ -757,6 +1141,7 @@ function enterSession(id, fresh = false) {
   streamRetries = lastSeq = 0;
   state.busy = stopIntent = terminalSeen = canceling = storeFailure = false;
   runId = null;
+  if (state.session !== id) clearAttachments();
   state.session = id;
   resetSessionPanels();
   resetQueue(null);
@@ -766,21 +1151,29 @@ function enterSession(id, fresh = false) {
     window.sessionStorage.setItem(SESSION_KEY, id);
   } catch { storeFailure = true; paintConnection(); }
 }
-async function createSession() {
+async function createSession(targetWorkspaceId) {
   if (navigationBlocked()) return;
   if (switching) { status("正在切换会话，请稍候"); return; }
+  const explicitId = typeof targetWorkspaceId === "string" && targetWorkspaceId ? targetWorkspaceId : undefined;
+  const w = explicitId ? state.workspaces.find(item => item.id === explicitId) : selectedWorkspace();
+  if (state.managing || (explicitId && !w) || w?.status === "missing-dir") {
+    return note("暂时无法新建，请检查工作区目录", true);
+  }
   conversationVersion += 1; // P077：新建即作废旧的启动恢复
   switching = true;
   try {
-    const w = selectedWorkspace();
-    if (state.managing || w?.status === "missing-dir") return note("暂时无法新建，请检查工作区", true);
     const result = await api("/api/sessions", { method: "POST", body: JSON.stringify({ workspaceId: w?.id }) });
     if (!result?.session?.id) throw new Error("未取得会话编号");
     enterSession(result.session.id, true);
     listRevision++;
     sessionDates.set(state.session, result.session.createdAt);
+    sessionUpdated.set(state.session, result.session.updatedAt || result.session.createdAt);
     sessionCwds.set(state.session, result.session.cwd || w?.path || state.defaultCwd);
-    if (w && !w.sessionIds.includes(state.session)) w.sessionIds.unshift(state.session);
+    sessionGroups.set(state.session, w?.id ?? null);
+    if (w) {
+      state.selected = w.id;
+      if (!w.sessionIds.includes(state.session)) w.sessionIds.unshift(state.session);
+    }
     showCwd();
   } catch (error) {
     status(`新建失败：${describeError(error)}`);
@@ -798,6 +1191,17 @@ async function createSession() {
 
 function messageText(m) {
   return (m.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
+}
+function messageAttachments(m) {
+  const out = [];
+  for (const b of m.content ?? []) {
+    if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
+      out.push({ kind: "image", name: b.name || "image", mimeType: b.mimeType, data: b.data, bytes: b.bytes });
+    } else if (b.type === "attachment" && typeof b.name === "string") {
+      out.push({ kind: b.uploadId && b.mimeType.startsWith('image/')?'image':'file', id:b.uploadId, name: b.name, mimeType: b.mimeType || "text/plain", text: b.text, bytes: b.bytes });
+    }
+  }
+  return out;
 }
 // switching：切换会话在途——禁止提交与并发切换，响应竞态不得换错身份（QA 退修）。
 let switching = false;
@@ -864,7 +1268,7 @@ async function openSession(id) {
         if (event.type === "message_end") unfinished.delete(event.messageId);
       }
       for (const item of active.events ?? []) {
-        if (unfinished.has(item.event.messageId) || item.event.type === 'queue_consumed') render(item, true);
+        if (unfinished.has(item.event.messageId) || ['queue_consumed','tool_requested','tool_finished','file_change','authorization_required','authorization_decided'].includes(item.event.type)) render(item, true);
       }
       lastSeq = active.lastSeq;
       writeStore(active.runId);
@@ -912,15 +1316,16 @@ async function refreshSessions() {
       for (const item of data.activity) if (item.pending && item.session !== state.session) pendingSessions.add(item.session);
     }
     state.sessionIds = data.sessions ?? [];
-    for (const row of data.metadata ?? []) if (row.cwd) sessionCwds.set(row.id, row.cwd);
+    syncSessionMetadata(data.metadata);
     syncWorkspaces(data.workspaces);
-    for (const row of data.metadata ?? []) sessionDates.set(row.id, row.createdAt);
   } catch { /* 替身/离线环境静默 */ }
   renderSessionList();
 }
 function loadHistory(messages) {
   store.history(messages.map(({ role, runId, stopReason, runStatus, content, addition, id, previousReply }) => ({
-    role, runId, stopReason, runStatus, addition, id, previousReply, text: messageText({ content }),
+    role, runId, stopReason, runStatus, addition, id, previousReply,
+    text: messageText({ content }),
+    attachments: messageAttachments({ content }),
   })));
 }
 // 标题仅在当前页面内存中生成，不把对话正文写入浏览器存储。
@@ -929,7 +1334,10 @@ function rememberTitle(id, text) {
 }
 function rememberHistory(id, messages) {
   const first = messages.find(m => m.role === "user");
-  if (first) rememberTitle(id, messageText(first));
+  if (first) {
+    const label = messageText(first) || messageAttachments(first)[0]?.name || "";
+    rememberTitle(id, label);
+  }
   renderSessionList();
 }
 function renderSessionList() { notify('sessions'); }
@@ -1104,11 +1512,21 @@ if (typeof window !== "undefined" && window.addEventListener) {
 const ui = createUiPlugins(store, {
   workspace: {
     select: selectWorkspace, manage: manageWorkspace, createSession,
+    pickAndCreate: pickAndCreateWorkspace,
+    promptAdd: promptAddWorkspace,
+    setSearchOpen, search: setSidebarSearch, setSort, setFilter,
     edit({ title, path }) { state.title = title; state.path = path; notify('workspace'); },
   },
-  sessions: { open: openSession, createSession, search(value) { state.search = value; renderSessionList(); } },
+  sessions: {
+    open: openSession, createSession, search: setSidebarSearch,
+    pickAndCreate: pickAndCreateWorkspace,
+    manageWorkspace, manageSession,
+    promptRenameWorkspace, promptRemoveWorkspace,
+    promptRenameSession, promptDeleteSession,
+  },
   chat: {
     submit, changeQueue, extractDraft, stop: stopRun, commands: commands.list,
+    addAttachments, removeAttachment, clearAttachments, notifyStatus: status,
     choices(name) {
       if (name === 'model') return state.connections.map(c => ({ value: c.id, description: modelLabel(c) + (c.displayName && c.displayName !== c.modelId ? ` (${c.modelId})` : '') }));
       if (name === 'resume') return Array.from(store.snapshots.sessions().names, ([value, description]) => ({ value, description }));

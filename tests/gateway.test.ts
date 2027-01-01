@@ -44,12 +44,12 @@ function gatewayWith(records: string[]): ModelGateway {
   });
 }
 
-test("非回环明文连接不接受", () => {
+test("允许任意主机的 HTTP 与 HTTPS，拒绝其他协议", () => {
   assert.throws(
-    () => parseConnection({ ...specFor(9), baseUrl: "http://model.example.com/v1" }),
+    () => parseConnection({ ...specFor(9), baseUrl: "ftp://model.example.com/v1" }),
     (error: unknown) => error instanceof GatewayError && error.code === "VSH_E_GATEWAY_TARGET_NOT_ALLOWED",
   );
-  // 回环明文允许（M0 夹具），HTTPS 允许。
+  assert.equal(parseConnection({ ...specFor(9), baseUrl: "http://model.example.com/v1" }).allowed.port, 80);
   assert.equal(parseConnection(specFor(18787)).allowed.port, 18787);
   assert.equal(parseConnection({ ...specFor(443), baseUrl: "https://model.example.com/v1" }).allowed.https, true);
 });
@@ -186,7 +186,7 @@ test("取消传播给进行中的请求，并记为 cancelled", async () => {
   await service.stop();
 });
 
-// ---- A-01：前缀必须按完整段限定；回环判定不得接受以 127 开头的域名 ----
+// ---- A-01：前缀必须按完整段限定；不同主机不得混同 ----
 
 test("路径前缀按完整段匹配，相邻前缀一律拒", () => {
   const connection = parseConnection(specFor(18787, "/v1"));
@@ -219,7 +219,7 @@ test("URL 用户信息、查询、片段两侧一律拒", () => {
   assert.equal(checkTarget(connection, new URL("http://127.0.0.1:18787/v1/x#y")).ok, false);
 });
 
-test("回环判定只认 localhost / 真实 127/8 IPv4 / [::1]", () => {
+test("主机按 URL 规范化，127 开头的域名与回环地址不混同", () => {
   // 这三条是合法回环，必须接受（[::1] 之前被 URL 解析成带方括号而误判成非回环）。
   assert.equal(parseConnection({ ...specFor(18787), baseUrl: "http://127.0.0.2:18787/v1" }).allowed.host, "127.0.0.2");
   assert.equal(parseConnection({ ...specFor(18787), baseUrl: "http://localhost:18787/v1" }).allowed.host, "localhost");
@@ -228,10 +228,10 @@ test("回环判定只认 localhost / 真实 127/8 IPv4 / [::1]", () => {
   // 这两条都落到 127.0.0.1（真实回环），不会与别的 host 混同。
   assert.equal(parseConnection({ ...specFor(18787), baseUrl: "http://127.1/v1" }).allowed.host, "127.0.0.1");
   assert.equal(parseConnection({ ...specFor(18787), baseUrl: "http://0x7f000001/v1" }).allowed.host, "127.0.0.1");
-  // 这些以 127 开头的域名不是回环：非回环明文必须拒。只解析，不发请求，也不做 DNS 解析。
-  const reject = (error: unknown) => error instanceof GatewayError && error.code === "VSH_E_GATEWAY_TARGET_NOT_ALLOWED";
   for (const baseUrl of ["http://127.example.invalid/v1", "http://127.0.0.1.evil/v1", "http://127.0.0.1x/v1"]) {
-    assert.throws(() => parseConnection({ ...specFor(18787), baseUrl }), reject, `${baseUrl} 不得被当成回环`);
+    const connection = parseConnection({ ...specFor(18787), baseUrl });
+    assert.equal(checkTarget(connection, new URL(baseUrl)).ok, true);
+    assert.equal(checkTarget(connection, new URL("http://127.0.0.1/v1")).ok, false);
   }
   // 非法 IPv4 记法（127.0.0.999、127a.0.0.1）由 URL 解析层先拒：抛的是裸 TypeError，不带 VSH 错误码。
   // 这条只把现状钉住，缺码问题另单处置（见 docs/PROGRESS.md §4.8）。

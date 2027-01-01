@@ -38,8 +38,8 @@ const undo = window.VoidSH.register({
 
 | 槽位 | `read()` 快照 | `actions` |
 | --- | --- | --- |
-| `workspace` | 工作区、选中项、默认目录和管理状态 | `select(id)`、`manage('create' 或 'rename' 或 'delete', {path,title})`、`createSession()` |
-| `sessions` | 当前会话、编号列表、名称 Map、待审 Set 和工作区 | `open(id)`、`createSession()` |
+| `workspace` | 工作区、选中项、默认目录、搜索/排序/筛选、高亮与管理状态 | `select(id)`、`edit({title,path})`、`manage('create' 或 'rename' 或 'delete' 或 'reveal', {id,path,title})`、`pickAndCreate()`、`promptAdd(prefill)`、`setSearchOpen(bool)`、`search(value)`、`setSort(mode)`、`setFilter(mode)`、`createSession(workspaceId?)` |
+| `sessions` | 当前会话、编号列表、名称/时间/分组 Map、运行与待审 Set、搜索/排序/筛选与工作区 | `open(id)`、`search(value)`、`createSession(workspaceId?)`、`pickAndCreate()`、`manageWorkspace(...)`、`manageSession('rename' 或 'move' 或 'delete', id, fields)` 与对应弹窗入口 |
 | `chat` | 会话、草稿、消息文本块、连接、忙碌和状态 | `edit(text)`、`submit()`、`stop()`、`follow(bool)` |
 | `approval` | 审批卡片数组，含预览、结果和禁用状态 | `decide(id, 'approved' 或 'denied')`，最终状态以宿主事件为准 |
 
@@ -142,8 +142,8 @@ npm --prefix examples/pi-permission-system start
 
 ## 阶段 1E｜工作区注册与新会话绑定
 
-1. **注册表。** 宿主通过 ctx.vsh.workspaceRegistry 提供 create/get/list/delete/resolveByPath。已有本机目录按真实路径去重，UUID 标识，标题允许重复。实体支持改名、查询目录状态、按会话创建目录校验归属及手动排序。SQLite 独立保存注册信息、会话顺序与不可变 cwd；不向模型开放注册表，不依赖 DSH 运行时。
-2. **使用。** 添加项目后在该组新建会话。移除只删注册关系，不删项目、历史或会话的目录记录。默认和未绑定的历史会话继续用 scratch。目录丢失或变向时保留记录、拒绝运行；恢复原目录后重试。已有会话切换目录留给后续插件，不提供核心切换入口或改写 cwd 的接口。
+1. **注册表。** 宿主通过 ctx.vsh.workspaceRegistry 提供 create/get/list/delete/resolveByPath。已有本机目录按真实路径去重，UUID 标识，标题允许重复；`POST /api/workspaces` 创建重复路径时返回 `duplicate: true` 与原 `workspaceId`，`reveal` 仅在目录状态正常时经 [os-shell](apps/host/src/builtins/services/os-shell.ts) 在文件管理器中打开；`POST /api/workspaces/pick-dir` 经同一服务调用系统目录选择器（并发互斥返回 409，无图形环境或取消返回结构化状态）。`os-shell.ts` 与 `bash.ts` 是架构门禁仅允许静态具名导入 `{ spawn }` from `node:child_process` 的两个宿主服务。SQLite 独立保存注册信息、会话顺序与不可变 cwd；`sessions` 表另幂等维护可选 `title` 与 `group_workspace_id`（`POST /api/sessions/:id` 支持 `rename` / `move` / `delete`；移动仅改侧栏分组归属，不改 `session_workspaces.cwd`、不刷新 `updatedAt`，移到未分组时同步清理 `session_workspaces.workspace_id`；运行中或待审批会话删除返回 `409 VSH_E_SESSION_BUSY`）。不向模型开放注册表，不依赖 DSH 运行时。
+2. **使用。** 侧栏以「工作区与会话」树形列表展示：无工作区且无会话时展示空状态引导，每组默认展示最近 5 条会话并支持展开其余项；添加项目优先唤起原生目录选择器，不可用时降级到手动路径模态框。工作区行悬停提供 `+`（就地新建会话）与 `⋯`（重命名、在文件管理器中打开、移除工作区）；会话行悬停提供 `⋯`（重命名、移动分组不改 `cwd`、删除会话）。移除只删注册关系，不删项目、历史或会话的目录记录，原会话归入「未分组」。默认和未绑定的历史会话继续用 scratch。目录丢失或变向时保留记录、标注「目录不可用」、禁用该组新建并拒绝运行；恢复原目录后重试。已有会话切换目录留给后续插件，不提供核心切换入口或改写 cwd 的接口。
 3. **权限。** 每轮按会话固定文件工具根、审批目标和读写快照，不改全局工作目录。工作区内默认可读，写入与区外访问按次审批；凭据、存储及备份目录继续受保护。VSH_WORKSPACE_ROOT 仍是宿主数据根，不随项目改变。
 
 ## 阶段 2 候选（尚未实现）

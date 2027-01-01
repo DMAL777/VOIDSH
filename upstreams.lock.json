@@ -1,7 +1,7 @@
 {
   "//": "MAINTENANCE.md §1 资产表要求的依赖锁：来源仓库、提交、包版本、完整性、许可证、用途、审查日期与责任人。第一版只覆盖 M0 实际安装的上游（含经 pnpm 传递装上的 pi-schema / pi-telemetry），不含 DSH 对照检出（§2：仅供对照的仓库不进入生产依赖）。integrity 取自 pnpm-lock.yaml 的 resolution 字段，逐条与本机安装一致。",
   "schemaVersion": 1,
-  "pnpmLockSha256": "f7dbf032bcde4b3c766b1d4d42bdda4b697e490185a9377f6e4e48935fc5094e",
+  "pnpmLockSha256": "25ba52f67646efbdd9cebe121857d44a138b5466c948fd2adcedc3c9adbd0626",
   "direct": {
     ".:devDependencies:@types/node": "24.3.0",
     ".:devDependencies:typescript": "5.9.3",
@@ -9,12 +9,19 @@
     "apps/model-gateway:dependencies:@earendil-works/pi-ai": "1.12.0",
     "apps/model-gateway:dependencies:@earendil-works/pi-agent-core": "1.12.0",
     "packages/engine-pi:dependencies:@earendil-works/pi-ai": "1.12.0",
-    "packages/engine-pi:dependencies:@earendil-works/pi-agent-core": "1.12.0"
+    "packages/engine-pi:dependencies:@earendil-works/pi-agent-core": "1.12.0",
+    "apps/host:dependencies:@e965/xlsx": "0.20.3",
+    "apps/host:dependencies:yauzl": "3.4.0",
+    "apps/host:dependencies:saxes": "6.0.0",
+    "apps/host:devDependencies:@types/yauzl": "3.4.0"
   },
   "reviewedAt": "2026-12-29",
   "reviewedBy": "lead（本机 AI 会话）+ 待本人复核",
   "nodeRuntime": {
-    "measuredOn": { "node": "24.19.0", "pnpm": "12.23.0" },
+    "measuredOn": {
+      "node": "24.19.0",
+      "pnpm": "12.23.0"
+    },
     "requiredByUpstream": "engines.node >=22.19.0（pi-agent-core / pi-ai / pi-schema / pi-telemetry 均声明）",
     "//": "开发期用 node --experimental-strip-types 直接跑 .ts（见 PROGRESS.md §3 D5），无编译产物；正式打包链尚未建立，因此「最终产物包含」一列在本仓库为未测。"
   },
@@ -34,10 +41,20 @@
       "//sourceCommit": "该 npm 版本在 GitHub 上无可解析的对应标签（2026-12-29 查 /git/matching-refs/tags 的 cordis、@deepseek-ai、v4.3.0、sdk 四组前缀均为空），故以 integrity 作内容锁；需要提交锁时改从 DSH 发行版映射取 commit",
       "purpose": "宿主进程内的服务注册与生命周期（apps/host/src/main.ts、runtime.ts 使用）；本原型不修改其源码",
       "ourPatches": [],
-      "allowedEntrypoints": ["@deepseek-ai/cordis"],
+      "allowedEntrypoints": [
+        "@deepseek-ai/cordis"
+      ],
       "dependsOn": [
-        { "package": "@deepseek-ai/cosmokit", "version": "1.11.0", "integrity": "sha512-rknJba2sYuNTcLDb3GPAXctgCLjxvvzFRyRzIZBWBCfIcOstcS6qBtoCUdK6/aCueosGb5OLQylggwvvyIwjSg==" },
-        { "package": "@standard-schema/spec", "version": "1.1.0", "integrity": "sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==" }
+        {
+          "package": "@deepseek-ai/cosmokit",
+          "version": "1.11.0",
+          "integrity": "sha512-rknJba2sYuNTcLDb3GPAXctgCLjxvvzFRyRzIZBWBCfIcOstcS6qBtoCUdK6/aCueosGb5OLQylggwvvyIwjSg=="
+        },
+        {
+          "package": "@standard-schema/spec",
+          "version": "1.1.0",
+          "integrity": "sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w=="
+        }
       ],
       "reachableClosureFiles": 1,
       "egress": "可达闭包内无 URL 字面量、无 fetch 调用点（scripts/dep-graph.mjs 实测）"
@@ -53,7 +70,9 @@
       "//sourceCommit": "与 cordis 同源同批：该 npm 版本无可解析的 GitHub 标签，以 integrity 作内容锁；integrity 与 pnpm-lock.yaml:205-206 一致",
       "purpose": "cordis 的运行期依赖（工具注册与轻量 DI）。此前只在 cordis 条目的 dependsOn 里出现，没有顶层条目，导致裁剪产物的清单校验把它标成 inLock:false——A2-01-R2 按安装包实物补登记：node_modules/.pnpm/@deepseek-ai+cosmokit@1.11.0/.../package.json 的 license 字段为 MIT，目录内 LICENSE 是 MIT 全文，main=lib/index.js，exports[\".\"]={types, default}",
       "ourPatches": [],
-      "allowedEntrypoints": ["由 cordis 内部引用，本项目源码不直接引用"],
+      "allowedEntrypoints": [
+        "由 cordis 内部引用，本项目源码不直接引用"
+      ],
       "dependsOn": [],
       "reachableClosureFiles": null,
       "egress": "dist/lib 内无 fetch/http/dns 命中（本机安装目录核实）；产物内已随 cordis 闭包 vendored"
@@ -68,10 +87,20 @@
       "//sourceCommit": "标签 v1.12.0 直指该 commit（2026-12-29 GitHub API 查询）；npm 发布与该 tag 的逐文件对应未比对，实际内容以 integrity 为准",
       "purpose": "Agent 循环、工具调用协议、取消与消息状态机（packages/engine-pi、apps/model-gateway 使用）；不修改源码，只经 streamFn / tools / transformParams 等扩展点注入本地控制",
       "ourPatches": [],
-      "allowedEntrypoints": ["@earendil-works/pi-agent-core"],
+      "allowedEntrypoints": [
+        "@earendil-works/pi-agent-core"
+      ],
       "dependsOn": [
-        { "package": "@earendil-works/pi-ai", "version": "1.12.0", "integrity": "见本文件 pi-ai 条目" },
-        { "package": "@earendil-works/pi-schema", "version": "1.12.0", "integrity": "sha512-S2EtyTUr3yatxbGNEOebOCQz7hY9UaRK7xps6Zmn00J2RYrkjejaqGWOxQRTMYOBWvn4HU0DGuT2JlPrS9IN6g==" }
+        {
+          "package": "@earendil-works/pi-ai",
+          "version": "1.12.0",
+          "integrity": "见本文件 pi-ai 条目"
+        },
+        {
+          "package": "@earendil-works/pi-schema",
+          "version": "1.12.0",
+          "integrity": "sha512-S2EtyTUr3yatxbGNEOebOCQz7hY9UaRK7xps6Zmn00J2RYrkjejaqGWOxQRTMYOBWvn4HU0DGuT2JlPrS9IN6g=="
+        }
       ],
       "reachableClosureFiles": 6,
       "egress": "根入口把 streamProxy 一并再导出，其实现 pi-agent-core/dist/proxy.js:72 会 `fetch(`${options.proxyUrl}/api/stream`)`；端点由调用方传入，本原型 0 处引用该符号（引擎只用网关注入的 streamFn）。此条已在 scripts/dep-graph.mjs 的 FETCH_DISPOSITIONS 里逐条处置，运行时是否真的零请求由出口监听断言兜底（PROGRESS.md §5 未测项）"
@@ -85,21 +114,67 @@
       "sourceCommit": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
       "purpose": "模型请求的 OpenAI 兼容适配与事件流类型；只允许根入口与 api/openai-completions 两个子入口（PROGRESS.md §2 准入条件）",
       "ourPatches": [],
-      "allowedEntrypoints": ["@earendil-works/pi-ai", "@earendil-works/pi-ai/api/openai-completions"],
-      "dependsOn": [
-        { "package": "@earendil-works/pi-schema", "version": "1.12.0" },
-        { "package": "@earendil-works/pi-telemetry", "version": "1.12.0" },
-        { "package": "openai", "version": "7.59.0" },
-        { "package": "partial-json", "version": "0.1.7" },
-        { "package": "@anthropic-ai/sdk", "version": "0.129.0", "//": "声明依赖，两个入口的可达闭包内未出现" },
-        { "package": "@aws-sdk/client-bedrock-runtime", "version": "3.1127.0", "//": "同上" },
-        { "package": "@aws-sdk/credential-provider-node", "version": "3.972.82", "//": "同上" },
-        { "package": "@google/genai", "version": "3.6.1", "//": "同上" },
-        { "package": "@smithy/node-http-handler", "version": "4.12.1", "//": "同上" },
-        { "package": "http-proxy-agent", "version": "9.1.0", "//": "同上" },
-        { "package": "https-proxy-agent", "version": "9.1.0", "//": "同上" }
+      "allowedEntrypoints": [
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-ai/api/openai-completions"
       ],
-      "reachableClosureFiles": { "根入口": 31, "api/openai-completions": 34 },
+      "dependsOn": [
+        {
+          "package": "@earendil-works/pi-schema",
+          "version": "1.12.0"
+        },
+        {
+          "package": "@earendil-works/pi-telemetry",
+          "version": "1.12.0"
+        },
+        {
+          "package": "openai",
+          "version": "7.59.0"
+        },
+        {
+          "package": "partial-json",
+          "version": "0.1.7"
+        },
+        {
+          "package": "@anthropic-ai/sdk",
+          "version": "0.129.0",
+          "//": "声明依赖，两个入口的可达闭包内未出现"
+        },
+        {
+          "package": "@aws-sdk/client-bedrock-runtime",
+          "version": "3.1127.0",
+          "//": "同上"
+        },
+        {
+          "package": "@aws-sdk/credential-provider-node",
+          "version": "3.972.82",
+          "//": "同上"
+        },
+        {
+          "package": "@google/genai",
+          "version": "3.6.1",
+          "//": "同上"
+        },
+        {
+          "package": "@smithy/node-http-handler",
+          "version": "4.12.1",
+          "//": "同上"
+        },
+        {
+          "package": "http-proxy-agent",
+          "version": "9.1.0",
+          "//": "同上"
+        },
+        {
+          "package": "https-proxy-agent",
+          "version": "9.1.0",
+          "//": "同上"
+        }
+      ],
+      "reachableClosureFiles": {
+        "根入口": 31,
+        "api/openai-completions": 34
+      },
       "egress": "出网只由 openai-completions.js:125 → createClient(:472-502) 的 `new OpenAI({ baseURL: model.baseUrl, fetch })` 发生：baseURL 来自网关白名单 connection，fetch 是网关传入的受控实现（拒 redirect、连接与空闲超时、出口审计、失败码归类）。重试有两层，都已关：SDK 层在 :134 的 requestOptions 硬编码 maxRetries:0，pi-ai 层 retryProviderRequest(:136-140) 取 options.maxRetries，网关传 0（apps/model-gateway/src/index.ts:288）——实测不可达端口只产生 1 条 egress 记录。可达闭包内的 URL 字面量只有 utils/identity.js 的 https://pi.dev 归因常量（引擎构造传 identity.attribution=null 关闭）与 faux.js 的 http://localhost:0 测试占位。radius / oauth / anthropic / google / aws / proxy-agent 经 dep-graph 断言不在可达集合内"
     },
     {
@@ -111,7 +186,10 @@
       "sourceCommit": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
       "purpose": "pi-ai 的消息与工具 schema，被动依赖（两个子入口：根与 /formats）",
       "ourPatches": [],
-      "allowedEntrypoints": ["@earendil-works/pi-schema", "@earendil-works/pi-schema/formats"],
+      "allowedEntrypoints": [
+        "@earendil-works/pi-schema",
+        "@earendil-works/pi-schema/formats"
+      ],
       "dependsOn": [],
       "reachableClosureFiles": null,
       "egress": "未单独测（作为 pi-ai 闭包内的说明符出现）；记为未测项"
@@ -125,7 +203,9 @@
       "sourceCommit": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
       "purpose": "pi-ai 的遥测契约层（dist/telemetry.js 经 models.js:6 的 observeModelRequest 进入可达闭包）。README 自述不含 exporter、不依赖任何遥测后端；dist 内 grep 无 fetch/http/dns 命中；默认实现是 noop.js:8 的 NOOP_TELEMETRY_METRICS。判定为被动契约而非上报 SDK，不触发规划 P1 的「专用遥测代码不准入」",
       "ourPatches": [],
-      "allowedEntrypoints": ["@earendil-works/pi-telemetry（由 pi-ai 内部引用，本项目源码不直接引用）"],
+      "allowedEntrypoints": [
+        "@earendil-works/pi-telemetry（由 pi-ai 内部引用，本项目源码不直接引用）"
+      ],
       "dependsOn": [],
       "reachableClosureFiles": null,
       "egress": "静态无出网能力；「运行时确实零上报」尚未用出口监听证明，属未测项（MAINTENANCE.md §3 隐私四步的第③④步未做）"
@@ -141,7 +221,9 @@
       "//sourceCommit": "该 npm 版本对应的 GitHub commit 未核对（pi 的锁只按 pi 仓库标签查过）；此条目以 integrity 作内容锁，升级时再补提交映射",
       "purpose": "pi-ai OpenAI 兼容路径的实际 HTTP 客户端。它不是我们直接调用的模块，但确实在 api/openai-completions 入口的可达闭包内（dep-graph 实测，已在 DENY_SPECS 里作为「已处置」而非「缺席」记录）",
       "ourPatches": [],
-      "allowedEntrypoints": ["由 pi-ai 内部引用，本项目源码不直接引用"],
+      "allowedEntrypoints": [
+        "由 pi-ai 内部引用，本项目源码不直接引用"
+      ],
       "dependsOn": [],
       "reachableClosureFiles": null,
       "egress": "构造点 openai-completions.js:498-502：baseURL 取 model.baseUrl（白名单端点），fetch 取 pi-ai 传入的受控实现；重试有两层，SDK 层 :134 硬编码 maxRetries:0，pi-ai 层 retryProviderRequest(:136-140) 取 options.maxRetries（网关传 0）。SDK 自身默认会读 OPENAI_API_KEY / OPENAI_BASE_URL 等环境变量的行为未验证，属未测项"
@@ -156,18 +238,78 @@
       "//sourceCommit": "安装包 package.json 只给仓库 URL，无 commit 映射；以 integrity 作内容锁",
       "purpose": "流式 JSON 的增量解析。此前漏登记：A2-01 的物理裁剪构建在 api/openai-completions 闭包内实际解析到它（node_modules/.pnpm/partial-json@0.1.7），构建器报「不在 upstreams.lock.json 里的上游包」后才补上；integrity 取自 pnpm-lock.yaml:435-436 的 resolution 字段",
       "ourPatches": [],
-      "allowedEntrypoints": ["由 pi-ai 内部引用，本项目源码不直接引用"],
+      "allowedEntrypoints": [
+        "由 pi-ai 内部引用，本项目源码不直接引用"
+      ],
       "dependsOn": [],
       "reachableClosureFiles": null,
       "egress": "纯字符串解析库，dist 内无 fetch/http/dns 命中（本机安装目录 grep 核实）；产物内已随闭包 vendored"
+    },
+    {
+      "package": "@e965/xlsx",
+      "version": "0.20.3",
+      "repository": "https://github.com/e965/sheetjs-npm-publisher",
+      "license": "Apache-2.0",
+      "integrity": "sha512-703RN/3OdsRD5mtse2HBX7Um7xwaP9tlswEG6svOtjqokXoX7rJdQj7DyabD2I+xk22RgaIIU+R6BHgkpZGB/w==",
+      "purpose": "本地表格解析",
+      "reviewedAt": "2027-01-01"
+    },
+    {
+      "package": "yauzl",
+      "version": "3.4.0",
+      "repository": "git+https://github.com/thejoshwolfe/yauzl.git",
+      "license": "MIT",
+      "integrity": "sha512-jIH9yLR9wqr0wOS0TpBvo/g/2UgZH5qePVbjgRliiF0BYvOZyaBknKsF+x9Iht0O6sqgnB93rCICdOZFecJuDw==",
+      "purpose": "本地表格解析",
+      "reviewedAt": "2027-01-01"
+    },
+    {
+      "package": "saxes",
+      "version": "6.0.0",
+      "repository": "https://github.com/lddubeau/saxes.git",
+      "license": "ISC",
+      "integrity": "sha512-xAg7SOnEhrm5zI3puOOKyy1OMcMlIJZYNJY7xLBwSze0UjhPLnWfj2GF2EpT0jmzaJKIWKHLsaSSajf35bcYnA==",
+      "purpose": "本地表格解析",
+      "reviewedAt": "2027-01-01"
+    },
+    {
+      "package": "pend",
+      "version": "1.2.0",
+      "repository": "https://github.com/andrewrk/node-pend",
+      "integrity": "sha512-F3asv42UuXchdzt+xXqfW1OGlVBe+mxa2mqI0pg5yAHZPvFmY3Y6drSf/GQ1A86WgWEN9Kzh/WrgKa6iGcHXLg==",
+      "license": "MIT",
+      "purpose": "表格解析传递依赖",
+      "reviewedAt": "2027-01-01"
+    },
+    {
+      "package": "xmlchars",
+      "version": "2.2.0",
+      "repository": "https://github.com/lddubeau/xmlchars",
+      "integrity": "sha512-JZnDKK8B0RCDw84FNdDAIpZK+JuJw+s7Lz8nksI7SIuU3UXJJslUthsi+uWBUYOwPFwW7W7PRLRfUKpxjtjFCw==",
+      "license": "MIT",
+      "purpose": "表格解析传递依赖",
+      "reviewedAt": "2027-01-01"
     }
   ],
   "devOnly": [
-    { "package": "typescript", "version": "5.9.3", "//": "只做类型检查，不产出 dist" },
-    { "package": "@types/node", "version": "24.3.0" }
+    {
+      "package": "typescript",
+      "version": "5.9.3",
+      "//": "只做类型检查，不产出 dist"
+    },
+    {
+      "package": "@types/node",
+      "version": "24.3.0"
+    }
   ],
   "notInDependencies": [
-    { "name": "DeepSeek Harness / DSH", "role": "隔离对照基线，检出在 .upstream-audit/（只读、不入库），按 MAINTENANCE.md §2 不进入生产依赖或发行归档" },
-    { "name": "Tailscale", "role": "M0 未接入，私网链路靠连接白名单与出口审计" }
+    {
+      "name": "DeepSeek Harness / DSH",
+      "role": "隔离对照基线，检出在 .upstream-audit/（只读、不入库），按 MAINTENANCE.md §2 不进入生产依赖或发行归档"
+    },
+    {
+      "name": "Tailscale",
+      "role": "M0 未接入，私网链路靠连接白名单与出口审计"
+    }
   ]
 }

@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { ModelConnectionSpec, ModelMetadata } from '@voidsh/contracts';
-import { GatewayError, isLoopback, parseConnection, type ModelGateway } from '@voidsh/model-gateway';
+import { GatewayError, parseConnection, type ModelGateway } from '@voidsh/model-gateway';
 import type { Gateway, Storage } from '../../registry.ts';
 
 type Protocol = NonNullable<ModelConnectionSpec['protocol']>;
@@ -80,7 +80,11 @@ function firstEnabled(rows:Provider[]) {
   return provider?.metadata[provider.enabled[0]!]!.uid??'';
 }
 function migrate(data:Provider[] | {rows:Provider[];defaultId:string}) {
-  if(!Array.isArray(data)) return data;
+  if(!Array.isArray(data)) {
+    // 旧版私网授权标记已无作用，不再随下次保存写回。
+    const rows=data.rows.map(({allowPlaintextPrivate: _legacy,...row}:Provider & {allowPlaintextPrivate?:boolean})=>row);
+    return {rows,defaultId:data.defaultId};
+  }
   // v1 没有 uid，沿用原算法恢复已存会话的连接引用，下一次保存才写入新格式。
   const rows=data.map(p=>({...p,noAuth:false,metadata:Object.fromEntries(p.models.map(model=>[
     model,{uid:`custom-${p.generation}-${createHash('sha256').update(model).digest('hex').slice(0,20)}`}
@@ -171,14 +175,13 @@ export class ProviderSettings {
     if(protocol!=='openai-completions' && protocol!=='openai-responses') throw new SettingsError('不支持此协议');
     let address:string;
     try {
-      if(typeof baseUrl!=='string' || !/^https?:\/\//i.test(baseUrl.trim()) || baseUrl.length>2048 || /[?#\\\s]/.test(baseUrl.trim())) throw Error();
+      if(typeof baseUrl!=='string' || baseUrl.length>2048) throw Error();
+      parseConnection(spec({protocol,baseUrl,apiKey:'',noAuth},'check','',''));
       address=new URL(baseUrl.trim()).href.replace(/\/+$/,'');
-      parseConnection(spec({protocol,baseUrl:address,apiKey:'',noAuth:false},'check','',''));
-    } catch {throw new SettingsError('请填写 HTTPS 或本机 HTTP 基础地址，不含账号、查询参数或片段');}
+    } catch {throw new SettingsError('请填写有效的 HTTP 或 HTTPS 基础地址，不含账号、查询参数或片段');}
     if(apiKey!==undefined && typeof apiKey!=='string') throw new SettingsError('API Key 格式无效');
     if(apiKey?.includes('***')) throw new SettingsError('请勿提交掩码，请输入新的 API Key 或留空');
     if(noAuth) {
-      if(!isLoopback(new URL(address).hostname)) throw new SettingsError('仅本机回环地址允许免鉴权');
       if(apiKey?.trim()) throw new SettingsError('免鉴权时请勿填写 API Key');
       return {protocol,baseUrl:address,noAuth,apiKey:''};
     }

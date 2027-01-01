@@ -15,8 +15,8 @@
 ### 接手顺序
 
 1. **跑起来**：[隔离启动与本机模拟](WEBUI-INTEGRATION.md#1-在隔离环境看到改动)。源码宿主和 `pnpm.cmd host` 的裁剪产物不同，修改后核对实际访问端口。先跑 `node --test tests/web-ui.test.ts`。
-2. **明确边界**：原生同源页面，外壳负责连接、会话与恢复；五个槽位是 workspace、sessions、chat、approval、settings。先对照 [快照](../apps/web/public/store.js#L31-L50) 和 [动作](../apps/web/public/app.js#L1104-L1137)。改内置视图直接改对应 HTML、CSS 和 mount；可撤销原型走 `window.VoidSH.register`，分类和命令分别用 `registerSettingsPage`、`registerCommand`。示例与静态资源双清单见接入指南。
-3. **保留行为**：工作区绑定、按会话选模型、后台并行、标签页恢复、草稿隔离、引导/跟进、审批预览、停止与重连、斜杠命令、设置脏态和密钥不回读。不要拿全局 busy 禁掉切会话，也不能删除当前模型后静默换供应商。见 [模型设置](MODEL-SETTINGS.md)、[Pi 适配](PI-COMPAT.md)。
+2. **明确边界**：原生同源页面，外壳负责连接、会话与恢复；五个槽位是 workspace、sessions、chat、approval、settings。先对照 [快照](../apps/web/public/store.js#L42-L59) 和 [动作](../apps/web/public/app.js#L1437-L1477)。改内置视图直接改对应 HTML、CSS 和 mount；可撤销原型走 `window.VoidSH.register`，分类和命令分别用 `registerSettingsPage`、`registerCommand`。示例与静态资源双清单见接入指南。
+3. **保留行为**：工作区绑定、按会话选模型、后台并行、标签页恢复、草稿隔离、引导/跟进、审批预览、停止与重连、斜杠命令、设置脏态和密钥不回读。不要拿全局 busy 禁掉切会话，也不能删除当前模型后静默换供应商。左侧栏为「工作区与会话」统一树形视图（含系统目录选择/降级手动添加、每组超过 5 条会话折叠、会话重命名/移动分组不改 `cwd`/运行态禁删保护、搜索与筛选排序）。见 [模型设置](MODEL-SETTINGS.md)、[Pi 适配](PI-COMPAT.md)。
 4. **最新变化**：`4e60431` 增加后台并行及恢复隔离；`4350a32` 增加大输出卸载、临时计量、检查点和可选整理工具。计量附注不是 UI 数据接口；工具列表按实际能力渲染，不硬编码四项。见 [上下文说明](CONTEXT-WORKSPACE.md)。
 5. **交付**：先做行为回归，再做真实桌面/窄屏交互和裁剪产物验证。代码基线 `pnpm.cmd check:full` 为主测试 661 通过、2 跳过，独立产物 18 通过。仅为改版前基线，不代表新版已验收。
 

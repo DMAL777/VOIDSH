@@ -1,11 +1,40 @@
-import type { RunId, SessionId, VshErrorCode, StopReason, VshEvent } from '@voidsh/contracts';
+import type { AttachmentBlock, ImageBlock, RunAttachment, RunId, SessionId, StopReason, TextBlock, VshErrorCode, VshEvent } from '@voidsh/contracts';
 import type { RunRegistry } from '@voidsh/core';
 import type { RunOutcome } from '@voidsh/engine-pi';
 import type { Storage } from './registry.ts';
 
+function userBlocks(originalPrompt: string, attachments?: readonly RunAttachment[]): (TextBlock | ImageBlock | AttachmentBlock)[] {
+  const blocks: (TextBlock | ImageBlock | AttachmentBlock)[] = [];
+  if (originalPrompt.length > 0 || !attachments?.length) {
+    blocks.push({ type: "text", text: originalPrompt });
+  }
+  for (const att of attachments ?? []) {
+    if (att.kind === 'upload') {
+      blocks.push({type:'attachment', uploadId:att.id, name:att.name, bytes:att.bytes, mimeType:att.mimeType});
+    } else if (att.kind === "image") {
+      blocks.push({
+        type: "image",
+        mimeType: att.mimeType,
+        data: att.data,
+        name: att.name,
+        bytes: Buffer.from(att.data, "base64").byteLength,
+      });
+    } else {
+      blocks.push({
+        type: "attachment",
+        name: att.name,
+        mimeType: att.mimeType,
+        bytes: Buffer.byteLength(att.text, "utf8"),
+        text: att.text,
+      });
+    }
+  }
+  return blocks;
+}
+
 /** 限定入账顺序：开跑前写用户消息；回复和账本落盘后才能发布成功终态。 */
 export function runJournal(sessions:Storage,runs:RunRegistry,warn:(message:string)=>void) {
-  async function begin(runId:RunId,session:SessionId,originalPrompt:string,publish:(e:VshEvent)=>void) {
+  async function begin(runId:RunId,session:SessionId,originalPrompt:string,publish:(e:VshEvent)=>void,attachments?:readonly RunAttachment[]) {
     // journal 落盘失败（recordRunStart / 用户消息 append）就地收口：不留 queued 占位、不发模型请求。
     let started = false;
     try {
@@ -17,7 +46,7 @@ export function runJournal(sessions:Storage,runs:RunRegistry,warn:(message:strin
         id: `${runId}-user`,
         role: "user",
         runId,
-        content: [{ type: "text", text: originalPrompt }],
+        content: userBlocks(originalPrompt, attachments),
         createdAt: new Date().toISOString(),
       });
     } catch (error) {
