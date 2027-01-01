@@ -28,7 +28,7 @@ pnpm check:full
 | `registerShortcut` | 修饰键加字母或数字，网页空草稿且空闲时生效。也可用 `/key-ctrl-alt-k` 这样的命令触发。浏览器保留键可能无法捕获。 |
 | `registerFlag`、`getFlag` | 布尔值或字符串，由宿主 piFlags 配置或扩展默认值提供。 |
 | `sendMessage`、`registerMessageRenderer` | 文字通知和进程内自定义条目。组件按 100 列纯文本渲染，依赖 TUI 主题时回退到原文。不自动插入模型上下文。 |
-| `sendUserMessage` | 仅网页命令生成待确认草稿，无自动提交或运行中插队。 |
+| `sendUserMessage` | 运行中支持字符串和纯文本块数组，`deliverAs` 可选 `steer`（默认）或 `followUp`。空闲网页命令仍生成待确认草稿。 |
 | `appendEntry`、`setSessionName`、`getSessionName`、`setLabel` | 同宿主同会话跨运行共享，重启清空。最多 256 条自定义记录，每条 JSON 最多 65536 字符。名称只供扩展使用。 |
 | `exec` | 仅在已启动且启用 Bash 的运行里执行。按参数逐个引用，固定会话目录，支持超时及取消。走 tool_call 和宿主 Bash 审批，不接受递归调用。 |
 | `setModel`、`registerProvider`、`unregisterProvider` | 仅注册、移除已有网关模型别名，选择唯一匹配的连接。网页命令可切换连接，运行只能在引擎启动前选择。不接收凭据、新端点、自定义请求头或传输实现。 |
@@ -68,8 +68,23 @@ pnpm check:full
 
 ## 上下文、会话与网页
 
-- `ui`、`mode`、`hasUI`、`cwd`、`signal`、`abort`、`isIdle` 对应当前实例。工具检查询问时使用 rpc 模式，其余使用 print。`isProjectTrusted` 恒为假，`hasPendingMessages` 恒为假，`getContextUsage` 返回 undefined。`model` 和 `modelRegistry` 只读，提供 getAll、getAvailable 和 find，不提供密钥。
+- `ui`、`mode`、`hasUI`、`cwd`、`signal`、`abort`、`isIdle` 对应当前实例。工具检查询问时使用 rpc 模式，其余使用 print。`isProjectTrusted` 恒为假，`hasPendingMessages` 反映当前运行待发送和投递中的消息，`getContextUsage` 返回 undefined。`model` 和 `modelRegistry` 只读，提供 getAll、getAvailable 和 find，不提供密钥。
 - `getSystemPrompt` 返回扩展准备阶段的提示词，`getSystemPromptOptions` 仅含工作目录。`waitForIdle` 仅适用于空闲命令，`reload` 重载宿主资源。`newSession` 仅建空白会话，`switchSession` 使用宿主会话 ID。未提供 `shutdown`、`fork`、`navigateTree`。
 - `sessionManager` 包含 `getCwd`、`getSessionId`、`getSessionName`、`getHeader`、`getEntries`、`getEntry`、`getLabel`、`getLeafId`、`getLeafEntry`、`getBranch`、`getTree`。提供打开时的历史快照和进程内条目，树只有一条线性分支。`getSessionDir`、`getSessionFile` 返回 undefined，宿主无 Pi JSONL 会话文件。
 - `notify`、`setStatus`、`setWorkingMessage`、`setWidget` 输出文本。`setEditorText`、`getEditorText`、`pasteToEditor` 操作命令草稿，响应不会覆盖期间的新输入。`confirm` 和 `select` 仅工具检查阶段可用，选择只允许 Allow Once。`input` 和 `editor` 视作取消。
 - 未提供终端专用的 `onTerminalInput`、`setWorkingVisible`、`setWorkingIndicator`、`setHiddenThinkingLabel`、`setFooter`、`setHeader`、`setTitle`、`custom`、`addAutocompleteProvider`、`setEditorComponent`、`getEditorComponent`、`theme`、`getAllThemes`、`getTheme`、`setTheme`、`getToolsExpanded`、`setToolsExpanded`。
+
+
+## 运行中追加消息
+
+运行时按 Enter 引导当前任务，按 Alt + Enter 排队跟进，Shift + Enter 换行。引导在本轮整批工具结束后优先送达，跟进等模型自然结束当前任务后送达。两者各自先进先出，每次交付一条，不会打断 Bash、代替审批或回滚已执行的操作。运行期间以 `/` 开头的输入也按原文追加。
+
+带鉴权的 `GET /api/runs/{runId}/queue` 读取队列。向同一地址 POST 时提供当前 `session` 和以下字段。
+
+| action | 字段 | 效果 |
+| --- | --- | --- |
+| `add` | `mode`, `text` | 添加 `steer` 或 `followUp` |
+| `edit` | `id`, `revision`, `text` | 修改待发送正文 |
+| `remove` | `id`, `revision` | 撤回待发送消息 |
+
+单条最多 16384 个 UTF-16 代码单元，同时待发送最多 16 条，单次运行保留最多 128 条。投递开始即锁定，版本冲突或运行结束后拒绝变更。`queue_consumed` 表示 Pi 已接收，不保证模型请求成功。停止、失败或宿主重启后，未投递消息可提取为草稿，不自动重放。只有成功运行的有效消息进入后续模型上下文和压缩。

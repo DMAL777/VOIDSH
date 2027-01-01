@@ -184,7 +184,18 @@ export class HostHttp {
     if (runMatch && req.method === "GET") {
       if (!this.authorizedRead(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const runId = decodeURIComponent(runMatch[1]!);
-      return json(200, { runId, status: this.runtime.status(runId) ?? null, events: this.runtime.since(runId, 0), pending: this.runtime.pendingAuthorizations(runId), reply: await this.runtime.runReply(runId) ?? null });
+      return json(200, { runId, queue: this.runtime.readQueue(runId), status: this.runtime.status(runId) ?? null, events: this.runtime.since(runId, 0), pending: this.runtime.pendingAuthorizations(runId), reply: await this.runtime.runReply(runId) ?? null });
+    }
+    const queueMatch = /^\/api\/runs\/([^/]+)\/queue$/.exec(url.pathname);
+    if (queueMatch && (req.method === 'GET' || req.method === 'POST')) {
+      if (!(req.method === 'GET' ? this.authorizedRead(req) : this.authorized(req))) return json(401, {error:'VSH_E_HOST_UNAUTHENTICATED'});
+      const runId = decodeURIComponent(queueMatch[1]!);
+      if (req.method === 'POST') {
+        const request: Record<string,unknown> = await readJson(req);
+        try { this.runtime.changeQueue(runId,request); }
+        catch { return json(409,{error:'VSH_E_QUEUE_CONFLICT'}); }
+      }
+      return json(200,{queue:this.runtime.readQueue(runId)});
     }
     const cancelMatch = /^\/api\/runs\/([^/]+)\/cancel$/.exec(url.pathname);
     if (cancelMatch && req.method === "POST") {

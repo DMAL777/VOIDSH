@@ -237,14 +237,85 @@ const approval = approvalCommands({ store, api, describeError,
 function requestApproval(request, preview) {
   return approval.request(request, preview);
 }
-function render({ event }) {
+// 每次收养运行都换一个对象，避免旧请求写入重开的同名会话。队列原文只保存在内存中。
+let queueOwner;
+function resetQueue(id, queue = []) {
+  queueOwner = { id, serial: 0 };
+  Object.assign(state, { queueReady: !!id && state.busy, queueSaving: false, queueError: '', queue: [] });
+  showQueue(queue);
+}
+function showQueue(queue) {
+  state.queue = queue.filter(item => item.state !== 'consumed' && !store.consumed(queueOwner.id, item.id));
+  notify('chat');
+}
+async function refreshQueue() {
+  const owner = queueOwner;
+  if (!owner?.id) return;
+  const serial = ++owner.serial;
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(owner.id)}/queue`);
+    if (owner === queueOwner && serial === owner.serial) showQueue(result.queue);
+  } catch (error) {
+    if (owner !== queueOwner || serial !== owner.serial) return;
+    state.queueError = `追加列表读取失败：${describeError(error)}`;
+    notify('chat');
+  }
+}
+async function changeQueue(action, { id, revision, text, mode } = {}) {
+  const owner = queueOwner;
+  if (!state.busy || !runId || !state.queueReady || state.queueSaving || switching) return;
+  const version = inputEditVersion;
+  if (action === 'add') text = state.draft;
+  else if (!state.queue.some(item => item.id === id && item.state === 'pending' && item.revision === revision)) {
+    state.queueError = '追加消息已变化，请核对后再试';
+    notify('chat');
+    return;
+  }
+  if (action !== 'remove' && !text?.trim()) return;
+  const body = action === 'add' ? { action, mode, text } : { action, id, revision, text };
+  const serial = ++owner.serial;
+  state.queueSaving = true;
+  state.queueError = '';
+  notify('chat');
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(runId)}/queue`, {
+      method: 'POST', body: JSON.stringify({ session: state.session, ...body }),
+    });
+    if (owner !== queueOwner) return;
+    if (!Array.isArray(result?.queue)) throw new Error('未收到追加列表');
+    // 确认成功才清空，用户期间改写、清空再输入同文均不受影响。
+    if (action === 'add' && version === inputEditVersion && state.draft === text) state.draft = '';
+    if (serial === owner.serial && state.queueReady) showQueue(result.queue);
+    else void refreshQueue(); // 写入与 SSE 刷新交错，重新读取宿主最终版本。
+    return true;
+  } catch (error) {
+    if (owner !== queueOwner) return;
+    state.queueError = error.status === 409 ? '追加消息已变化或任务已结束，请核对后再试' : `追加操作失败：${describeError(error)}。请核对后再试`;
+    void refreshQueue();
+  } finally {
+    if (owner === queueOwner) { state.queueSaving = false; notify('chat'); }
+  }
+}
+function extractDraft(text) {
+  state.draft += (state.draft ? '\n' : '') + text;
+  inputEditVersion++;
+  state.focus++;
+  notify('chat');
+}
+function render({ event }, replay = false) {
   if (event?.runId && runId && event.runId !== runId) return;
+  if (event.type === 'queue_changed') {
+    if (!replay) void refreshQueue();
+    return;
+  }
   store.event(event);
   if (event.type === 'authorization_required') requestApproval(event.request);
   if (event.type === 'run_finished') finishRun(event.status, event.reason);
 }
 
 function finishRun(outcome, reason) {
+  if (state.queueReady && (state.queue.length || state.queueSaving || queueOwner.serial)) void refreshQueue();
+  state.queueReady = false;
   terminalSeen = true;
   state.busy = false;
   canceling = false;
@@ -486,13 +557,15 @@ async function runCommand(text) {
   } finally { executingCommand = false; }
 }
 
-async function submit() {
+async function submit(mode = 'steer') {
   if (!token || !state.session) { status("尚未连接宿主，请确认服务已启动后刷新。草稿未发送。"); return; }
-  // 启动恢复、提交在途、运行中统一挡住重复提交；输入保留，让用户看清还没发出去。
+  if (mode === 'followUp' && !state.busy) return status('任务已结束，请按 Enter 发送新任务');
   if (state.busy) {
+    if (runId && state.queueReady) return changeQueue('add', { mode });
     status(runId ? "上一次任务还在运行" : "正在提交，请稍候");
     return;
   }
+  if (state.queueSaving) return status('正在确认追加消息，请稍候');
   // 切换会话在途：禁止提交，避免响应竞态换错身份。
   if (switching) { status("正在切换会话，请稍候"); return; }
   // P076：仅 trim 判空；POST 与气泡显示用原文（首行 tab/末尾空格/空行不破坏）。
@@ -534,7 +607,7 @@ async function submit() {
   submitDraft = null;
   runId = body.runId;
   submitted.runId = runId;
-  notify('chat');
+  resetQueue(runId);
   rememberTitle(state.session, prompt);
   renderSessionList();
   lastSeq = 0;
@@ -640,6 +713,7 @@ async function createSession() {
   } finally { switching = false; }
   try { localStorage.setItem(SESSION_KEY, state.session); } catch {}
   runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
+  resetQueue(null);
   store.history([]);
   try { localStorage.removeItem(STORE_KEY); } catch {}
   resetSessionPanels();
@@ -697,6 +771,8 @@ async function openSession(id) {
     try { localStorage.setItem(SESSION_KEY, id); } catch {}
     runId = null; lastSeq = 0; canceling = false; terminalSeen = false; storeFailure = false;
     try { localStorage.removeItem(STORE_KEY); } catch {}
+    const latest = data.runs?.at(-1);
+    resetQueue(latest?.runId, latest?.queue);
     loadHistory(data.messages ?? []);
     rememberHistory(id, data.messages ?? []);
     status(`已恢复会话 ${id}，可继续发送`);
@@ -712,6 +788,8 @@ async function openSession(id) {
     const active = (data.runs ?? []).filter((run) => !["succeeded", "failed", "cancelled"].includes(run.status)).pop();
     if (active) {
       runId = active.runId;
+      state.busy = true;
+      resetQueue(runId, active.queue);
       // 已完成消息由历史提供；尚未结束的流式消息只有事件前缀，续传前先补齐。
       const unfinished = new Set();
       for (const { event } of active.events ?? []) {
@@ -719,11 +797,10 @@ async function openSession(id) {
         if (event.type === "message_end") unfinished.delete(event.messageId);
       }
       for (const item of active.events ?? []) {
-        if (unfinished.has(item.event.messageId)) render(item);
+        if (unfinished.has(item.event.messageId) || item.event.type === 'queue_consumed') render(item, true);
       }
       lastSeq = active.lastSeq;
       writeStore(active.runId);
-      state.busy = true;
       openStream(runId, lastSeq);
       status(`已恢复会话 ${id}，任务进行中，可停止`);
     }
@@ -770,8 +847,8 @@ async function refreshSessions() {
   renderSessionList();
 }
 function loadHistory(messages) {
-  store.history(messages.map(({ role, runId, stopReason, runStatus, content }) => ({
-    role, runId, stopReason, runStatus, text: messageText({ content }),
+  store.history(messages.map(({ role, runId, stopReason, runStatus, content, addition, id, previousReply }) => ({
+    role, runId, stopReason, runStatus, addition, id, previousReply, text: messageText({ content }),
   })));
 }
 // 标题仅在当前页面内存中生成，不把对话正文写入浏览器存储。
@@ -896,7 +973,7 @@ async function boot() {
     } catch {}
     return;
   }
-  if (!snapshot?.events?.length) {
+  if (!snapshot?.events?.length && !snapshot?.queue?.length) {
     state.busy = false;
     notify('chat');
     // 空快照：无事可恢复，活动身份清掉后回到空闲恢复（完整对话；空会话不切换）。
@@ -904,14 +981,17 @@ async function boot() {
     void restoreConversation();
     return;
   }
+  const running = snapshot.status && !['succeeded', 'failed', 'cancelled'].includes(snapshot.status);
+  resetQueue(runId, snapshot.queue);
+  state.queueReady = !!running;
   let terminalReason = null;
-  for (const event of snapshot.events) {
+  for (const event of snapshot.events ?? []) {
     if (event.event?.type === "run_finished") terminalReason = event.event.reason ?? null;
-    render(event);
+    else render(event, true);
   }
-  lastSeq = snapshot.events[snapshot.events.length - 1].seq;
+  lastSeq = snapshot.events?.at(-1)?.seq ?? snapshot.lastSeq ?? 0;
   for (const request of snapshot.pending ?? []) requestApproval(request);
-  if (snapshot.status && !["succeeded", "failed", "cancelled"].includes(snapshot.status)) {
+  if (running) {
     openStream(runId, lastSeq);
   } else {
     // 终态原因从叙述里的 run_finished 取，刷新后也要显示「已取消（用户停止）」这类可辨认说明。
@@ -946,7 +1026,7 @@ const ui = createUiPlugins(store, {
   },
   sessions: { open: openSession, createSession, search(value) { state.search = value; renderSessionList(); } },
   chat: {
-    submit, stop: stopRun, commands: commands.list,
+    submit, changeQueue, extractDraft, stop: stopRun, commands: commands.list,
     choices(name) {
       if (name === 'model') return state.connections.map(c => ({ value: c.id, description: c.modelId }));
       if (name === 'resume') return Array.from(store.snapshots.sessions().names, ([value, description]) => ({ value, description }));

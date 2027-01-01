@@ -1,3 +1,4 @@
+import { createSteering, type Steering } from './builtins/services/steering.ts';
 import { PiSession } from './adapters/pi-session.ts';
 import { openPi, type PiExtension, type PiRun } from './adapters/pi-events.ts';
 /**
@@ -80,6 +81,7 @@ export interface RuntimeConfig {
 }
 
 interface ActiveRun {
+  queue: Steering;
   dispatcher: ToolDispatcher<AuthorizationRequest>;
   engine: Engine;
   controller: AbortController;
@@ -369,7 +371,7 @@ export class VshRuntime extends Service {
     const runs = this.runs.list().filter(run => run.sessionId === id).map(({ runId, status, seq }) => {
       const pending = this.pendingAuthorizations(runId);
       for (const request of pending) previews[request.id] = this.authorizationPreview(request.id);
-      return { runId, status, lastSeq: seq, events: this.since(runId, 0), pending };
+      return { runId, status, lastSeq: seq, events: this.since(runId, 0), pending, queue: this.readQueue(runId) };
     });
     return { session, messages, approvals, runs, previews };
   }
@@ -456,6 +458,8 @@ export class VshRuntime extends Service {
       if (this.config.piExtensions?.length) {
         const bindings = await this.piBindings(session, connectionId);
         pi = await openPi(this.config.piExtensions, dispatcher.descriptors(), session, cwd ?? this.defaultCwd, false, {
+          enqueue: (text,mode) => this.changeQueue(runId,{session,action:'add',mode,text}),
+          hasPending: () => this.active.get(runId)?.queue.hasPending() ?? false,
           ...bindings, signal: controller.signal, abort: () => { if (!this.cancel(runId)) controller.abort(); },
           ...(lease?.generation.allowed ? { allowed: lease.generation.allowed } : {}),
         });
@@ -488,9 +492,10 @@ export class VshRuntime extends Service {
     }
     if (pi?.pending.length) await this.compactSession(session,connectionId,pi.pending.shift()!,pi);
     if (controller.signal.aborted) throw Error('Pi 已取消');
+    const queue = createSteering(this.sessions,runId,event => this.publish(event));
     let engine: Engine;
     try {
-      engine = this.services.get("engine")(this.enginePorts(runId, controller.signal, connectionId, dispatcher, pi));
+      engine = this.services.get("engine")({ ...this.enginePorts(runId, controller.signal, connectionId, dispatcher, pi), steering: queue });
     } catch (error) {
       controller.abort();
       throw error;
@@ -528,7 +533,7 @@ export class VshRuntime extends Service {
     } finally { this.journaling.delete(runId); }
 
     if (this.disposed) throw new RuntimeUnavailableError();
-    this.active.set(runId, { engine, controller, session, dispatcher });
+    this.active.set(runId, { queue, engine, controller, session, dispatcher });
     pi?.start(detail => this.publish({ type: 'notice', level: 'info', code: 'VSH_I_PI_EXTENSION', runId, detail }));
 
     // 运行在后台进行；终态由 finish 唯一确定（终态之后的写入会被 registry 拒收）。
@@ -537,6 +542,7 @@ export class VshRuntime extends Service {
       engine.run({ runId, sessionId: session, prompt, ...context, ...(saved ? {summary:saved.summary} : {}), systemPrompt }, controller.signal);
     void completion
       .then((outcome: RunOutcome) => {
+        queue.close();
         // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
         if (this.disposed || this.status(runId) === "cancelled") return;
         this.policy?.settlePendingFor(runId);
@@ -567,11 +573,25 @@ export class VshRuntime extends Service {
     return runId;
   }
 
+  readQueue(runId: RunId) {
+    const rows = this.sessions.readQueue?.(runId) ?? [];
+    if (!this.runs.get(runId)?.terminal) return rows;
+    return rows.map(row => row.state === 'consumed' ? row : {...row,state:'undelivered' as const});
+  }
+
+  changeQueue(runId: RunId, request: Record<string,unknown>) {
+    const active = this.active.get(runId);
+    if (this.disposed || !active || active.session !== request.session || this.canceling.has(runId) ||
+        this.runs.get(runId)?.terminal) throw Error('运行不可用');
+    active.queue.change(request);
+  }
+
   cancel(runId: RunId): boolean {
     const record = this.runs.get(runId);
     // 已终态、或这次取消还在进行中（订阅者回调里重入）都不算第二次生效。
     if (!record || record.terminal || this.canceling.has(runId)) return false;
     this.canceling.add(runId);
+    this.active.get(runId)?.queue.close();
     try {
       // 顺序要紧：先把在途的待授权作为**真实拒绝**入账（决定事件必须进叙述，否则审计里
       // 只剩 authorization_required），再作废这次攒下的批准，最后才封终态。反过来的话，

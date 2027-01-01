@@ -6,6 +6,8 @@ import type { CompactOptions } from '../builtins/services/compaction.ts';
 export type Provider = { name?: string; baseUrl?: string; api?: string; models?: { id: string; name?: string; baseUrl?: string; api?: string }[] };
 export type Ask = (title: string, options: string[]) => Promise<boolean>;
 export type PiBindings = {
+  enqueue?: (text:string, mode:'steer'|'followUp') => void;
+  hasPending?: () => boolean;
   session?: PiSession; history?: ChatMessage[]; signal?: AbortSignal; abort?: () => void;
   models?: EnginePorts['model'][]; current?: EnginePorts['model']; reload?: () => void;
   flags?: Record<string, boolean | string>; allowed?: ReadonlySet<string>;
@@ -51,7 +53,7 @@ export function makeContext(session: string, cwd: string, opts: PiBindings) {
         find: (provider: string, id: string) => structuredClone(catalog().find(m => m.provider === provider && m.id === id)),
       },
       signal: opts.signal, abort() { opts.abort?.(); }, isIdle: () => info.idle,
-      isProjectTrusted: () => false, hasPendingMessages: () => false, getContextUsage: () => undefined,
+      isProjectTrusted: () => false, hasPendingMessages: () => opts.hasPending?.() ?? false, getContextUsage: () => undefined,
       compact(options: CompactOptions = {}) {
         if (pending.length) throw Error('本次已请求压缩');
         pending.push(options);

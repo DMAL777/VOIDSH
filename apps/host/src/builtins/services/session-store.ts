@@ -1,3 +1,4 @@
+import type { QueuedInput } from "@voidsh/contracts";
 import { lstatSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -50,6 +51,9 @@ const schema = `
   CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     status TEXT NOT NULL, reason TEXT, reply TEXT
+  );
+  CREATE TABLE IF NOT EXISTS run_queue (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, payload TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS run_session ON runs(session_id);
   CREATE TRIGGER IF NOT EXISTS message_touch AFTER INSERT ON messages BEGIN
@@ -167,6 +171,24 @@ export class SQLiteStore implements SessionRepository {
   async listApprovals(id: SessionId): Promise<ApprovalRecord[]> {
     return this.db.prepare("SELECT request, decision, resolvedAt FROM approvals WHERE session_id = ? ORDER BY seq").all(id)
       .map(row => ({ request: JSON.parse(String(row.request)), decision: row.decision, resolvedAt: row.resolvedAt } as ApprovalRecord));
+  }
+
+  readQueue(run: RunId): QueuedInput[] {
+    const row = this.db.prepare('SELECT payload FROM run_queue WHERE run_id=?').get(run);
+    return row ? JSON.parse(String(row.payload)) : [];
+  }
+
+  writeQueue(run: RunId, rows: QueuedInput[], message?: ChatMessage): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('INSERT OR REPLACE INTO run_queue(run_id,payload) VALUES (?,?)').run(run, JSON.stringify(rows));
+      if (message) this.db.prepare('INSERT INTO messages(session_id,payload) SELECT session_id,? FROM runs WHERE run_id=?')
+        .run(JSON.stringify(message),run);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   async recordRunStart(run: RunId, session: SessionId): Promise<void> {

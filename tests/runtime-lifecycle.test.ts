@@ -1094,3 +1094,68 @@ test('压缩时同会话互斥，增量摘要继承上次内容，失败不替�
     assert.deepEqual(inputs,['/甲','第一次/乙','第一次/乙']);
   }finally{finish.resolve('结束');await h.stop();}
 });
+
+test('运行追加按纠偏优先消费，支持版本编辑、扩展、重启回放与压缩', async () => {
+  const storeDir = mkdtempSync(path.join(os.tmpdir(),'voidsh-queue-'));
+  const flags:boolean[] = [];
+  let h = await startHost({storeDir,piExtensions:[pi=>{
+    let once = true;
+    pi.on('turn_end', (_,ctx)=>{
+      if (!once) return;
+      once = false;
+      pi.sendUserMessage([{type:'text',text:'扩展后续'}],{deliverAs:'followUp'});
+      flags.push(ctx.hasPendingMessages());
+    });
+  }]});
+  try {
+    const r = h.runtime, run = await r.startRun('原请求','a');
+    const change = (body:Record<string,unknown>)=>r.changeQueue(run,{session:'a',...body});
+    assert.throws(()=>change({session:'b',action:'add',mode:'steer',text:'越界'}));
+    change({action:'add',mode:'followUp',text:'待修改'});
+    const {id,revision} = r.readQueue(run)[0]!;
+    change({action:'edit',id,revision,text:'后续'});
+    assert.throws(()=>change({action:'remove',id,revision}));
+    change({action:'add',mode:'steer',text:'先纠偏'});
+    assert.equal(await waitTerminal(r,run),'succeeded');
+    assert.deepEqual(flags,[true]);
+    assert.deepEqual(r.since(run,0).flatMap(({event:e})=>e.type==='queue_consumed'?[e.text]:[]),['先纠偏','后续','扩展后续']);
+    assert.throws(()=>change({action:'add',mode:'steer',text:'结束后'}));
+    await h.stop(); h = await startHost({storeDir});
+    assert.deepEqual(h.runtime.readQueue(run).map(m=>m.state),Array(3).fill('consumed'));
+    const additions = (await h.runtime.history('a')).filter(m=>m.addition);
+    assert.deepEqual(additions.map(m=>m.addition),['steer','followUp','followUp']);
+    assert.ok(additions.every(m=>m.previousReply));
+    assert.match(await h.runtime.piCommand('a','compact',''),/覆盖 2 轮/);
+  } finally { await h.stop(); rmSync(storeDir,{recursive:true,force:true}); }
+});
+
+test('撤回与停止均不会把待发消息写进模型历史',async()=>{
+  const h=await startHost();
+  try {
+    const r=h.runtime, run=await r.startRun('原请求','a');
+    r.changeQueue(run,{session:'a',action:'add',mode:'steer',text:'撤回'});
+    const {id,revision}=r.readQueue(run)[0]!;
+    r.changeQueue(run,{session:'a',action:'remove',id,revision});
+    r.changeQueue(run,{session:'a',action:'add',mode:'followUp',text:'保留草稿'});
+    assert.ok(r.cancel(run));
+    assert.deepEqual(r.readQueue(run).map(m=>m.state),['undelivered']);
+    assert.equal((await r.history('a')).length,1);
+  } finally {await h.stop();}
+});
+
+test('追加消费落盘失败时阻止下一次模型请求，消息留作未送达',async()=>{
+  const h=await startHost();
+  try {
+    const r=h.runtime, run=await r.startRun('原请求','a');
+    r.changeQueue(run,{session:'a',action:'add',mode:'steer',text:'保存故障'});
+    const write=r.sessions.writeQueue!.bind(r.sessions);
+    r.sessions.writeQueue=(id,rows,message)=>{
+      if (message) throw Error('disk');
+      write(id,rows);
+    };
+    assert.equal(await waitTerminal(r,run),'failed');
+    assert.equal(r.readQueue(run)[0]?.state,'undelivered');
+    assert.equal(r.egress().length,1);
+    assert.ok(r.since(run,0).some(({event:e})=>e.type==='run_finished' && e.reason==='VSH_E_STORAGE_WRITE_FAILED'));
+  } finally {await h.stop();}
+});

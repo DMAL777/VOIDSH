@@ -137,6 +137,7 @@ async function startHttpHost(options: { modelId?: string; profiles?: boolean; pi
 // [data-request=…]/button/meta[name=…]），不是通用 DOM 实现。
 interface DomEvent {
   key?: string;
+  altKey?: boolean;
   shiftKey?: boolean;
   isComposing?: boolean;
   keyCode?: number;
@@ -864,7 +865,7 @@ test("关闭页面只关闭事件流，不得取消运行", async () => {
 });
 // ---------------------------------------------------------- M0-D4 页面单次提交与停止归属
 
-function pressEnter(input: Node3, extra: { shiftKey?: boolean; isComposing?: boolean; keyCode?: number } = {}): void {
+function pressEnter(input: Node3, extra: { altKey?: boolean; shiftKey?: boolean; isComposing?: boolean; keyCode?: number } = {}): void {
   let prevented = false;
   input.dispatch("keydown", {
     key: "Enter",
@@ -919,6 +920,7 @@ test("提交在途：再次回车或点击不得产生第二个运行", async ()
     input.value = "第三句";
     pressEnter(input);
     await ui.settle(60);
+    assert.ok(!ui.attempts.some(a => a.path.endsWith('/queue')));
     release();
     await ui.settle(600);
     assert.equal(submitAttempts(ui), 1, "在途与运行中都不得重复提交");
@@ -2424,5 +2426,93 @@ test('Pi 命令由宿主鉴权，网页补全后执行且不发送给模型', as
     assert.equal(input.value, '编辑我');
     assert.equal(submitAttempts(page), 0);
     assert.equal((await h.call('/api/pi/command', { method: 'POST', cookie:session.cookie, body:'{}' })).status,401);
+  } finally { await h.stop(); }
+});
+
+
+test('运行中追加：快捷键、草稿竞态、编辑撤回与事件去重', async () => {
+  const h = await startHttpHost({ modelId: 'mock/tool' });
+  try {
+    const page = await h.loadPage(), runId = await startAwaitingRun(h, page), storage = storedRun(runId);
+    const path = '/api/runs/' + runId + '/queue';
+    const writes: Record<string, unknown>[] = [];
+    let queue: { id: string; revision: number; text: string; mode: string; state: string }[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const ui = await loadPage(h, page, storage, {
+      async intercept(to, body, next) {
+        if (to !== path) return next();
+        if (body) {
+          const data = JSON.parse(body);
+          writes.push(data);
+          if (writes.length === 1) await gate;
+          if (data.text === '冲突') return { status: 409, body: '{}' };
+          if (data.action === 'remove') queue = [];
+          else queue = [{ id: 'q', revision: writes.length, mode: data.mode ?? 'steer', text: data.text, state: 'pending' }];
+        }
+        return { status: 200, body: JSON.stringify({ queue }) };
+      },
+    });
+    try {
+      const node = (id: string) => ui.byId.get(id)!;
+      const input = node('input'), list = node('queue');
+      const type = (value: string) => { input.value = value; input.dispatch('input'); };
+      const click = (label: string) => list.querySelectorAll('button').find(b => b.textContent === label)!.dispatch('click');
+      type('  引导原文\n');
+      pressEnter(input, { shiftKey: true }); pressEnter(input, { isComposing: true });
+      assert.equal(writes.length, 0);
+      pressEnter(input); pressEnter(input);
+      assert.equal(writes.length, 1);
+      assert.equal(node('stop').disabled, false);
+      type('新草稿'); release(); await ui.settle(15);
+      assert.equal(input.value, '新草稿');
+      assert.ok(writes[0]!.session);
+      assert.deepEqual(writes[0], { session: writes[0]!.session, action: 'add', mode: 'steer', text: '  引导原文\n' });
+      assert.equal(userBubbles(ui), 0);
+      click('编辑'); node('queueText').value = '修改'; node('queueSave').dispatch('click'); await ui.settle(15);
+      assert.deepEqual(writes[1], { session: writes[0]!.session, action: 'edit', id: 'q', revision: 1, text: '修改' });
+      assert.equal(list.querySelector('.queue-text')!.textContent, '修改');
+      click('撤回'); await ui.settle(15);
+      assert.deepEqual(writes[2], { session: writes[0]!.session, action: 'remove', id: 'q', revision: 2 });
+      assert.ok(list.hidden);
+      type('冲突'); pressEnter(input); await ui.settle(15);
+      assert.equal(input.value, '冲突'); assert.match(node('queueError').textContent, /核对/);
+      type('跟进正文'); pressEnter(input, { altKey: true }); await ui.settle(15);
+      assert.equal(writes[4]!.mode, 'followUp'); assert.equal(input.value, '');
+      const live = ui.sources.at(-1)!; let seq = 500;
+      const send = (type: string, extra = {}) => live.deliver({ seq: seq++, at: new Date().toISOString(), event: { type, runId, ...extra } });
+      queue[0]!.state = 'delivering'; send('queue_changed'); await ui.settle(15);
+      assert.equal(list.querySelectorAll('button').length, 0);
+      for (let i = 0; i < 2; i++) send('queue_consumed', { id: 'q', text: '跟进正文', mode: 'followUp' });
+      assert.equal(userBubbles(ui), 1); assert.ok(list.hidden);
+      assert.equal(submitAttempts(ui), 0); assert.doesNotMatch([...storage.values()].join(''), /引导原文|跟进正文/);
+    } finally { closeStreams(ui); }
+  } finally { await h.stop(); }
+});
+
+test('追加刷新：快照和历史恢复上一条正式回复，未送达可提取且不覆盖草稿', async () => {
+  const h = await startHttpHost({ modelId: 'mock/tool' });
+  try {
+    const page = await h.loadPage(), runId = 'run-queue';
+    const queue = [{ id: 'q', revision: 1, mode: 'steer', text: '未送达原文', state: 'undelivered' }];
+    const addition = { role: 'user', runId, addition: 'followUp', id: 'a', previousReply: '第一段', content: [{ type: 'text', text: '追加内容' }] };
+    const ui = await loadPage(h, page, storedRun(runId), {
+      async intercept(to, _body, next) {
+        const reply = (data: unknown) => ({ status: 200, body: JSON.stringify(data) });
+        if (to === '/api/runs/' + runId) return reply({ queue, status: 'cancelled', events: [
+          { seq: 1, event: { type: 'queue_consumed', runId, mode: 'followUp', id: 'a', text: '追加内容' } },
+          { seq: 2, event: { type: 'run_finished', runId, status: 'cancelled' } },
+        ] });
+        if (to.endsWith('/queue')) return reply({ queue });
+        if (to.startsWith('/api/sessions/')) return reply({ messages: [addition, addition] });
+        return next();
+      },
+    });
+    try {
+      assert.deepEqual(ui.byId.get('thread')!.children.map(n => n.textContent), ['助手：第一段', '我：追加内容']);
+      const input = ui.byId.get('input')!;
+      input.value = '原草稿'; input.dispatch('input'); ui.byId.get('queue')!.querySelector('button')!.dispatch('click');
+      assert.equal(input.value, '原草稿\n未送达原文'); assert.equal(ui.attempts.length, 0);
+    } finally { closeStreams(ui); }
   } finally { await h.stop(); }
 });

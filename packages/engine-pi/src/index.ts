@@ -54,6 +54,11 @@ function pruneHistory(history: HistoryTurn[], prefix: HistoryTurn[]): { kept: Hi
 }
 
 export interface EnginePorts {
+  steering?: {
+    next(canFollow: boolean): {id:string; mode:'steer'|'followUp'; text:string} | undefined;
+    consume(id:string, previousReply:string): void;
+    close(): void;
+  };
   piEvent?: (event: { type: string; [key: string]: unknown }) => Promise<Record<string, unknown>>;
   thinkingLevel?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   transformContext?: (messages: AgentMessage[]) => Promise<AgentMessage[]>;
@@ -278,9 +283,17 @@ export class PiEngine {
     });
     this.agent = agent;
 
-    const unsubscribe = agent.subscribe((event) => {
+    const queue = this.ports.steering;
+    let delivery: { id:string; message: AgentMessage } | undefined;
+    const unsubscribe = agent.subscribe(async (event) => {
       switch (event.type) {
         case "message_start": {
+          if (delivery && event.message === delivery.message) {
+            try { queue!.consume(delivery.id, finalText); }
+            catch (error) { failure = 'VSH_E_STORAGE_WRITE_FAILED'; throw error; }
+            delivery = undefined;
+            finalText = '';
+          }
           if (isAssistant(event.message)) {
             this.ports.emit({ type: "message_start", runId, messageId: openMessage() });
           }
@@ -298,7 +311,7 @@ export class PiEngine {
           if (!isAssistant(event.message)) break;
           const message = event.message;
           stopReason = mapStopReason(message.stopReason);
-          if (message.stopReason === "error") failure = this.ports.gatewayFailure() ?? "VSH_E_GATEWAY_STREAM_INTERRUPTED";
+          if (message.stopReason === "error") failure ??= this.ports.gatewayFailure() ?? "VSH_E_GATEWAY_STREAM_INTERRUPTED";
           const text = message.content
             .filter((block) => block.type === "text")
             .map((block) => (block as { text: string }).text)
@@ -313,6 +326,7 @@ export class PiEngine {
         // tool_execution_* 不映射成事件：工具结果叙述由宿主的 ToolDispatcher 唯一发布（见 core/tools.ts），
         // 在这里再发一次会让同一次调用出现两条 tool_finished。
         case "agent_end": {
+          queue?.close();
           if (signal.aborted) failure = "VSH_E_ENGINE_CANCELLED";
           break;
         }
@@ -322,7 +336,20 @@ export class PiEngine {
       if (report) {
         if (event.type === 'turn_start') turnIndex++;
         const extra = event.type === 'turn_start' ? { turnIndex, timestamp: Date.now() } : event.type === 'turn_end' ? { turnIndex } : {};
-        return report({ ...event, ...extra }).then(() => undefined);
+        await report({ ...event, ...extra });
+      }
+      // 扩展的 turn_end 回调也可以追加消息。工具批次完成后才把下一条交给 Pi。
+      if (event.type === 'turn_end' && queue && !signal.aborted && !failure &&
+          (stopReason === 'stop' || stopReason === 'toolUse')) {
+        let item;
+        try { item = queue.next(stopReason === 'stop' && !event.toolResults.length); }
+        catch (error) { failure = 'VSH_E_STORAGE_WRITE_FAILED'; throw error; }
+        if (item) {
+          const message: AgentMessage = {role:'user', content:item.text, timestamp:Date.now()};
+          delivery = {id:item.id, message};
+          if (item.mode === 'steer') agent.steer(message);
+          else agent.followUp(message);
+        }
       }
     });
 

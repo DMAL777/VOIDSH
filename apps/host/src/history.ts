@@ -6,6 +6,7 @@ export function buildHistory(messages: readonly ChatMessage[], session: SessionI
   const textOf = (m: ChatMessage): string =>
     m.content.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("");
   const ids = new Map<string,string>();
+  const additions = new Map<RunId, Map<string, ChatMessage>>();
   const byRun = new Map<RunId, { user?: string; assistant?: string }>();
   const contradicted = new Set<string>();
   let lastUserId: RunId | undefined;
@@ -19,6 +20,12 @@ export function buildHistory(messages: readonly ChatMessage[], session: SessionI
     if (text.trim() === "") continue;
     const slot = byRun.get(m.runId) ?? {};
     if (m.role === "user") {
+      if (m.addition === 'steer' || m.addition === 'followUp') {
+        const entries = additions.get(m.runId) ?? new Map<string, ChatMessage>();
+        entries.set(m.id,m);
+        additions.set(m.runId,entries);
+        continue;
+      }
       if (slot.user === undefined) { slot.user = text; if (userIds) ids.set(m.runId,m.id); }
       else if (slot.user !== text) contradicted.add(`${m.runId}\u0000user`);
     } else if (m.role === "assistant") {
@@ -44,7 +51,18 @@ export function buildHistory(messages: readonly ChatMessage[], session: SessionI
     }
     if (pair.assistant === undefined) continue;
     userIds?.push(ids.get(rid)!);
-    history.push({ role: "user", text: pair.user }, { role: "assistant", text: pair.assistant });
+    // 连续纠偏合并为一条用户上下文，已有正式回答的后续任务另起一对，保持压缩检查点按对计数。
+    let prompt = pair.user;
+    for (const entry of additions.get(rid)?.values() ?? []) {
+      if (entry.previousReply?.trim()) {
+        history.push({ role: 'user', text: prompt }, { role: 'assistant', text: entry.previousReply });
+        userIds?.push(entry.id);
+        prompt = textOf(entry);
+      } else prompt += `
+
+${textOf(entry)}`;
+    }
+    history.push({ role: "user", text: prompt }, { role: "assistant", text: pair.assistant });
   }
   const lastStatus = lastUserId === undefined ? undefined : lookup(lastUserId)?.status;
   const prevRunBroken = lastStatus === "failed" || lastStatus === "cancelled";

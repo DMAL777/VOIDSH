@@ -1169,3 +1169,33 @@ test('静态页面在缺失审批视图目录时移除该脚本与专属节点�
     assert.equal((await h.call('/views/chat/index.js')).status, 200);
   } finally { await h.stop(); }
 });
+
+test('追加接口鉴权并保持原审批，工具结束先纠偏再跟进',async()=>{
+  const h=await startHttpHost({modelId:'mock/tool'});
+  try {
+    const {cookie,token}=await h.loadPage();
+    const r=h.runtime, session='queue-http', run=await r.startRun('使用工具',session);
+    const url=`/api/runs/${run}/queue`;
+    const post=(text:string,mode:string)=>h.call(url,{method:'POST',cookie,header:token,body:JSON.stringify({action:'add',session,text,mode})});
+    const deadline=Date.now()+6000;
+    while (!r.pendingAuthorizations(run).length && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,10));
+    const request=r.pendingAuthorizations(run)[0]!;
+    assert.ok(request);
+    assert.equal((await h.call(url)).status,401);
+    assert.equal((await h.call(url,{method:'POST',cookie})).status,401);
+    assert.equal((await post('追加','followUp')).status,200);
+    assert.equal((await post('纠偏','steer')).status,200);
+    assert.equal(r.pendingAuthorizations(run)[0]?.id,request.id);
+    assert.deepEqual(JSON.parse((await h.call(url,{cookie})).body).queue.map((m:{state:string})=>m.state),['pending','pending']);
+    while (!['failed','cancelled','succeeded'].includes(r.status(run)!) && Date.now()<deadline) {
+      for(const auth of r.pendingAuthorizations(run)) r.decide(auth.id,'denied');
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert.equal(r.status(run),'succeeded');
+    const additions=(await r.history(session)).filter(m=>m.addition);
+    assert.deepEqual(additions.map(m=>m.addition),['steer','followUp']);
+    assert.equal(additions[0]?.previousReply,undefined);
+    assert.ok(additions[1]?.previousReply);
+    assert.equal((await post('迟到','steer')).status,409);
+  } finally { await h.stop(); }
+});

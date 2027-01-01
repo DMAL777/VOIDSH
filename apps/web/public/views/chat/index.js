@@ -73,9 +73,9 @@ function mount({ actions, read, listen, watch }) {
     input.style.height = "auto";
     if (input.value) input.style.height = `${Math.min(input.scrollHeight + 2, 200)}px`;
   }
-  const submit = () => {
+  const submit = (mode = 'steer') => {
     if (input.value !== read().draft) actions.edit(input.value);
-    actions.submit();
+    actions.submit(mode);
   };
   const menu = document.getElementById('slashMenu'), output = document.getElementById('slashOutput');
   let matches = [], active = 0, navigated = false;
@@ -97,6 +97,7 @@ function mount({ actions, read, listen, watch }) {
   }
   function suggest() {
     hideMenu();
+    if (read().busy) return;
     const parsed = /^\/([a-z0-9_-]*)(?: ([^\r\n]*))?$/.exec(input.value);
     if (!parsed) return;
     const [, name, arg] = parsed;
@@ -118,7 +119,9 @@ function mount({ actions, read, listen, watch }) {
   listen(input, 'input', () => { actions.edit(input.value); fitInput(); suggest(); });
   listen(thread, 'scroll', () => actions.follow(thread.scrollHeight - thread.scrollTop - thread.clientHeight < 48));
   listen(select, 'change', () => actions.connect(select.value));
-  listen(document.getElementById('send'), 'click', submit);
+  listen(document.getElementById('send'), 'click', () => submit());
+  const followUp = document.getElementById('followUp');
+  listen(followUp, 'click', () => submit('followUp'));
   listen(document.getElementById('stop'), 'click', () => actions.stop());
   listen(input, 'keydown', event => {
     if (event.isComposing || event.keyCode === 229 || event.shiftKey) return;
@@ -138,7 +141,7 @@ function mount({ actions, read, listen, watch }) {
       event.preventDefault(); complete(matches[active]); return;
     }
     event.preventDefault();
-    submit();
+    if (!event.repeat) submit(event.altKey ? 'followUp' : 'steer');
   });
   // 增量更新消息，避免每个流式片段都重建历史或收起已展开的思考过程。
   const nodes = new Map();
@@ -177,6 +180,63 @@ function mount({ actions, read, listen, watch }) {
     }
     return true;
   }
+  const queue = document.getElementById('queue'), error = document.getElementById('queueError');
+  const editor = document.getElementById('queueEditor'), text = document.getElementById('queueText');
+  const save = document.getElementById('queueSave'), placeholder = input.placeholder;
+  let editing, queueSignature;
+  function cancelEdit() {
+    editing = null;
+    editor.hidden = true;
+    text.value = '';
+  }
+  cancelEdit();
+  listen(document.getElementById('queueCancel'), 'click', cancelEdit);
+  listen(save, 'click', async () => {
+    const target = editing;
+    if (!target || !text.value.trim()) return;
+    if (await actions.changeQueue('edit', { ...target, text: text.value }) && editing === target) cancelEdit();
+  });
+  function renderQueue(s) {
+    const signature = JSON.stringify([s.session, s.queue, s.queueReady, s.queueSaving, s.queueError]);
+    if (signature === queueSignature) return;
+    queueSignature = signature;
+    error.hidden = !s.queueError;
+    error.textContent = s.queueError;
+    if (editing && editing.session !== s.session) cancelEdit();
+    text.disabled = save.disabled = s.queueSaving;
+    const stale = editing && !s.queue.some(item => item.id === editing.id && item.revision === editing.revision && item.state === 'pending');
+    save.disabled ||= !s.queueReady || !!stale;
+    save.textContent = stale || !s.queueReady ? '不可保存' : '保存';
+    queue.hidden = !s.queue.length;
+    queue.replaceChildren(...s.queue.map(item => {
+      const row = el('div', 'queue-row');
+      const terminal = !s.busy || item.state === 'undelivered';
+      const label = item.mode === 'steer' ? '引导' : '跟进';
+      const phase = terminal ? '未送达' : item.state === 'delivering' ? '投递中' : '待发送';
+      row.append(el('span', '', label + ' · ' + phase), el('div', 'queue-text', item.text));
+      function button(name, fn) {
+        const b = el('button', '', name);
+        b.type = 'button';
+        b.disabled = s.queueSaving;
+        b.addEventListener('click', fn);
+        row.append(b);
+      }
+      if (terminal) button('提取草稿', () => actions.extractDraft(item.text));
+      else if (item.state === 'pending' && s.queueReady) {
+        const { id, revision } = item;
+        button('编辑', () => {
+          editing = { id, revision, session: s.session };
+          save.disabled = false;
+          save.textContent = '保存';
+          editor.hidden = false;
+          text.value = item.text;
+          text.focus?.();
+        });
+        button('撤回', () => actions.changeQueue('remove', { id, revision }));
+      }
+      return row;
+    }));
+  }
   let connections, focus = 0;
   function render(s) {
     const signature = JSON.stringify(s.connections);
@@ -197,7 +257,14 @@ function mount({ actions, read, listen, watch }) {
     if (input.value !== s.draft) { hideMenu(); input.value = s.draft; fitInput(); }
     output.hidden = !s.commandOutput;
     document.getElementById('slashText').textContent = s.commandOutput;
-    document.getElementById('send').disabled = s.busy;
+    const send = document.getElementById('send');
+    send.disabled = s.queueSaving || (s.busy && !s.queueReady);
+    send.textContent = s.queueReady ? '引导' : '发送';
+    followUp.hidden = !s.queueReady;
+    followUp.disabled = s.queueSaving;
+    if (s.queueReady) input.placeholder = 'Enter 引导当前任务，Alt + Enter 跟进，Shift + Enter 换行';
+    else if (!s.readOnlyDemo) input.placeholder = placeholder;
+    renderQueue(s);
     document.getElementById('stop').disabled = !s.busy;
     document.getElementById('status').textContent = s.status;
     if (s.focus !== focus) { focus = s.focus; input.focus?.({ preventScroll: true }); }

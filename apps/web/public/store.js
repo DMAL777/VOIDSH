@@ -4,6 +4,7 @@ function createStore() {
     session: '', sessionIds: [], pendingSessions: new Set(), sessionDates: new Map(), titles: new Map(),
     sessionCwds: new Map(), search: '', workspaces: [], selected: '', defaultCwd: '', managing: false,
     note: '', failed: false, ready: false, title: '', path: '',
+    queue: [], queueReady: false, queueSaving: false, queueError: '',
     busy: false, commandOutput: '', draft: '', status: '空闲', connection: '', connections: [], readOnlyDemo: false,
     follow: true, focus: 0, messages: [], hint: true, approvals: new Map(),
   };
@@ -39,7 +40,9 @@ function createStore() {
     },
     chat() {
       const { session, busy, draft, status, connection, connections, follow, focus, hint, messages, readOnlyDemo } = state;
-      return { commandOutput: state.commandOutput, session, busy, draft, status, connection, connections: connections.map(({ id, modelId }) => ({ id, modelId })),
+      return { queue: state.queue.map(item => ({ ...item })), queueReady: state.queueReady,
+        queueSaving: state.queueSaving, queueError: state.queueError,
+        commandOutput: state.commandOutput, session, busy, draft, status, connection, connections: connections.map(({ id, modelId }) => ({ id, modelId })),
         follow, focus, hint, readOnlyDemo, messages: messages.map(row => ({ ...row })) };
     },
     approval: () => Array.from(state.approvals.values(), row => JSON.parse(JSON.stringify(row))),
@@ -74,6 +77,9 @@ function createStore() {
     notify('chat');
     return row;
   }
+  function consumed(runId, id) {
+    return state.messages.some(row => row.addition && row.runId === runId && row.id === id);
+  }
   function history(messages) {
     state.commandOutput = "";
     blocks.clear();
@@ -82,10 +88,15 @@ function createStore() {
     state.hint = false;
     state.follow = true;
     const valid = new Set(messages.filter(m => m.role === 'assistant' && m.text.trim()).map(m => m.runId));
-    for (const { role, text, runStatus, stopReason, runId } of messages) {
+    for (const { role, text, runStatus, stopReason, runId, id, addition, previousReply } of messages) {
+      if (addition && consumed(runId, id)) continue;
+      const last = state.messages.at(-1);
+      if (addition && previousReply?.trim() && !(last?.role === 'assistant' && last.runId === runId && last.text === previousReply)) {
+        add('msg history-message', previousReply, { role: 'assistant', runId, runStatus });
+      }
       const noReply = role === 'user' && runId && runStatus === 'succeeded' && !valid.has(runId);
       add(role === 'assistant' ? 'msg history-message' : 'msg user history-message', text,
-        { role, runId, runStatus, stopReason, noReply });
+        { role, runId, runStatus, stopReason, noReply, id, addition });
     }
     notify('chat');
   }
@@ -112,6 +123,10 @@ function createStore() {
     state.hint = false;
     const message = `m:${e.messageId}`, tool = `c:${e.callId}`;
     switch (e.type) {
+      case 'queue_consumed':
+        state.queue = state.queue.filter(item => item.id !== e.id);
+        if (!consumed(e.runId, e.id)) add('msg user', e.text, { runId: e.runId, id: e.id, addition: e.mode });
+        break;
       case 'run_started': state.status = '运行中'; break;
       case 'message_start': block(message, 'msg', e); break;
       case 'text_delta': block(message, 'msg', e).text += e.delta; break;
@@ -170,5 +185,5 @@ function createStore() {
     }
     notify('chat');
   }
-  return { state, subscribe, notify, snapshots, status, begin, history, event, requestApproval };
+  return { state, subscribe, notify, snapshots, status, begin, history, consumed, event, requestApproval };
 }

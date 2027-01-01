@@ -304,6 +304,13 @@ html, body {
   margin-right: auto;
   width: 100%;
 }
+#queue { max-height: 20dvh; overflow: auto; }
+.queue-row { display: flex; gap: 6px; align-items: center; border-bottom: 1px solid var(--line); padding: 5px 0; font-size: 13px; }
+.queue-row span { color: var(--muted); }
+.queue-text { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+#queueError { color: var(--text); font-size: 13px; }
+#queueEditor:not([hidden]) { display: flex; align-items: center; gap: 6px; }
+#queueText { flex: 1; min-width: 0; font: inherit; max-height: 15dvh; }
 #input {
   display: block;
   width: 100%;

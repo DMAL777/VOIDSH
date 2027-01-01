@@ -23,7 +23,7 @@ export type PiExtension = (pi: ReturnType<typeof makeContext>['metadata'] & {
   exec: Exec;
   registerShortcut(key: string, spec: { description?: string; handler(ctx: PiContext): unknown }): void;
   registerMessageRenderer(type: string, fn: Renderer): void;
-  sendUserMessage(content: string): void;
+  sendUserMessage(content: string | {type:'text'; text:string}[], options?: {deliverAs?: 'steer'|'followUp'}): void;
   registerTool(tool: PiTool): void;
   registerFlag(name: string, spec: { type: 'string' | 'boolean'; default?: string | boolean; description?: string }): void;
   getFlag(name: string): string | boolean | undefined;
@@ -147,7 +147,14 @@ export async function openPi(extensions: readonly PiExtension[], tools: ToolDesc
         commands.set(name, { description: spec.description ?? key, handler: (_, ctx) => spec.handler(ctx) });
       },
       registerMessageRenderer(type, fn) { renderers.set(type, fn); },
-      sendUserMessage(text) {
+      sendUserMessage(content, options) {
+        if (typeof content !== 'string' && (!Array.isArray(content) || content.some(b => b?.type !== 'text' || typeof b.text !== 'string'))) {
+          throw Error('追加消息仅支持文本');
+        }
+        const text = typeof content === 'string' ? content : content.map(b => b.text).join('');
+        if (started && !closed && opts.enqueue && !opts.signal?.aborted) {
+          return opts.enqueue(text, options?.deliverAs ?? 'steer');
+        }
         if (typeof text !== 'string' || !info.idle || opts.signal) throw Error('仅支持网页命令生成文本草稿');
         ctx.ui.setEditorText(text);
       },

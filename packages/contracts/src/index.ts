@@ -96,7 +96,17 @@ export interface ToolResultBlock {
   content: string;
 }
 
+export interface QueuedInput {
+  id: string;
+  mode: 'steer' | 'followUp';
+  text: string;
+  revision: number;
+  state: 'pending' | 'delivering' | 'consumed' | 'undelivered';
+}
+
 export interface ChatMessage {
+  addition?: QueuedInput['mode'];
+  previousReply?: string;
   id: string;
   role: "user" | "assistant" | "system";
   runId?: RunId;
@@ -126,6 +136,8 @@ export type AuthorizationDecision = "approved" | "denied" | "expired" | "mismatc
 
 /** 事件：宿主→WebUI 的唯一对外叙述，带递增序号，终态后拒收迟到写入。 */
 export type VshEvent =
+  | { type: 'queue_changed'; runId: RunId }
+  | { type: 'queue_consumed'; runId: RunId; id: string; mode: QueuedInput['mode']; text: string }
   | { type: "run_started"; runId: RunId; sessionId: SessionId }
   | { type: "run_status"; runId: RunId; status: RunStatus }
   | { type: "message_start"; runId: RunId; messageId: string }
@@ -198,6 +210,7 @@ export interface BootstrapResponse extends ResourceSnapshot {
 export interface StartRunRequest { prompt: string; session?: SessionId; connection?: string }
 export interface DecisionRequest { decision: Extract<AuthorizationDecision, "approved" | "denied"> }
 export interface RunResponse {
+  queue: QueuedInput[];
   runId: RunId;
   status: RunStatus | null;
   events: SequencedEvent[];
@@ -213,6 +226,7 @@ export interface SessionSnapshot {
     runId: RunId;
     status: RunStatus;
     lastSeq: Seq;
+    queue: QueuedInput[];
     events: SequencedEvent[];
     pending: AuthorizationRequest[];
   }>;
@@ -232,6 +246,7 @@ export interface HttpResponses {
   history: { sessionId: SessionId; messages: HistoryMessage[] };
   snapshot: SessionSnapshot;
   startRun: { runId: RunId };
+  queue: { queue: QueuedInput[] };
   run: RunResponse;
   cancel: { cancelled: boolean };
   preview: { preview: string | null };
