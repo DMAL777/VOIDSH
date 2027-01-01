@@ -1,20 +1,26 @@
 # VoidSH｜新会话交接
 
-更新：2026-12-31 · [项目状态](STATUS.md) · [最新验证](PROGRESS.md#L1241)
+更新：2027-01-01 · [WebUI 接入指南](WEBUI-INTEGRATION.md) · [项目状态](STATUS.md) · [开发路线](../DEVELOPMENT.md)
 
-## 0. 当前交接
+## 0. 当前交接：独立会话整体重写 WebUI
 
-阶段 1D 已建立[上游升级检查与回滚流程](../MAINTENANCE.md)。1E 已接入工作区注册、分组及新会话绑定；未升级上游，未启动插件开发。
+当前产品代码基线 `4350a32`，不是下方旧阶段停点。先执行 `git status -sb` 和 `git log -5 --oneline`，以实际分支为准。此次只交接，**新版界面尚未开工**。不把旧任务单、旧审批或参考图当作新版设计要求。
 
-M0 已封板，1E 之前的产品代码为阶段 1C-R2 `683d520`。本地精简前备份为 `backup/pre-slim-1231`（`94d09e6`）。接手先看 `git status -sb` 和 `git log -3 --oneline`，不要按旧任务单复工。
+### 可直接复制到新会话
 
-- **阶段 1A 已完成。** [SessionRepository](../packages/core/src/session-repository.ts) 全部返回 Promise，[SQLiteStore](../apps/host/src/session-store.ts) 按条追加和局部更新（自检 2、3）。旧 JSON 不迁移，存储位置见[开发路线](../DEVELOPMENT.md)。
-- **阶段 1B、1C 及两轮整改已完成。** 原生 WebUI 已接入共享契约、会话快照和审批续传，不要求迁移框架。最新审批置顶；浏览器恢复不等于宿主重启后继续执行。复验命令见[开发路线](../DEVELOPMENT.md)。
-- **下一步。** 试用[工作区](../DEVELOPMENT.md)分组、新建和重启恢复。已有会话切换目录只留给后续插件。日常试用同步记录会话恢复、审批、长文本问题。插件卸载与工具注册（9）留到阶段 2；设置和统计尚未开发。
-- **审批现状。** 负责人实测桌面文件修改触发列目录、读取、编辑、回读四次审批。当前只批准单次操作；会话级目录授权仅为建议，未实现。联接展开和新建路径已用两条自动化测试验证。
-- **运行与分工。** 配好本机模型和独立工作根后，在 PowerShell 用 `pnpm.cmd host`，默认 http://127.0.0.1:8787/ 。主程直接修改核心，不再给本地模型派核心补丁。遵循[开发路线](../DEVELOPMENT.md)和[维护规范](../MAINTENANCE.md)，同一问题两轮未解决就停。
+```text
+在 H:\Voidsh 进行 VoidSH WebUI 整体重写。先读 docs/SESSION-HANDOFF.md §0 和 docs/WEBUI-INTEGRATION.md，再核对 apps/web/public 下的 index.html、app.js、store.js、ui-plugins.js、views 和 tests/web-ui.test.ts。先列新版页面结构、五个槽位与现有动作的对应关系、确需补的接口和验收路径，再按本会话确认的设计分块实现。优先保留现有宿主、状态与事件链，不另做假后端，不碰日用会话和密钥。用隔离工作根和本机模拟模型联调。不要复用旧子代理或 fork。没有本轮明确要求不推送。
+```
 
-以下仅供追溯，旧分工、M0.5 和手工备份流程均不再执行。
+### 接手顺序
+
+1. **跑起来**：[隔离启动与本机模拟](WEBUI-INTEGRATION.md#1-在隔离环境看到改动)。源码宿主和 `pnpm.cmd host` 的裁剪产物不同，修改后核对实际访问端口。先跑 `node --test tests/web-ui.test.ts`。
+2. **明确边界**：原生同源页面，外壳负责连接、会话与恢复；五个槽位是 workspace、sessions、chat、approval、settings。先对照 [快照](../apps/web/public/store.js#L31-L50) 和 [动作](../apps/web/public/app.js#L1104-L1137)。改内置视图直接改对应 HTML、CSS 和 mount；可撤销原型走 `window.VoidSH.register`，分类和命令分别用 `registerSettingsPage`、`registerCommand`。示例与静态资源双清单见接入指南。
+3. **保留行为**：工作区绑定、按会话选模型、后台并行、标签页恢复、草稿隔离、引导/跟进、审批预览、停止与重连、斜杠命令、设置脏态和密钥不回读。不要拿全局 busy 禁掉切会话，也不能删除当前模型后静默换供应商。见 [模型设置](MODEL-SETTINGS.md)、[Pi 适配](PI-COMPAT.md)。
+4. **最新变化**：`4e60431` 增加后台并行及恢复隔离；`4350a32` 增加大输出卸载、临时计量、检查点和可选整理工具。计量附注不是 UI 数据接口；工具列表按实际能力渲染，不硬编码四项。见 [上下文说明](CONTEXT-WORKSPACE.md)。
+5. **交付**：先做行为回归，再做真实桌面/窄屏交互和裁剪产物验证。代码基线 `pnpm.cmd check:full` 为主测试 661 通过、2 跳过，独立产物 18 通过。仅为改版前基线，不代表新版已验收。
+
+以下仅供追溯，不执行旧启动指令。
 
 ## 历史交接：原 M0 暂停前记录（已被 §0 取代）
 
