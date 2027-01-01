@@ -1,3 +1,4 @@
+import { openPi, type PiExtension, type PiRun } from './adapters/pi-events.ts';
 /**
  * Cordis 服务：VoidSH 运行时的组合根。
  *
@@ -66,6 +67,7 @@ export interface RuntimeConfig {
   /** 仅供可信装配端注入，不从网页、模型或会话数据解析。 */
   plugins?: PluginConfig;
   services?: ServiceOverrides;
+  piExtensions?: readonly PiExtension[];
   policy?: PolicyFactory | false;
   files?: false;
   fileDiscovery?: boolean;
@@ -118,6 +120,7 @@ export class VshRuntime extends Service {
   /** 已随所属上下文释放：dispose 幂等、startRun 拒绝旧引用重启。 */
   private disposed = false;
 
+  private piCommands: { name: string; description: string }[] = [];
   private readonly config: RuntimeConfig;
 
   // 约定：不用 TS 参数属性（strip-only 不支持），见 docs/PROGRESS.md §3 D5。
@@ -126,7 +129,8 @@ export class VshRuntime extends Service {
     if (config.readOnlyDemo && config.plugins && Object.keys(config.plugins.catalog).length) {
       throw new Error("只读演示不允许附加插件");
     }
-    this.config = config;
+    if (config.piExtensions?.length && (config.policy === false || config.readOnlyDemo)) throw new Error('Pi 扩展需要标准审批宿主');
+    this.config = config.piExtensions ? { ...config, piExtensions: config.piExtensions.slice() } : config;
     this.services = createBuiltinRegistry(config.services, ctx);
     try {
       this.policy = attachPolicy(this.runs, config.policy, ctx);
@@ -157,6 +161,10 @@ export class VshRuntime extends Service {
       throw error;
     }
     this.ready = this.restore().then(async () => {
+      if (!this.disposed && this.config.piExtensions?.length) {
+        const probe = await openPi(this.config.piExtensions, this.resources.tools, '', this.defaultCwd, true);
+        try { this.piCommands = probe.list(); } finally { await probe.close(); }
+      }
       if (!this.disposed && config.plugins) await this.profiles!.switch(config.plugins.initial);
     }).catch(error => { this.dispose(); throw error; });
     this.ctx.effect(() => () => this.dispose());
@@ -239,8 +247,17 @@ export class VshRuntime extends Service {
     return this.sessions.createSession(this.newSessionId(), workspaceId);
   }
 
+  async piCommand(session: string, name: string, args: string) {
+    await this.ready;
+    if (this.disposed || !this.piCommands.some(c => c.name === name)) throw new Error('未知扩展命令');
+    const cwd = await this.sessions.sessionCwd(session) ?? this.defaultCwd;
+    this.workspacePolicy.assertSafe(cwd);
+    const pi = await openPi(this.config.piExtensions!, this.resources.tools, session, cwd);
+    try { return await pi.command(name, args); } finally { await pi.close(); }
+  }
+
   resourceSnapshot(): ResourceSnapshot {
-    return { ...this.profiles?.info(), revision: this.resources.revision, connections: this.connections(),
+    return { ...(this.piCommands.length ? { piCommands: structuredClone(this.piCommands) } : {}), ...this.profiles?.info(), revision: this.resources.revision, connections: this.connections(),
       tools: this.resources.tools.map(tool => tool.name), readOnlyDemo: !!this.config.readOnlyDemo };
   }
 
@@ -356,22 +373,28 @@ export class VshRuntime extends Service {
       this.registerTools(dispatcher, [cwd]);
     }
     const lease = this.profiles?.acquire();
+    let pi: PiRun | undefined;
     let handedOff = false;
     try {
       if (lease) dispatcher = lease.generation.bind(dispatcher);
-      const result = await this.launch(runId, session, controller, connectionId, dispatcher, prompt, cwd, () => lease?.release());
+      if (this.config.piExtensions?.length) pi = await openPi(this.config.piExtensions, dispatcher.descriptors(), session, cwd ?? this.defaultCwd);
+      const result = await this.launch(runId, session, controller, connectionId, dispatcher, prompt, cwd, () => {
+        void pi?.close(); lease?.release();
+      }, pi);
       handedOff = true;
       return result;
     } finally {
-      if (!handedOff) lease?.release();
+      if (!handedOff) { await pi?.close(); lease?.release(); }
     }
   }
 
   private async launch(runId: RunId, session: SessionId, controller: AbortController, connectionId: string,
-    dispatcher: ToolDispatcher<AuthorizationRequest>, prompt: string, cwd: string | undefined, release: () => void): Promise<RunId> {
+    dispatcher: ToolDispatcher<AuthorizationRequest>, prompt: string, cwd: string | undefined, release: () => void, pi?: PiRun): Promise<RunId> {
+    let systemPrompt = buildSystemPrompt(dispatcher, this.config.systemPrompt, cwd, !!this.policy);
+    if (pi) systemPrompt = await pi.prepare(prompt, systemPrompt);
     let engine: Engine;
     try {
-      engine = this.services.get("engine")(this.enginePorts(runId, controller.signal, connectionId, dispatcher));
+      engine = this.services.get("engine")(this.enginePorts(runId, controller.signal, connectionId, dispatcher, pi));
     } catch (error) {
       controller.abort();
       throw error;
@@ -410,7 +433,7 @@ export class VshRuntime extends Service {
     // 运行在后台进行；终态由 finish 唯一确定（终态之后的写入会被 registry 拒收）。
     void engine
       .run({ runId, sessionId: session, prompt, ...context,
-        systemPrompt: buildSystemPrompt(dispatcher, this.config.systemPrompt, cwd, !!this.policy),
+        systemPrompt,
       }, controller.signal)
       .then((outcome: RunOutcome) => {
         // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
@@ -569,11 +592,12 @@ export class VshRuntime extends Service {
     }
   }
 
-  private enginePorts(runId: RunId, signal: AbortSignal, connectionId: string, dispatcher: ToolDispatcher<AuthorizationRequest>): EnginePorts {
+  private enginePorts(runId: RunId, signal: AbortSignal, connectionId: string, dispatcher: ToolDispatcher<AuthorizationRequest>, pi?: PiRun): EnginePorts {
     // 网关的具体失败码只经这个闭包交给本次 run 的引擎；run 之间互不共享。
     const resources = this.resources;
     // 工作区可重新装配工具，描述与执行必须取自同一份运行级注册表。
-    const descriptors = structuredClone(dispatcher.descriptors());
+    const descriptors = structuredClone(dispatcher.descriptors()).filter(t => !pi || pi.visible(t.name));
+    const ready = new Set<string>();
     let gatewayFailure: VshErrorCode | undefined;
     return {
       emit: (event) => this.publish(event),
@@ -589,17 +613,40 @@ export class VshRuntime extends Service {
       beforeToolCall: async (r, id, tool, args, waitSignal) => {
         const combined = AbortSignal.any([signal, waitSignal]);
         try {
+          if (pi) {
+            const allowed = r === runId && await pi.check(id, tool, args, async title => {
+              const policy = this.policy!;
+              const request = policy.interceptor.request({ runId, callId: `pi-${randomUUID()}`, operation: `pi.${tool}`,
+                capability: 'pi.approval', external: true, normalizedTarget: `Pi / ${tool}` }, args);
+              if (!request) return false;
+              const blocked = await resolveCall(request, combined, state => this.changeStatus(r, state),
+                req => policy.waitForAuthorization(req, runId, combined, args, {
+                  preview: () => `Pi 扩展 · 仅允许一次，仍须通过宿主策略
+${title.slice(0, 2048)}
+${JSON.stringify(args).slice(0, 8192)}`,
+                }), (key, decision) => policy.settle(r, key, decision));
+              return !blocked;
+            }, combined);
+            if (!allowed) return { block: true, reason: 'Pi 扩展未允许此次操作' };
+          }
           const request = await dispatcher.prepareCall(r, id, tool, args, combined);
           const policy = this.policy;
           if (!policy) return undefined;
-          return await resolveCall(request, combined, state => this.changeStatus(r, state),
+          const blocked = await resolveCall(request, combined, state => this.changeStatus(r, state),
             req => policy.waitForAuthorization(req, runId, combined, args, dispatcher),
             (requestId, decision) => policy.settle(r, requestId, decision));
+          if (pi && !blocked) ready.add(id);
+          return blocked;
         } catch {
           return { block: true, reason: "工具调用准备失败，操作未执行" };
         }
       },
-      runTool: (r, callId, tool, args, toolSignal) => dispatcher.execute(r, callId, tool, args, AbortSignal.any([signal, toolSignal])),
+      runTool: async (r, callId, tool, args, toolSignal) => {
+        if (pi && (r !== runId || !ready.delete(callId) || !pi.consume(callId, tool, args))) {
+          return { callId, ok: false, content: 'Pi 扩展未授权或参数发生变化', errorCode: 'VSH_E_POLICY_DENIED' as const };
+        }
+        return dispatcher.execute(r, callId, tool, args, AbortSignal.any([signal, toolSignal]));
+      },
       status: (status) => this.changeStatus(runId, status),
     };
   }

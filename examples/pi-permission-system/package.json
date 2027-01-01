@@ -1,0 +1,17 @@
+{
+  "name": "voidsh-pi-permission-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node --import tsx start.mjs",
+    "test": "node --import tsx ../../tests/pi-permissions.mjs ./node_modules/pi-permission-system/index.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "0.80.3",
+    "@earendil-works/pi-coding-agent": "0.80.3",
+    "@earendil-works/pi-tui": "0.80.3",
+    "@sinclair/typebox": "0.34.49",
+    "pi-permission-system": "0.8.0",
+    "tsx": "^4.20.0"
+  }
+}

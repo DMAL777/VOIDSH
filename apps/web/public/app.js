@@ -818,6 +818,13 @@ async function boot() {
     state.ready = true;
     state.readOnlyDemo = !!body.readOnlyDemo;
     showProfile(body);
+    for (const { name, description } of body.piCommands ?? []) {
+      if (commands.get(name)) continue;
+      commands.registerCommand(name, { description: `Pi · ${description}`, async handler(args, { session }) {
+        const result = await api('/api/pi/command', { method: 'POST', body: JSON.stringify({ session, name, args }) });
+        return result.text;
+      } });
+    }
     state.session = body.initialSessionId;
     state.defaultCwd = body.defaultCwd ?? "";
     syncWorkspaces(body.workspaces);

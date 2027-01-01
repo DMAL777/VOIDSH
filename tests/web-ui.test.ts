@@ -38,7 +38,7 @@ interface HttpHost {
   stop(): Promise<void>;
 }
 
-async function startHttpHost(options: { modelId?: string; profiles?: boolean } = {}): Promise<HttpHost> {
+async function startHttpHost(options: { modelId?: string; profiles?: boolean; pi?: boolean } = {}): Promise<HttpHost> {
   const server = createMockServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const mockPort = (server.address() as AddressInfo).port;
@@ -59,6 +59,9 @@ async function startHttpHost(options: { modelId?: string; profiles?: boolean } =
   await ctx.plugin((nested) => {
     runtime = new VshRuntime(nested as never, {
       connection,
+      ...(options.pi ? { piExtensions: [pi => { pi.registerCommand('sample-pi', {
+        description: '测试命令', handler(args, ctx) { ctx.ui.notify(`Pi ${args}`); },
+      }); }] } : {}),
       ...(options.profiles ? { plugins: { initial: 'default', catalog: {}, profiles: {
         default: { plugins: [] }, chat: { plugins: [], tools: [] },
       } } } : {}),
@@ -2402,5 +2405,22 @@ test('斜杠命令：键盘补全、模型候选、插件撤销和转义发送',
     await send('//help'); assert.equal(submitAttempts(page), 1);
     assert.equal(JSON.parse(page.attempts.find(a => a.path === '/api/runs')!.body).prompt, '/help');
     closeStreams(page);
+  } finally { await h.stop(); }
+});
+
+
+test('Pi 命令由宿主鉴权，网页补全后执行且不发送给模型', async () => {
+  const h = await startHttpHost({ pi: true });
+  try {
+    const session = await h.loadPage();
+    const page = await loadPage(h,session);
+    const input = page.byId.get('input')!;
+    input.value = '/sample'; input.dispatch('input');
+    assert.equal(page.byId.get('slashMenu')!.children.length, 1);
+    input.value = '/sample-pi 测试'; input.dispatch('input'); pressEnter(input);
+    await page.settle(100);
+    assert.equal(page.byId.get('slashText')!.textContent, 'Pi 测试');
+    assert.equal(submitAttempts(page), 0);
+    assert.equal((await h.call('/api/pi/command', { method: 'POST', cookie:session.cookie, body:'{}' })).status,401);
   } finally { await h.stop(); }
 });

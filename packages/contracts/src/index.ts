@@ -177,6 +177,7 @@ export interface EgressRecord {
 
 export type ConnectionSummary = Pick<ModelConnectionSpec, "id" | "baseUrl" | "modelId" | "credentialRef">;
 export interface ResourceSnapshot {
+  piCommands?: { name: string; description: string }[];
   profile?: string;
   profiles?: string[];
   connections: ConnectionSummary[];
@@ -222,6 +223,7 @@ export interface HttpResponses {
   session: { connections: ConnectionSummary[] };
   connections: { connections: ConnectionSummary[] };
   reload: ResourceSnapshot;
+  piCommand: { text: string };
   egress: { egress: readonly EgressRecord[] };
   workspaces: { workspaces: WorkspaceSummary[]; workspaceId?: string };
   createSession: { session: SessionMetadata };

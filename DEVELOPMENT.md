@@ -67,7 +67,32 @@ const dispose = window.VoidSH.registerCommand('where', {
 // 插件卸载时调用 dispose()
 ```
 
-该接口只适用于同源网页插件，不加载 Pi 终端扩展。网页调用宿主接口仍受原有鉴权和参数检查约束。
+`window.VoidSH.registerCommand` 只适用于同源网页插件。宿主还可以预加载可信 Pi 事件扩展，网页通过带鉴权的 `POST /api/pi/command` 调用已登记的命令。网页同名命令优先。
+
+## 试用 Pi 权限扩展
+
+默认宿主不加载第三方扩展。已安装项目依赖后，在仓库根目录执行以下命令。首次安装只影响[独立示例](examples/pi-permission-system/package.json)，已安装时可以跳过第一行。启动前确保原宿主没有占用同一个端口或数据库。
+
+```bash
+npm --prefix examples/pi-permission-system ci --ignore-scripts
+npm --prefix examples/pi-permission-system test
+npm --prefix examples/pi-permission-system start
+```
+
+[示例入口](examples/pi-permission-system/start.mjs)沿用宿主的模型、工作区和端口环境变量，默认地址 `http://127.0.0.1:8787`。真实扩展 `pi-permission-system@0.8.0` 使用自己的配置，默认全局策略在 `~/.pi/agent/pi-permissions.jsonc`。可以把 `PI_CODING_AGENT_DIR` 和 `PI_PERMISSION_SYSTEM_POLICY_AGENT_DIR` 指向同一个独立的绝对目录。项目策略位于当前会话工作目录下的 `.pi/agent/pi-permissions.jsonc`。建议在临时工作区先试以下规则。
+
+```json
+{
+  "defaultPolicy": { "tools": "ask", "bash": "deny", "mcp": "ask", "skills": "ask", "special": "ask" },
+  "tools": { "read": "allow", "write": "ask", "edit": "deny" }
+}
+```
+
+生成工具清单时，扩展只能减少可用工具。`write` 的扩展询问在审批卡中显示为 `pi.write`，选择允许一次后，原生 `write` 仍要独立审批。任一层拒绝、超时或取消都会拦截。`/tools` 展示宿主资源快照，模型实际可用工具还受本轮扩展过滤。`/permission-system` 命令已注册，原包的配置面板需要终端 TUI，网页中会提示该限制。网页不会写入永久授权。
+
+[事件适配器](apps/host/src/adapters/pi-events.ts)接受 `RuntimeConfig.piExtensions` 或由可信入口调用 `preloadPiExtension`。启动时探测命令，每次运行或命令新建扩展实例，结束后通知关闭。已接入 `session_start`、`resources_discover`、`input`、`before_agent_start`、`tool_call`、`session_shutdown` 和命令文本反馈。`input` 只允许继续，其他结果中止本次请求。`sessionManager` 提供会话 ID，不提供 Pi 历史树或会话文件。工具询问支持 `ui.confirm` 与含 `Allow Once` 的 `ui.select`，不支持通用终端控件、任意选项和跨轮授权记忆。仅注册工具的扩展可继续走 `adaptPiPlugin`，不支持将工具注册和事件混在同一入口。
+
+第三方代码与宿主同进程，能直接访问文件和环境变量。双层审批只约束宿主调度的工具调用。只加载已审阅的可信扩展，浏览器不能指定模块路径。只读演示和关闭原生策略的宿主不接受事件扩展。[真实扩展验收](tests/pi-permissions.mjs)使用临时策略与本地模拟模型，不改个人配置。
 
 ## 默认工具
 

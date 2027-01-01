@@ -833,3 +833,55 @@ test('Bash 错误输出、截断、超时与取消', { skip: !bash, timeout: 150
   setTimeout(() => c.abort(), 150);
   assert.equal((await running).errorCode, 'VSH_E_ENGINE_CANCELLED');
 });
+
+
+test('Pi 事件扩展按运行过滤工具，许可绑定参数且仅执行一次', async () => {
+  const seen: string[] = [];
+  const h = await startHost({ piExtensions: [pi => {
+    pi.on('session_start', (_, ctx) => { seen.push(ctx.sessionManager.getSessionId()); });
+    pi.on('before_agent_start', () => { pi.setActiveTools(['read', 'write', 'unknown']); });
+    pi.on('tool_call', event => event.toolName === 'write' ? { block: true } : {});
+    pi.on('session_shutdown', (_, ctx) => { seen.push('close-' + ctx.sessionManager.getSessionId()); });
+  }], services: { engine: ports => ({ abort() {}, async run({ runId }, signal) {
+    assert.deepEqual(ports.toolDescriptors().map(t => t.name), ['read','write']);
+    const args = { path: 'demo.txt' };
+    for (const name of ['edit','write']) {
+      assert.ok(await ports.beforeToolCall(runId, name, name, args, signal));
+      assert.equal((await ports.runTool(runId, name, name, args, signal)).ok, false);
+    }
+    for (const id of ['change','once']) {
+      assert.equal(await ports.beforeToolCall(runId, id, 'read', args, signal), undefined);
+      const result = await ports.runTool(runId, id, 'read', id === 'once' ? args : {path:'other.txt'}, signal);
+      assert.equal(result.ok, id === 'once');
+      assert.equal((await ports.runTool(runId, id, 'read', args, signal)).ok, false);
+    }
+    return { status:'succeeded', text:'done' };
+  } }) } });
+  try {
+    writeFileSync(path.join(h.scratch, 'demo.txt'), 'ok');
+    const ids = await Promise.all(['a','b'].map(s => h.runtime.startRun('test',s)));
+    for (const id of ids) assert.equal(await waitTerminal(h.runtime, id), 'succeeded');
+    assert.deepEqual(seen.filter(Boolean).filter(x => x !== 'close-').sort(), ['a','b','close-a','close-b']);
+  } finally { await h.stop(); }
+});
+
+test('Pi 询问只授予一次，原生审批仍独立，取消后不留待决', async () => {
+  const h = await startHost({ piExtensions: [pi => {
+    pi.on('tool_call', async (_, ctx) => ({ block: !await ctx.ui.confirm('审核', '本次写入') }));
+  }] });
+  try {
+    const id = await h.runtime.startRun('test', 'demo', 'local-mock-tool');
+    for (const name of ['pi.write', 'write']) {
+      const end = Date.now() + 4000;
+      while (!h.runtime.pendingAuthorizations(id).length && Date.now() < end) await new Promise(r => setTimeout(r, 5));
+      const req = h.runtime.pendingAuthorizations(id)[0]!;
+      assert.equal(req.operation, name);
+      if (name === 'pi.write') {
+        assert.match(h.runtime.authorizationPreview(req.id)!, /本次写入/);
+        assert.ok(h.runtime.decide(req.id, 'approved'));
+      } else assert.ok(h.runtime.cancel(id));
+      assert.equal(h.runtime.decide(req.id, 'approved'), false);
+    }
+    assert.deepEqual(h.runtime.pendingAuthorizations(id), []);
+  } finally { await h.stop(); }
+});

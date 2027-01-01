@@ -97,6 +97,14 @@ export class HostHttp {
       } catch { return invalid(); }
       return json(200, { workspaces: await this.workspaceList(), ...(workspaceId ? { workspaceId } : {}) } satisfies HttpResponses["workspaces"]);
     }
+    if (url.pathname === '/api/pi/command' && req.method === 'POST') {
+      if (!this.authorized(req)) return json(401, { error: 'VSH_E_HOST_UNAUTHENTICATED' });
+      const { session, name, args } = await readJson(req);
+      if (typeof session !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(session) || typeof name !== 'string' ||
+          typeof args !== 'string' || args.length > 16384) return json(400, { error: 'VSH_E_TOOL_FAILED' });
+      try { return json(200, { text: await this.runtime.piCommand(session, name, args) }); }
+      catch { return json(400, { error: 'VSH_E_TOOL_FAILED' }); }
+    }
     if (url.pathname === "/api/profiles/switch" && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });
       const { name } = await readJson(req);

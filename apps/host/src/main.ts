@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { Context } from "@deepseek-ai/cordis";
 import type { ModelConnectionSpec } from "@voidsh/contracts";
 import { HostHttp } from "./http.ts";
+import { preloadedPiExtensions } from './adapters/pi-events.ts';
 import { VshRuntime } from "./runtime.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -144,6 +145,7 @@ const ctx = new Context();
 let runtime: VshRuntime | undefined;
 await ctx.plugin((nested: Context) => {
   runtime = new VshRuntime(nested, {
+    piExtensions: preloadedPiExtensions(),
     connection,
     extraConnections: demoReadonly ? [] : scenarios,
     readOnlyDemo: demoReadonly,
