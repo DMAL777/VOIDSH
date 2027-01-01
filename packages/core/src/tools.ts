@@ -14,7 +14,7 @@ export interface ToolExecutionContext {
 export type ToolExecutor = (
   args: Record<string, unknown>,
   ctx: ToolExecutionContext,
-) => Promise<{ ok: boolean; content: string; summary?: string; errorCode?: VshErrorCode }>;
+) => Promise<{ ok: boolean; content: string; details?: unknown; summary?: string; errorCode?: VshErrorCode }>;
 
 /** 从参数里取规范化目标；工具实现必须复用同一口径，否则调用摘要会漂移。 */
 export type TargetResolver = (args: Record<string, unknown>) => string;
@@ -37,6 +37,7 @@ export interface DispatchResult {
   callId: CallId;
   ok: boolean;
   content: string;
+  details?: unknown;
   errorCode?: VshErrorCode;
   denied?: Capability | VshErrorCode;
 }
@@ -215,6 +216,7 @@ export class ToolDispatcher<T = unknown> {
         callId,
         ok: result.ok,
         content: result.content,
+        ...(result.details !== undefined ? { details: result.details } : {}),
         ...(result.errorCode ? { errorCode: result.errorCode, denied: result.errorCode } : {}),
       };
     } catch (error) {

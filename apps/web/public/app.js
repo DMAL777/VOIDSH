@@ -473,7 +473,8 @@ async function runCommand(text) {
   try {
     const result = await command.handler(args.trim(), Object.freeze({ session, connection: state.connection }));
     if (version !== inputEditVersion) return;
-    state.draft = '';
+    state.draft = session === state.session && typeof result?.editor === 'string' ? result.editor : '';
+    if (typeof result?.text === 'string' && session === state.session) state.commandOutput = result.text;
     if (typeof result === 'string' && session === state.session) state.commandOutput = result;
     focusComposer();
   } catch (error) {
@@ -818,12 +819,21 @@ async function boot() {
     state.ready = true;
     state.readOnlyDemo = !!body.readOnlyDemo;
     showProfile(body);
-    for (const { name, description } of body.piCommands ?? []) {
+    for (const { name, description, shortcut } of body.piCommands ?? []) {
       if (commands.get(name)) continue;
       commands.registerCommand(name, { description: `Pi · ${description}`, async handler(args, { session }) {
-        const result = await api('/api/pi/command', { method: 'POST', body: JSON.stringify({ session, name, args }) });
-        return result.text;
+        const version = inputEditVersion;
+        const result = await api('/api/pi/command', { method: 'POST', body: JSON.stringify({ session, name, args, connection: state.connection }) });
+        if (result.connection && session === state.session && version === inputEditVersion) selectConnection(result.connection);
+        if (result.destination && session === state.session && version === inputEditVersion) await openSession(result.destination);
+        return result;
       } });
+      if (shortcut) window.addEventListener('keydown', event => {
+        if (event.isComposing || event.repeat || event.defaultPrevented || executingCommand || switching || state.busy || state.draft) return;
+        const keys = shortcut.split('+');
+        if (keys.pop() !== event.key.toLowerCase() || ['ctrl','alt','meta','shift'].some(k => keys.includes(k) !== !!event[k+'Key'])) return;
+        event.preventDefault(); void runCommand('/' + name);
+      });
     }
     state.session = body.initialSessionId;
     state.defaultCwd = body.defaultCwd ?? "";

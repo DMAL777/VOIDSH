@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test:compat": "node --import tsx check-api.mjs && node --import tsx compat.mjs",
     "start": "node --import tsx start.mjs",
     "test": "node --import tsx ../../tests/pi-permissions.mjs ./node_modules/pi-permission-system/index.ts"
   },

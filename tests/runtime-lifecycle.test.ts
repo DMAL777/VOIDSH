@@ -885,3 +885,136 @@ test('Pi 询问只授予一次，原生审批仍独立，取消后不留待决',
     assert.deepEqual(h.runtime.pendingAuthorizations(id), []);
   } finally { await h.stop(); }
 });
+
+
+test('Pi 混合扩展按会话保留条目，注册工具必须获宿主批准', async () => {
+  let executed = 0, updates = 0;
+  const h = await startHost({ piFlags: { sample: true }, piExtensions: [pi => {
+    pi.registerFlag('sample', { type: 'boolean', default: false });
+    pi.registerCommand('meta', { handler(args, ctx) {
+      if (args) { pi.setSessionName(args); pi.appendEntry('note', 42); }
+      const leaf = ctx.sessionManager.getLeafEntry();
+      if (leaf) pi.setLabel(leaf.id, '标签');
+      ctx.ui.setEditorText('草稿');
+      return [pi.getFlag('sample'), pi.getSessionName(), leaf?.data, ctx.sessionManager.getTree()[0]?.label].join('/');
+    } });
+    pi.on('tool_execution_update', () => { updates++; });
+    pi.registerTool({ name: 'sample', description: '示例', parameters: { type: 'object', properties: {} },
+      async execute(_, args, signal, update, ctx) {
+        assert.equal(ctx.sessionManager.getSessionName(), '测试');
+        executed++; update({ content: [] }); return { content: [{ type: 'text', text: 'OK' }] };
+      } });
+  }], services: { engine: ports => ({ abort() {}, async run({ runId }, signal) {
+    assert.ok(ports.toolDescriptors().some(t => t.name === 'sample'));
+    const blocked = await ports.beforeToolCall(runId, 'id', 'sample', {}, signal);
+    const result = await ports.runTool(runId, 'id', 'sample', {}, signal);
+    assert.equal(result.ok, !blocked);
+    return { status:'succeeded', text:'done' };
+  } }) } });
+  try {
+    assert.deepEqual(await h.runtime.piCommandResult('a','meta','测试'), { editor:'草稿', text:'true/测试/42/标签' });
+    assert.equal(await h.runtime.piCommand('a','meta',''), 'true/测试/42/标签');
+    assert.equal(await h.runtime.piCommand('b','meta',''), 'true///');
+    for (const decision of ['denied','approved'] as const) {
+      const id = await h.runtime.startRun('hello','a');
+      const end = Date.now() + 3000;
+      while (!h.runtime.pendingAuthorizations(id).length && Date.now() < end) await new Promise(r => setTimeout(r, 5));
+      const req = h.runtime.pendingAuthorizations(id)[0]!;
+      assert.equal(req.operation, 'sample'); assert.ok(h.runtime.decide(req.id, decision));
+      assert.equal(await waitTerminal(h.runtime,id), 'succeeded');
+      assert.equal(executed, decision === 'approved' ? 1 : 0);
+    }
+    assert.equal(updates, 1);
+  } finally { await h.stop(); }
+});
+
+test('Pi 真实引擎发送请求、轮次、消息和结果事件，保留原始用户记录', async () => {
+  const seen: string[] = [];
+  const expected = ['before_provider_request','after_provider_response','agent_start','agent_end','turn_start','turn_end','message_start','message_update','message_end','tool_execution_start','tool_execution_end','tool_result','context'];
+  const h = await startHost({ piExtensions: [pi => {
+    pi.on('input', () => ({ action:'transform', text:'改写后' }));
+    for (const key of expected) pi.on(key, e => { seen.push(key);
+      if (key === 'context') { if (JSON.stringify(e.messages).includes('经过结果钩子')) seen.push('结果已传回'); return { messages: e.messages }; }
+      if (key === 'before_provider_request') { assert.match(JSON.stringify(e.payload), /改写后/); return e.payload; }
+      if (key === 'tool_result') return { content: [{type:'text',text:'经过结果钩子'}] };
+    });
+  }] });
+  try {
+    const id = await h.runtime.startRun('原文','events','local-mock-tool');
+    const end = Date.now() + 4000;
+    while (!h.runtime.pendingAuthorizations(id).length && Date.now() < end) await new Promise(r => setTimeout(r, 5));
+    const req = h.runtime.pendingAuthorizations(id)[0];
+    assert.ok(req, seen.join(',')); h.runtime.decide(req.id, 'approved');
+    assert.equal(await waitTerminal(h.runtime, id), 'succeeded');
+    assert.deepEqual(expected.filter(k => !seen.includes(k)), []);
+    assert.ok(seen.includes('结果已传回'));
+    assert.match(JSON.stringify((await h.runtime.history('events'))[0]), /原文/);
+  } finally { await h.stop(); }
+});
+
+test('Pi exec 复用 Bash 审批且参数保持字面值', async () => {
+  const results: unknown[] = [];
+  const h = await startHost({ bash:true, piExtensions:[pi => {
+    pi.on('tool_call', async (_,ctx) => ({ block: !await ctx.ui.confirm('运行', '确认执行') }));
+    pi.on('agent_start', async () => {
+      try { results.push(await pi.exec('printf', ['%s',"a'b $USER"])); } catch { results.push('blocked'); }
+    });
+  }] });
+  try {
+    for (const decision of ['denied','approved'] as const) {
+      const id = await h.runtime.startRun('hi','exec');
+      for (const op of ['pi.bash','bash']) {
+        const end = Date.now() + 4000;
+        while (!h.runtime.pendingAuthorizations(id).length && Date.now() < end) await new Promise(r => setTimeout(r, 5));
+        const req = h.runtime.pendingAuthorizations(id)[0]!;
+        assert.equal(req.operation, op);
+        assert.ok(h.runtime.decide(req.id, op === 'bash' ? decision : 'approved'));
+      }
+      assert.equal(await waitTerminal(h.runtime,id),'succeeded');
+    }
+    assert.deepEqual(results,['blocked',{code:0,killed:false,stdout:"a'b $USER",stderr:''}]);
+  } finally { await h.stop(); }
+});
+
+test('Pi 快捷键、总线退订、消息渲染和切换前事件', async () => {
+  const h = await startHost({ piExtensions:[pi => {
+    pi.registerMessageRenderer('info', () => ({ render: () => ['文本组件'] }));
+    pi.on('session_before_switch', e => ({ cancel:e.reason === 'resume' }));
+    pi.registerShortcut('ctrl+alt+k', { async handler(ctx) {
+      let count=0;
+      const off=pi.events.on('event',()=>count++);
+      pi.events.emit('event',1); off(); pi.events.emit('event',2);
+      assert.equal(count,1);
+      pi.sendMessage({customType:'info',content:'原文',display:true});
+      pi.sendUserMessage('草稿');
+      assert.ok((await ctx.switchSession('a')).cancelled);
+      assert.equal((await ctx.newSession()).cancelled,false);
+    } });
+  }] });
+  try {
+    const value = await h.runtime.piCommandResult('a','key-ctrl-alt-k','');
+    assert.equal(value.text,'文本组件'); assert.equal(value.editor,'草稿');
+    assert.ok(value.destination && (await h.runtime.sessionList()).includes(value.destination));
+  } finally { await h.stop(); }
+});
+
+test('Pi 提供商只能映射已有模型，命令返回宿主连接 ID', async () => {
+  const seen: string[] = [];
+  const h = await startHost({ piExtensions: [pi => {
+    pi.on('model_select', () => { seen.push('model'); });
+    pi.on('thinking_level_select', () => { seen.push('thinking'); });
+    pi.registerCommand('pick', { async handler(_, ctx) {
+      assert.throws(() => pi.registerProvider('external', { baseUrl:'https://example.invalid' }));
+      pi.registerProvider('demo', { models:[{ id:'mock/tool' }] });
+      const model = ctx.modelRegistry.find('demo','mock/tool');
+      assert.ok(model && await pi.setModel(model));
+      pi.unregisterProvider('demo');
+      assert.equal(ctx.modelRegistry.find('demo','mock/tool'), undefined);
+      pi.setThinkingLevel('low');
+    } });
+  }] });
+  try {
+    assert.equal((await h.runtime.piCommandResult('demo','pick','')).connection,'local-mock-tool');
+    assert.deepEqual(seen,['model','thinking']);
+  } finally { await h.stop(); }
+});

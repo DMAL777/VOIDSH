@@ -77,7 +77,7 @@ export function bashTool(executable: string, cwd: string, credentials: readonly 
         clearTimeout(fallback);
         const summary = stopped || reason || `退出码 ${code}`;
         const ok = !stopped && code === 0;
-        resolve({ ok, summary, content: `${summary}\nstdout:\n${stdout()}\nstderr:\n${stderr()}`,
+        resolve({ ok, summary, details: { stdout: stdout(), stderr: stderr(), code: code ?? -1, killed: !!stopped }, content: `${summary}\nstdout:\n${stdout()}\nstderr:\n${stderr()}`,
           ...(!ok ? { errorCode: stopped === '已取消' ? 'VSH_E_ENGINE_CANCELLED' as const : 'VSH_E_TOOL_FAILED' as const } : {}) });
       }
       function stop(reason: string) {

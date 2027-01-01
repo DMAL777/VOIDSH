@@ -1,3 +1,4 @@
+import { PiSession } from './adapters/pi-session.ts';
 import { openPi, type PiExtension, type PiRun } from './adapters/pi-events.ts';
 /**
  * Cordis 服务：VoidSH 运行时的组合根。
@@ -67,6 +68,7 @@ export interface RuntimeConfig {
   /** 仅供可信装配端注入，不从网页、模型或会话数据解析。 */
   plugins?: PluginConfig;
   services?: ServiceOverrides;
+  piFlags?: Record<string, boolean | string>;
   piExtensions?: readonly PiExtension[];
   policy?: PolicyFactory | false;
   files?: false;
@@ -120,6 +122,9 @@ export class VshRuntime extends Service {
   /** 已随所属上下文释放：dispose 幂等、startRun 拒绝旧引用重启。 */
   private disposed = false;
 
+  private readonly piSessions = new Map<string, PiSession>();
+  private piTools: string[] = [];
+  private profileAllowed: ReadonlySet<string> | undefined;
   private piCommands: { name: string; description: string }[] = [];
   private readonly config: RuntimeConfig;
 
@@ -151,6 +156,7 @@ export class VshRuntime extends Service {
       this.reloadResources();
       if (config.plugins) {
         this.profiles = new ProfileManager(ctx, config.plugins, !!this.policy, (_, generation) => {
+          this.profileAllowed = generation.allowed;
           const tools = generation.bind(this.dispatcher).descriptors();
           this.resources = { ...this.resources, tools, revision: this.resources.revision + 1 };
         });
@@ -162,8 +168,8 @@ export class VshRuntime extends Service {
     }
     this.ready = this.restore().then(async () => {
       if (!this.disposed && this.config.piExtensions?.length) {
-        const probe = await openPi(this.config.piExtensions, this.resources.tools, '', this.defaultCwd, true);
-        try { this.piCommands = probe.list(); } finally { await probe.close(); }
+        const probe = await openPi(this.config.piExtensions, this.resources.tools, '', this.defaultCwd, true, { models: [...this.resources.models.values()], flags: this.config.piFlags ?? {} });
+        try { this.piCommands = probe.list(); this.piTools = probe.extra.map(t => t.name); } finally { await probe.close(); }
       }
       if (!this.disposed && config.plugins) await this.profiles!.switch(config.plugins.initial);
     }).catch(error => { this.dispose(); throw error; });
@@ -247,18 +253,45 @@ export class VshRuntime extends Service {
     return this.sessions.createSession(this.newSessionId(), workspaceId);
   }
 
+  private async piBindings(session: string, connection = this.config.connection.id) {
+    const history = await this.sessions.history(session);
+    const state = this.piSessions.get(session) ?? new PiSession();
+    this.piSessions.set(session, state);
+    return { session: state, history, flags: this.config.piFlags ?? {}, models: [...this.resources.models.values()],
+      current: this.resources.models.get(connection) ?? this.gateway.buildModel(connection) };
+  }
+
   async piCommand(session: string, name: string, args: string) {
+    return (await this.piCommandResult(session, name, args)).text;
+  }
+
+  async piCommandResult(session: string, name: string, args: string, currentConnection?: string) {
     await this.ready;
     if (this.disposed || !this.piCommands.some(c => c.name === name)) throw new Error('未知扩展命令');
     const cwd = await this.sessions.sessionCwd(session) ?? this.defaultCwd;
     this.workspacePolicy.assertSafe(cwd);
-    const pi = await openPi(this.config.piExtensions!, this.resources.tools, session, cwd);
-    try { return await pi.command(name, args); } finally { await pi.close(); }
+    let destination: string | undefined;
+    const bindings = await this.piBindings(session, currentConnection);
+    const pi = await openPi(this.config.piExtensions!, this.resources.tools, session, cwd, false, {
+      ...bindings, ...(this.profileAllowed ? { allowed: this.profileAllowed } : {}),
+      switchSession: async id => {
+        if (destination || (id !== undefined && !(await this.sessionList()).includes(id))) return false;
+        destination = id ?? (await this.createSession()).id;
+        return true;
+      }, reload: () => this.reloadResources(),
+    });
+    try {
+      const text = await pi.command(name, args);
+      const selected = pi.info.model;
+      const connection = selected && (selected.id !== bindings.current.id || selected.baseUrl !== bindings.current.baseUrl) ? [...this.resources.models].find(([,m]) =>
+        m.id === selected.id && m.provider === selected.provider && m.baseUrl === selected.baseUrl)?.[0] : undefined;
+      return { text, ...(connection ? { connection } : {}), ...(destination ? { destination } : {}), editor: pi.info.editor?.slice(0, 65536) };
+    } finally { await pi.close(); }
   }
 
   resourceSnapshot(): ResourceSnapshot {
     return { ...(this.piCommands.length ? { piCommands: structuredClone(this.piCommands) } : {}), ...this.profiles?.info(), revision: this.resources.revision, connections: this.connections(),
-      tools: this.resources.tools.map(tool => tool.name), readOnlyDemo: !!this.config.readOnlyDemo };
+      tools: [...this.resources.tools.map(tool => tool.name), ...this.piTools.filter(name => !this.profileAllowed || this.profileAllowed.has(name))], readOnlyDemo: !!this.config.readOnlyDemo };
   }
 
   /** 从宿主白名单重建模型和工具描述；在途运行继续使用旧版本。 */
@@ -377,7 +410,14 @@ export class VshRuntime extends Service {
     let handedOff = false;
     try {
       if (lease) dispatcher = lease.generation.bind(dispatcher);
-      if (this.config.piExtensions?.length) pi = await openPi(this.config.piExtensions, dispatcher.descriptors(), session, cwd ?? this.defaultCwd);
+      if (this.config.piExtensions?.length) {
+        const bindings = await this.piBindings(session, connectionId);
+        pi = await openPi(this.config.piExtensions, dispatcher.descriptors(), session, cwd ?? this.defaultCwd, false, {
+          ...bindings, signal: controller.signal, abort: () => { if (!this.cancel(runId)) controller.abort(); },
+          ...(lease?.generation.allowed ? { allowed: lease.generation.allowed } : {}),
+        });
+        if (pi.extra.length) dispatcher = dispatcher.fork(pi.extra);
+      }
       const result = await this.launch(runId, session, controller, connectionId, dispatcher, prompt, cwd, () => {
         void pi?.close(); lease?.release();
       }, pi);
@@ -391,7 +431,19 @@ export class VshRuntime extends Service {
   private async launch(runId: RunId, session: SessionId, controller: AbortController, connectionId: string,
     dispatcher: ToolDispatcher<AuthorizationRequest>, prompt: string, cwd: string | undefined, release: () => void, pi?: PiRun): Promise<RunId> {
     let systemPrompt = buildSystemPrompt(dispatcher, this.config.systemPrompt, cwd, !!this.policy);
-    if (pi) systemPrompt = await pi.prepare(prompt, systemPrompt);
+    const originalPrompt = prompt;
+    let handled = false;
+    if (pi) ({ prompt, systemPrompt, handled } = await pi.prepare(prompt, systemPrompt));
+    if (pi?.info.model) {
+      const current = this.resources.models.get(connectionId);
+      const selected = pi.info.model;
+      if (selected.id !== current?.id || selected.provider !== current.provider || selected.baseUrl !== current.baseUrl) {
+        const match = [...this.resources.models].filter(([,m]) => m.id === selected.id && m.provider === selected.provider && m.baseUrl === selected.baseUrl);
+        if (match.length !== 1) throw Error('Pi 模型连接不唯一');
+        connectionId = match[0]![0];
+      }
+    }
+    if (controller.signal.aborted) throw Error('Pi 已取消');
     let engine: Engine;
     try {
       engine = this.services.get("engine")(this.enginePorts(runId, controller.signal, connectionId, dispatcher, pi));
@@ -414,7 +466,7 @@ export class VshRuntime extends Service {
         id: `${runId}-user`,
         role: "user",
         runId,
-        content: [{ type: "text", text: prompt }],
+        content: [{ type: "text", text: originalPrompt }],
         createdAt: new Date().toISOString(),
       });
     } catch (error) {
@@ -429,12 +481,13 @@ export class VshRuntime extends Service {
 
     if (this.disposed) throw new RuntimeUnavailableError();
     this.active.set(runId, { engine, controller, session, dispatcher });
+    pi?.start(detail => this.publish({ type: 'notice', level: 'info', code: 'VSH_I_PI_EXTENSION', runId, detail }));
 
     // 运行在后台进行；终态由 finish 唯一确定（终态之后的写入会被 registry 拒收）。
-    void engine
-      .run({ runId, sessionId: session, prompt, ...context,
-        systemPrompt,
-      }, controller.signal)
+    if (handled) this.changeStatus(runId, 'running');
+    const completion = handled ? Promise.resolve<RunOutcome>({ status: 'succeeded', text: '' }) :
+      engine.run({ runId, sessionId: session, prompt, ...context, systemPrompt }, controller.signal);
+    void completion
       .then((outcome: RunOutcome) => {
         // 已取消不改判：cancel() 已封 cancelled 终态并入账 journal，迟到的 outcome 不再改写，清理由 finally 做。
         if (this.disposed || this.status(runId) === "cancelled") return;
@@ -547,6 +600,7 @@ export class VshRuntime extends Service {
       run.dispatcher.releaseRun(runId);
     }
     this.active.clear();
+    this.piSessions.clear();
     void this.profiles?.dispose();
     // 订阅表也在此刻清空：宿主退出后不该再有能回调的监听。
     this.runs.clearObservers();
@@ -599,7 +653,7 @@ export class VshRuntime extends Service {
     const descriptors = structuredClone(dispatcher.descriptors()).filter(t => !pi || pi.visible(t.name));
     const ready = new Set<string>();
     let gatewayFailure: VshErrorCode | undefined;
-    return {
+    const ports: EnginePorts = {
       emit: (event) => this.publish(event),
       gatewayFailure: () => gatewayFailure,
       // 模型出口只有一个：连接 ID 决定端点与凭据引用，扩展与引擎都拿不到 base URL 之外的自由。
@@ -607,7 +661,11 @@ export class VshRuntime extends Service {
         gatewayFailure = code;
       }),
       model: resources.models.get(connectionId) ?? this.gateway.buildModel(connectionId),
-      transformContext: this.services.get("context"),
+      ...(pi ? { piEvent: pi.report, thinkingLevel: pi.thinking() } : {}),
+      transformContext: pi ? async messages => {
+        const transformed = await this.services.get("context")(messages);
+        return (await pi.report({ type: 'context', messages: transformed })).messages as typeof messages;
+      } : this.services.get("context"),
       validateRawArgs: (tool, raw) => dispatcher.validateRawArgs(tool, raw),
       toolDescriptors: () => structuredClone(descriptors),
       beforeToolCall: async (r, id, tool, args, waitSignal) => {
@@ -649,6 +707,16 @@ ${JSON.stringify(args).slice(0, 8192)}`,
       },
       status: (status) => this.changeStatus(runId, status),
     };
+    if (this.bashPath && descriptors.some(d => d.name === 'bash' && d.capability === 'shell.bash')) {
+      pi?.bindBash(async (args, cancel) => {
+        const id = `pi-exec-${randomUUID()}`;
+        if (!this.active.has(runId) || ports.validateRawArgs('bash', args)) throw Error('Bash 请求无效');
+        const block = await ports.beforeToolCall(runId, id, 'bash', args, cancel);
+        if (block) throw Error(block.reason);
+        return (await ports.runTool(runId, id, 'bash', args, cancel)).details;
+      });
+    }
+    return ports;
   }
 
   /** 状态写入与事件发布必须成对发生，否则事件流无法还原 run 的状态。 */

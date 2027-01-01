@@ -60,7 +60,7 @@ async function startHttpHost(options: { modelId?: string; profiles?: boolean; pi
     runtime = new VshRuntime(nested as never, {
       connection,
       ...(options.pi ? { piExtensions: [pi => { pi.registerCommand('sample-pi', {
-        description: '测试命令', handler(args, ctx) { ctx.ui.notify(`Pi ${args}`); },
+        description: '测试命令', handler(args, ctx) { ctx.ui.notify(`Pi ${args}`); ctx.ui.setEditorText('编辑我'); },
       }); }] } : {}),
       ...(options.profiles ? { plugins: { initial: 'default', catalog: {}, profiles: {
         default: { plugins: [] }, chat: { plugins: [], tools: [] },
@@ -2420,6 +2420,7 @@ test('Pi 命令由宿主鉴权，网页补全后执行且不发送给模型', as
     input.value = '/sample-pi 测试'; input.dispatch('input'); pressEnter(input);
     await page.settle(100);
     assert.equal(page.byId.get('slashText')!.textContent, 'Pi 测试');
+    assert.equal(input.value, '编辑我');
     assert.equal(submitAttempts(page), 0);
     assert.equal((await h.call('/api/pi/command', { method: 'POST', cookie:session.cookie, body:'{}' })).status,401);
   } finally { await h.stop(); }

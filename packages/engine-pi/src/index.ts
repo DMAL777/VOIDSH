@@ -53,6 +53,8 @@ function pruneHistory(history: HistoryTurn[]): { kept: HistoryTurn[]; omittedMes
 }
 
 export interface EnginePorts {
+  piEvent?: (event: { type: string; [key: string]: unknown }) => Promise<Record<string, unknown>>;
+  thinkingLevel?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   transformContext?: (messages: AgentMessage[]) => Promise<AgentMessage[]>;
   /** 事件出口：宿主负责加 seq、终态唯一与拒收迟到写入。 */
   emit(event: VshEvent): void;
@@ -70,7 +72,7 @@ export interface EnginePorts {
     tool: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; content: string; summary?: string; errorCode?: VshErrorCode }>;
+  ): Promise<{ ok: boolean; content: string; details?: unknown; summary?: string; errorCode?: VshErrorCode }>;
   status(status: "running"): void;
   /**
    * 网关最近一次给出的具体失败码。Pi 把上游错误折叠成 stopReason:"error"，
@@ -193,7 +195,7 @@ export class PiEngine {
         if (!result.ok) {
           this.ports.emit({ type: "notice", runId, level: "error", code: result.errorCode ?? "VSH_E_TOOL_FAILED", ...(result.summary ? { detail: result.summary } : {}) });
         }
-        return { content: [{ type: "text", text: result.content }], details: { ok: result.ok, summary: result.summary ?? "" }, isError: !result.ok };
+        return { content: [{ type: "text", text: result.content }], details: descriptor.name !== 'bash' && result.details !== undefined ? JSON.parse(JSON.stringify(result.details)) : { ok: result.ok, summary: result.summary ?? "" }, isError: !result.ok };
       },
     }));
 
@@ -222,7 +224,22 @@ export class PiEngine {
     // P120：仅标记 true 且计数提示已给出且非中断轮时，在计数提示后另起一行追加固定一句；不注入原文。
     if (input.prevReplyMissing === true && missingReplies > 0 && input.prevRunFailed !== true) systemPrompt += `\n上一轮缺少有效回复，任务目标或约束可能缺失。先用可用的只读工具确认文件现状，仍不明确时请用户补充，不要盲目写入。`;
     if (input.prevRunFailed === true) systemPrompt += `\n上一轮失败或取消，不能假定操作已回滚；继续前请核实文件现状。先用可用的只读工具确认，不要盲目重复写入。`;
+    const report = this.ports.piEvent;
+    let turnIndex = -1;
     const agent = new Agent({
+      ...(report ? {
+        onPayload: async payload => (await report({ type: 'before_provider_request', payload })).payload,
+        async onResponse(response) {
+          const headers = Object.fromEntries(Object.entries(response.headers).filter(([key]) => /^(content-type|x-request-id|retry-after)$/i.test(key)));
+          await report({ type: 'after_provider_response', status: response.status, headers });
+        },
+        async afterToolCall({ toolCall, args, result, isError }) {
+          const row = await report({ type: 'tool_result', toolCallId: toolCall.id, toolName: toolCall.name,
+            input: args, content: result.content, details: result.details, isError });
+          if (!Array.isArray(row.content) || !row.content.every(b => b?.type === 'text' && typeof b.text === 'string')) throw Error('Pi 扩展工具结果需要文本');
+          return { content: row.content, details: row.details, isError: isError || row.isError === true };
+        },
+      } : {}),
       streamFn: this.ports.streamFn,
       ...(this.ports.transformContext ? { transformContext: this.ports.transformContext } : {}),
       // 归因头显式关闭：自托管节点不需要知道调用方是 Pi（隐私默认）。
@@ -233,6 +250,7 @@ export class PiEngine {
       toolExecution: "sequential",
       initialState: {
         model: this.ports.model,
+        ...(this.ports.thinkingLevel ? { thinkingLevel: this.ports.thinkingLevel } : {}),
         // P103：提示词在上方分行条件构造完毕，这里只引用；不注入失败原文。
         systemPrompt,
         tools,
@@ -294,6 +312,11 @@ export class PiEngine {
         }
         default:
           break;
+      }
+      if (report) {
+        if (event.type === 'turn_start') turnIndex++;
+        const extra = event.type === 'turn_start' ? { turnIndex, timestamp: Date.now() } : event.type === 'turn_end' ? { turnIndex } : {};
+        return report({ ...event, ...extra }).then(() => undefined);
       }
     });
 
