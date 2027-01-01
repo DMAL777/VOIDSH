@@ -7,7 +7,8 @@ import type { ModelConnectionSpec, VshErrorCode } from "@voidsh/contracts";
 import http from "node:http";
 import type { FetchFunction, Model } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
-import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
+import { streamSimple as streamCompletions } from "@earendil-works/pi-ai/api/openai-completions";
+import { streamSimple as streamResponses } from "@earendil-works/pi-ai/api/openai-responses";
 
 /**
  * 环境代理检测（M0 保守拒发）。Node 24 的 fetch 在进程以 `NODE_USE_ENV_PROXY=1` 或
@@ -65,6 +66,9 @@ const OUTBOUND_ACCEPT = "application/json";
 const OUTBOUND_CONTENT_TYPE = "application/json";
 
 export function parseConnection(spec: ModelConnectionSpec): GatewayConnection {
+  if (spec.protocol !== undefined && spec.protocol !== "openai-completions" && spec.protocol !== "openai-responses") {
+    throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "模型协议不被支持");
+  }
   const url = new URL(spec.baseUrl);
   const https = url.protocol === "https:";
   if (url.protocol !== "https:" && url.protocol !== "http:") {
@@ -178,6 +182,10 @@ export class ModelGateway {
     return connection;
   }
 
+  removeConnection(id: string): void {
+    this.connections.delete(id);
+  }
+
   connection(id: string): GatewayConnection {
     const found = this.connections.get(id);
     if (!found) throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", `未注册的连接 ${id}`);
@@ -194,7 +202,8 @@ export class ModelGateway {
     return {
       id: connection.spec.modelId,
       name: connection.spec.modelId,
-      api: "openai-completions",
+      // 保留旧的对外类型，运行时向 Pi 报告实际协议。
+      api: connection.spec.protocol ?? "openai-completions",
       provider: "openai",
       baseUrl: connection.spec.baseUrl,
       input: ["text"],
@@ -202,10 +211,7 @@ export class ModelGateway {
       reasoning: false,
       contextWindow: connection.spec.contextWindow ?? 32_768,
       maxTokens: 4_096,
-      compat: {
-        // 自托管 OpenAI 兼容服务默认不支持 Anthropic 风格的缓存控制等扩展。
-        supportsDeveloperMessage: false,
-      },
+      compat: connection.spec.protocol === "openai-responses" ? undefined : { supportsDeveloperRole: false },
     } as Model<"openai-completions">;
   }
 
@@ -214,8 +220,10 @@ export class ModelGateway {
    * 这里根本不读 init.headers，所以 SDK 被 OPENAI_ORG_ID / OPENAI_PROJECT_ID /
    * OPENAI_CUSTOM_HEADERS 或冒名 authorization 污染的头，一个值都继承不过来。
    */
-  private buildOutboundHeaders(connection: GatewayConnection): Record<string, string> {
-    return { ...this.authHeaders(connection), accept: OUTBOUND_ACCEPT, "content-type": OUTBOUND_CONTENT_TYPE };
+  private buildOutboundHeaders(connection: GatewayConnection, requireCredential: boolean): Record<string, string> {
+    const headers = this.authHeaders(connection);
+    if (requireCredential && !headers.authorization) throw new GatewayError("VSH_E_GATEWAY_UNAUTHORIZED", "未取得连接凭据");
+    return { ...headers, accept: OUTBOUND_ACCEPT, "content-type": OUTBOUND_CONTENT_TYPE };
   }
 
   /**
@@ -227,6 +235,7 @@ export class ModelGateway {
     signal: AbortSignal,
     /** 失败码回传：Pi 把流错误折叠成 stopReason:"error"，不传出来就分不清是拒发、鉴权失败还是断流。 */
     onFailure?: (code: VshErrorCode, detail: string) => void,
+    requireCredential = false,
   ): FetchFunction {
     return async (input, init) => {
       const raw = typeof input === "string" ? input : input instanceof URL ? input.href : (input as Request).url;
@@ -258,12 +267,21 @@ export class ModelGateway {
           "检测到进程启用了环境代理（NODE_USE_ENV_PROXY、--use-env-proxy 或 setGlobalProxyFromEnv）：M0 的出口只能由网关自己控制，请求未发出",
         );
       }
+      let headers: Record<string, string>;
+      try {
+        headers = this.buildOutboundHeaders(connection, requireCredential);
+      } catch {
+        record("refused");
+        this.options.onEgress?.(this.egress[this.egress.length - 1]!);
+        onFailure?.("VSH_E_GATEWAY_UNAUTHORIZED", "未取得连接凭据");
+        throw new GatewayError("VSH_E_GATEWAY_UNAUTHORIZED", "未取得连接凭据");
+      }
       let response: Response;
       try {
         response = await fetch(url, {
           ...init,
           // 出口头的唯一构造点：init.headers 不读也不合并，SDK 那一份进不了请求。
-          headers: this.buildOutboundHeaders(connection),
+          headers,
           redirect: "manual",
           signal,
         });
@@ -331,16 +349,18 @@ export class ModelGateway {
         try {
           const inner = this.controlledFetch(connection, controller.signal, onFailure);
           const response = await inner(input, init);
-          clearTimeout(connectTimer);
           if (!response.body) return response;
           armIdle();
           // 手动逐块读而不是 pipeThrough：只有在这一层才分得清「上游中途断开」与「根本连不上」。
           // 两者错误码不同，而规划 §2 要求断线时明确失败、不回退、不重试。
           const reader = response.body.getReader();
+          // Pi 收到 [DONE] 后可能提前取消，不能再关闭已取消的流或报告断线。
+          let cancelled = false;
           const tracked = new ReadableStream<Uint8Array>({
             async pull(ctrl) {
               try {
                 const { value, done } = await reader.read();
+                if (cancelled) return;
                 if (done) {
                   if (idleTimer) clearTimeout(idleTimer);
                   ctrl.close();
@@ -350,29 +370,73 @@ export class ModelGateway {
                 }
               } catch (error) {
                 if (idleTimer) clearTimeout(idleTimer);
+                if (cancelled) return;
                 if (!controller.signal.aborted) onFailure?.("VSH_E_GATEWAY_STREAM_INTERRUPTED", "上游在流中途断开");
                 ctrl.error(error);
               }
             },
             cancel(reason) {
+              cancelled = true;
               if (idleTimer) clearTimeout(idleTimer);
               return reader.cancel(reason);
             },
           });
           return new Response(tracked, { status: response.status, statusText: response.statusText, headers: response.headers });
         } finally {
+          clearTimeout(connectTimer);
           if (controller.signal.aborted && idleTimer) clearTimeout(idleTimer);
         }
       };
 
-      return streamSimple(model as Model<"openai-completions">, context, {
-        ...options,
-        apiKey,
-        signal: controller.signal,
-        maxRetries: 0,
-        fetch: fetchImpl,
-      } as never);
+      const requestOptions = { ...options, apiKey, signal: controller.signal, maxRetries: 0, fetch: fetchImpl };
+      return connection.spec.protocol === "openai-responses"
+        ? streamResponses(model as Model<"openai-responses">, context, requestOptions)
+        : streamCompletions(model as Model<"openai-completions">, context, requestOptions);
     };
+  }
+
+  /** 发现只用临时端点，不注册或替换同名连接。响应体按解压后的实际字节计限。 */
+  async discoverModels(spec: ModelConnectionSpec): Promise<string[]> {
+    if (!URL.canParse(spec.baseUrl)) throw new GatewayError("VSH_E_GATEWAY_TARGET_NOT_ALLOWED", "连接地址无效");
+    const connection = parseConnection(spec);
+    const endpoint = new URL(spec.baseUrl);
+    endpoint.pathname = `${connection.allowed.pathnamePrefix}/models`;
+    const controller = new AbortController();
+    let timer = setTimeout(() => controller.abort(), spec.connectTimeoutMs);
+    try {
+      const response = await this.controlledFetch(connection, controller.signal, undefined, true)(endpoint.href, { method: "GET" });
+      clearTimeout(timer);
+      if (!response.ok || !response.body) throw new GatewayError("VSH_E_GATEWAY_UNAVAILABLE", "模型列表请求失败");
+      // 限制整个列表的读取时间，避免上游靠持续少量发送无限占用连接。
+      timer = setTimeout(() => controller.abort(), spec.streamIdleTimeoutMs);
+      const bytes = new Uint8Array(2 * 1024 * 1024);
+      let size = 0;
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (size + value.byteLength > bytes.length) throw new GatewayError("VSH_E_GATEWAY_UNAVAILABLE", "模型列表超过大小限制");
+        bytes.set(value, size);
+        size += value.byteLength;
+      }
+      const result = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
+      if (!Array.isArray(result?.data)) throw new GatewayError("VSH_E_GATEWAY_UNAVAILABLE", "模型列表格式无效");
+      const ids = new Set<string>();
+      for (const row of result.data) {
+        if (typeof row?.id !== "string") continue;
+        const id = row.id.trim();
+        if (id && id.length <= 256) ids.add(id);
+        if (ids.size === 5000) break;
+      }
+      return [...ids];
+    } catch (error) {
+      if (controller.signal.aborted) throw new GatewayError("VSH_E_GATEWAY_TIMEOUT", "获取模型列表超时");
+      if (error instanceof GatewayError) throw error;
+      throw new GatewayError("VSH_E_GATEWAY_UNAVAILABLE", "读取模型列表失败");
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
   }
 
   /** 连接测试：只走一次已批准的模型列表/健康路径，不改配置、不落正文。 */

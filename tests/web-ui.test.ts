@@ -157,6 +157,11 @@ interface Node3 {
   classList: { add(name: string): void; contains(name: string): boolean; toggle(name: string, on?: boolean): void };
   hidden: boolean;
   disabled: boolean;
+  open: boolean;
+  checked: boolean;
+  focus(): void;
+  showModal(): void;
+  close(): void;
   value: string;
   type: string;
   getAttribute(name: string): string | null;
@@ -215,6 +220,11 @@ function makeNode(tag: string): Node3 {
     },
     hidden: false,
     disabled: false,
+    open: false,
+    checked: false,
+    focus() {},
+    showModal() { node.open = true; },
+    close() { node.open = false; },
     value: "",
     type: "",
     getAttribute(name: string): string | null {
@@ -301,7 +311,7 @@ interface Doc {
 function buildDocument(html: string): Doc {
   const byId = new Map<string, Node3>();
   const root = makeNode("body");
-  for (const match of html.matchAll(/<(button|input|h2|textarea|select|div|span|pre|details|section|p)\b[^>]*id="([^"]+)"/g)) {
+  for (const match of html.matchAll(/<(dialog|button|input|h2|h3|textarea|select|div|span|pre|details|section|p)\b[^>]*id="([^"]+)"/g)) {
     const node = makeNode(match[1]!);
     const id = match[2]!;
     node.attrs.set("id", id);
@@ -464,6 +474,7 @@ interface Page {
 type HostReply = { status: number; body: string };
 
 interface PageControls {
+  confirm?: (message: string) => boolean;
   omit?: string[];
   /** 拦下写请求：只有调用 next() 才真的打到宿主，用来制造「在途」窗口或模拟网络异常。 */
   intercept?(to: string, body: string | undefined, next: () => Promise<HostReply>): Promise<HostReply>;
@@ -530,7 +541,7 @@ async function loadPage(
     };
   };
   const window = {
-    confirm: () => true,
+    confirm: controls.confirm ?? (() => true),
     localStorage: local,
     fetch: fetchImpl,
     EventSource: eventSourceFactory(h, session.cookie, sources),
@@ -2214,7 +2225,7 @@ test('视图插件：挂载失败回收，乱序撤销，旧动作失效，草�
   try {
     const page = await loadPage(h, await h.loadPage());
     const { plugins, byId } = page;
-    assert.equal(plugins.list().length, 4);
+    assert.equal(plugins.list().length, views.length);
     const send = byId.get('send')!;
     let cleaned = 0;
     assert.throws(() => plugins.register({ slot: 'chat', id: 'broken', mount(ctx) {
@@ -2291,7 +2302,7 @@ test('视图插件：待审批期间换面板保留同一卡片和流，决定�
   } finally { await h.stop(); }
 });
 
-const views = ['workspace', 'sessions', 'chat', 'approval'];
+const views = ['workspace', 'sessions', 'chat', 'approval', 'settings'];
 for (const omitted of views) test(`裁剪 ${omitted} 脚本和专属 DOM 后，剩余视图可恢复和处理任务`, async () => {
   const h = await startHttpHost({ modelId: 'mock/tool' });
   try {
@@ -2514,5 +2525,101 @@ test('追加刷新：快照和历史恢复上一条正式回复，未送达可�
       input.value = '原草稿'; input.dispatch('input'); ui.byId.get('queue')!.querySelector('button')!.dispatch('click');
       assert.equal(input.value, '原草稿\n未送达原文'); assert.equal(ui.attempts.length, 0);
     } finally { closeStreams(ui); }
+  } finally { await h.stop(); }
+});
+
+test('设置插件：发现、手动增删、保存、换端点校验、删除确认和聊天联动', async () => {
+  const h = await startHttpHost();
+  try {
+    const storage = new Map<string, string>();
+    let confirm = false, conflict = false;
+    const page = await loadPage(h, await h.loadPage(), storage, {
+      confirm: () => confirm,
+      async intercept(to, body, next) {
+        if (!to.startsWith('/api/settings/')) return next();
+        const ok = (data: unknown) => ({ status: 200, body: JSON.stringify(data) });
+        if (!body) return ok({ providers: [], revision: 0 });
+        if (to.endsWith('/discover')) return ok({ models: ['a', 'b', 'a'] });
+        if (conflict) return { status: 409, body: JSON.stringify({ error: 'CONFLICT', detail: '配置有变更' }) };
+        const { action, name, protocol, baseUrl, models, enabled, revision } = JSON.parse(body);
+        if (action === 'delete') return ok({ providers: [], revision: revision + 1, connections: [] });
+        return ok({ revision: revision + 1, savedId: 'p', selected: 'p-a',
+          providers: [{ id: 'p', name, protocol, baseUrl, models, enabled, hasKey: true }],
+          connections: enabled.map((modelId: string) => ({ id: 'p-' + modelId, modelId, baseUrl, providerName: name, credentialRef: 'ref' })) });
+      },
+    });
+    const node = (id: string) => page.byId.get(id)!;
+    const click = async (id: string) => { node(id).dispatch('click'); await page.settle(5); };
+    const fill = (id: string, value: string) => { node(id).value = value; node(id).dispatch('input'); };
+    const last = () => JSON.parse(page.attempts.at(-1)!.body);
+    assert.equal(node('settingsOpen').disabled, false);
+    await click('settingsOpen');
+    assert.equal(node('settingsDialog').open, true);
+    await click('providerNew');
+    fill('providerName', '本机');
+    fill('providerUrl', 'http://localhost:8080/v1');
+    await click('providerDiscover');
+    assert.equal(page.attempts.length, 0);
+    const sample = crypto.randomUUID();
+    fill('providerKey', sample);
+    await click('providerDiscover');
+    assert.deepEqual(last(), { apiKey: sample, baseUrl: 'http://localhost:8080/v1', protocol: 'openai-completions' });
+    assert.equal(node('modelList').children.length, 2);
+    const checkbox = node('modelList').querySelector('input')!;
+    checkbox.checked = true;
+    checkbox.dispatch('change');
+    node('modelList').querySelectorAll('button')[1]!.dispatch('click');
+    fill('modelId', 'c');
+    pressEnter(node('modelId'));
+    await click('providerSave');
+    assert.deepEqual(last().enabled, ['a', 'c']);
+    assert.deepEqual(last().models, ['a', 'c']);
+    assert.equal(last().revision, 0);
+    assert.equal(node('providerKey').value, '');
+    assert.equal(node('connSelect').value, 'p-a');
+    assert.equal(node('connSelect').children[0]!.textContent, '本机 · a');
+    fill('input', '/model ');
+    assert.equal(node('slashMenu').children.length, 2);
+    fill('providerSearch', 'missing');
+    assert.equal(node('providerList').querySelectorAll('button').length, 0);
+    fill('providerSearch', 'c');
+    assert.equal(node('providerList').querySelectorAll('button').length, 1);
+    fill('providerName', '修改');
+    await click('providerSave');
+    assert.equal(last().id, 'p');
+    assert.equal(last().apiKey, undefined);
+    assert.equal(last().revision, 1);
+    node('providerProtocol').value = 'openai-responses';
+    node('providerProtocol').dispatch('change');
+    await click('providerSave');
+    assert.match(node('settingsStatus').textContent, /密钥/);
+    node('providerProtocol').value = 'openai-completions';
+    fill('providerUrl', 'https://example.org/v1');
+    await click('providerDiscover');
+    assert.equal(page.attempts.length, 3);
+    fill('providerKey', 'test-secret-2');
+    conflict = true;
+    await click('providerSave');
+    assert.match(node('settingsStatus').textContent, /配置有变更/);
+    conflict = false;
+    await click('providerDelete');
+    assert.equal(page.attempts.length, 4);
+    confirm = true;
+    await click('providerDelete');
+    assert.deepEqual(last(), { action: 'delete', id: 'p', revision: 2 });
+    assert.equal(node('connSelect').children.length, 0);
+    assert.equal(node('slashMenu').children.length, 0);
+    assert.ok(!JSON.stringify([...storage]).includes('test-secret'));
+    fill('providerKey', 'transient');
+    const restore = page.plugins.register({ slot: 'settings', id: 'replacement', mount() {} });
+    assert.equal(node('settingsDialog').open, false);
+    assert.equal(node('providerKey').value, '');
+    assert.equal(node('settingsOpen').listeners.get('click')?.length, 0);
+    restore();
+    await click('settingsOpen');
+    assert.equal(node('settingsDialog').open, true);
+    node('settingsDialog').dispatch('cancel');
+    assert.equal(node('settingsDialog').open, false);
+    page.fireWindowEvent('pagehide');
   } finally { await h.stop(); }
 });

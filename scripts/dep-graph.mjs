@@ -224,6 +224,8 @@ const FORBIDDEN = [
  *   （packages/engine-pi/src/index.ts:153），且模型请求只由网关按固定端点白名单发出。
  */
 const ALLOWED_URLS = [
+  { spec: '@earendil-works/pi-ai/api/openai-responses', pattern: /^https:\/\/chatgpt\.com\/settings\/usage  ← openai-responses\.js$/, why: 'openai-responses.js:18,182 仅拼入错误提示，不发请求' },
+  { spec: '@earendil-works/pi-ai/api/openai-responses', pattern: /^https:\/\/api\.openai\.com\/v1  ← openai-responses\.js$/, why: 'openai-responses.js:28 仅比较模型地址，:237-239 使用传入的 baseUrl 与受控 fetch' },
   { pattern: /^https:\/\/pi\.dev/, why: "上游归因常量，已用 identity.attribution=null 关闭；网关只向白名单端点发请求" },
 ];
 
@@ -244,7 +246,7 @@ const ALLOWED_URLS = [
  *     运行时是否真的零上报，由出口监听断言兜底（docs/PROGRESS.md §5 未测项）。
  */
 const DENY_SPECS = [
-  { match: /^openai$/, why: "OpenAI 官方 SDK，自带出网与重试", disposition: "出网经网关注入的受控 fetch（openai-completions.js:125→:498-502）；重试有两层，SDK 层在 :134 硬编码 maxRetries:0，pi-ai 层 retryProviderRequest(:136-140) 取 options.maxRetries，网关传 0（apps/model-gateway/src/index.ts:288）——实测不可达端口只有 1 条 egress 记录" },
+  { match: /^openai$/, why: "OpenAI 官方 SDK，自带出网与重试", disposition: "出网经网关注入的受控 fetch（openai-completions.js:125→:498-502，openai-responses.js:139→:237-239）；重试有两层，SDK 层在 :134 硬编码 maxRetries:0，pi-ai 层 retryProviderRequest(:136-140) 取 options.maxRetries，网关传 0（apps/model-gateway/src/index.ts:288）——实测不可达端口只有 1 条 egress 记录" },
   { match: /^@anthropic-ai\/sdk$/, why: "Anthropic SDK（本原型不用）" },
   { match: /^@google\/genai$/, why: "Google GenAI SDK" },
   { match: /^@aws-sdk\//, why: "AWS Bedrock 运行时与凭据链" },
@@ -303,7 +305,7 @@ for (const [spec, entry] of upstreamReachable) {
     const bare = url.trim();
     // 本地回环与占位地址（http://localhost:0）不算外部端点。
     if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)([:/]|$)/.test(bare)) continue;
-    if (ALLOWED_URLS.some((rule) => rule.pattern.test(bare))) continue;
+    if (ALLOWED_URLS.some((rule) => (!rule.spec || rule.spec === spec) && rule.pattern.test(bare))) continue;
     hits.push({ spec, found: bare, why: "可达代码里出现未处置的非本地端点" });
   }
 }

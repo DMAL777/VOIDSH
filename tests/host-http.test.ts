@@ -1199,3 +1199,42 @@ test('追加接口鉴权并保持原审批，工具结束先纠偏再跟进',asy
     assert.equal((await post('迟到','steer')).status,409);
   } finally { await h.stop(); }
 });
+
+test('设置中心鉴权、临时发现、启用聊天、更新与删除',async()=>{
+  const h=await startHttpHost();
+  try {
+    const {cookie,token:header}=await h.loadPage();
+    const endpoint='/api/settings/providers', discovery='/api/settings/discover';
+    const post=(form:object,url=endpoint)=>h.call(url,{method:'POST',cookie,header,body:JSON.stringify(form)});
+    const baseUrl=h.runtime.connections()[0]!.baseUrl;
+    const form={name:'本地',baseUrl,protocol:'openai-completions',apiKey:crypto.randomUUID(),revision:0,action:'save',models:['mock/stream','mock/tool'],enabled:['mock/stream']};
+    assert.equal((await h.call(endpoint)).status,401);
+    assert.equal((await h.call(discovery,{method:'POST',cookie})).status,401);
+    assert.equal((await post({...form,baseUrl:'http://example.com/v1'},discovery)).status,400);
+    assert.deepEqual(JSON.parse((await post(form,discovery)).body).models,['mock/stream']);
+    assert.equal(h.runtime.connections().length,1);
+    const saved=await post(form);
+    assert.equal(saved.status,200,saved.body);
+    assert.ok(!saved.body.includes(form.apiKey));
+    const {savedId:id,selected,connections}=JSON.parse(saved.body);
+    assert.equal(connections.length,2);
+    assert.equal(connections[1].providerName,form.name);
+    const run=await h.runtime.startRun('测试','provider',selected);
+    const update={...form,id,apiKey:'',name:'改名',revision:1};
+    assert.equal((await post(update)).status,409);
+    const deadline=Date.now()+5000;
+    while(h.runtime.status(run)!=='succeeded' && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,10));
+    assert.equal(h.runtime.status(run),'succeeded');
+    assert.equal(h.runtime.egress().at(-1)?.connectionId,selected);
+    assert.equal((await post({...update,baseUrl:baseUrl+'/other'},discovery)).status,400);
+    assert.equal((await post({...update,protocol:'openai-responses'})).status,400);
+    assert.equal((await post(update,discovery)).status,200);
+    assert.equal((await post(update)).status,200);
+    assert.equal((await post(update)).status,409);
+    const read=await h.call(endpoint,{cookie});
+    assert.equal(JSON.parse(read.body).providers[0].name,'改名');
+    assert.ok(!read.body.includes(form.apiKey));
+    assert.equal((await post({action:'delete',revision:2,id})).status,200);
+    assert.equal(h.runtime.connections().length,1);
+  } finally {await h.stop();}
+});

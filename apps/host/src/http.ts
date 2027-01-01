@@ -7,6 +7,7 @@
  * - 事件流按 runId + since 续传，刷新页面不会重复提交任务；
  * - 静态资源只映射白名单文件名，不做通用目录服务。
  */
+import { SettingsError } from './builtins/services/providers.ts';
 import { randomBytes, randomUUID } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -20,7 +21,7 @@ export interface HostHttpConfig {
   webRoot: string;
 }
 
-const VIEWS = ["workspace", "sessions", "chat", "approval"];
+const VIEWS = ["workspace", "sessions", "chat", "approval", "settings"];
 const STATIC: Record<string, string> = {
   "/": "index.html",
   "/ui-plugins.js": "ui-plugins.js",
@@ -78,6 +79,20 @@ export class HostHttp {
         ...(pendingSessions.length ? { pendingSessions } : {}),
         defaultCwd: this.runtime.defaultCwd, workspaces: await this.workspaceList(),
         port: Number(url.port || this.config.port), initialSessionId: this.runtime.newSessionId() } satisfies HttpResponses["bootstrap"]);
+    }
+    if (url.pathname === '/api/settings/providers' || url.pathname === '/api/settings/discover') {
+      const discover=url.pathname.endsWith('/discover');
+      const read=req.method==='GET' && !discover;
+      if (!read && req.method!=='POST') return json(405,{error:'METHOD_NOT_ALLOWED'});
+      if (!(read ? this.authorizedRead(req) : this.authorized(req))) return json(401,{error:'VSH_E_HOST_UNAUTHENTICATED'});
+      try {
+        const form=read ? {} : await readJson(req,true);
+        if (!form) return json(400,{error:'INVALID_SETTINGS',detail:'配置无效或超过 256 KiB'});
+        return json(200,await this.runtime.modelSettings(read?'list':discover?'discover':'change',form));
+      } catch(error) {
+        if(error instanceof SettingsError) return json(error.status,{error:'MODEL_SETTINGS',detail:error.message});
+        return json(500,{error:'MODEL_SETTINGS',detail:'读取或保存失败，请检查本机存储权限'});
+      }
     }
     if (url.pathname === "/api/workspaces" && req.method === "POST") {
       if (!this.authorized(req)) return json(401, { error: "VSH_E_HOST_UNAUTHENTICATED" });

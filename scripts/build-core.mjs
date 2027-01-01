@@ -27,7 +27,7 @@ const EXTRA_LOCAL = [
   "apps/web/public/index.html",
   "apps/web/public/ui-plugins.js",
   "apps/web/public/store.js",
-  ...["workspace", "sessions", "chat", "approval"]
+  ...["workspace", "sessions", "chat", "approval", "settings"]
     .map(name => `apps/web/public/views/${name}/index.js`)
     .filter(file => existsSync(path.join(root, file))),
   "apps/web/public/app.js",

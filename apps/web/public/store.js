@@ -29,6 +29,7 @@ function createStore() {
   }
   const workspaces = () => state.workspaces.map(w => ({ ...w, sessionIds: [...w.sessionIds] }));
   const snapshots = {
+    settings: () => ({ ready: state.ready, readOnlyDemo: state.readOnlyDemo }),
     workspace() {
       const { selected, defaultCwd, managing, note, failed, ready, title, path } = state;
       return { selected, defaultCwd, managing, note, failed, ready, title, path, workspaces: workspaces() };
@@ -42,7 +43,7 @@ function createStore() {
       const { session, busy, draft, status, connection, connections, follow, focus, hint, messages, readOnlyDemo } = state;
       return { queue: state.queue.map(item => ({ ...item })), queueReady: state.queueReady,
         queueSaving: state.queueSaving, queueError: state.queueError,
-        commandOutput: state.commandOutput, session, busy, draft, status, connection, connections: connections.map(({ id, modelId }) => ({ id, modelId })),
+        commandOutput: state.commandOutput, session, busy, draft, status, connection, connections: connections.map(({ id, modelId, providerName }) => ({ id, modelId, providerName })),
         follow, focus, hint, readOnlyDemo, messages: messages.map(row => ({ ...row })) };
     },
     approval: () => Array.from(state.approvals.values(), row => JSON.parse(JSON.stringify(row))),

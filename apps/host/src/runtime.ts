@@ -1,3 +1,4 @@
+import { ProviderSettings, SettingsError, keyDirectory } from './builtins/services/providers.ts';
 import { createSteering, type Steering } from './builtins/services/steering.ts';
 import { PiSession } from './adapters/pi-session.ts';
 import { openPi, type PiExtension, type PiRun } from './adapters/pi-events.ts';
@@ -130,6 +131,17 @@ export class VshRuntime extends Service {
   private profileAllowed: ReadonlySet<string> | undefined;
   private piCommands: { name: string; description: string }[] = [];
   private readonly config: RuntimeConfig;
+  private providers?: ProviderSettings;
+
+  async modelSettings(operation:'list'|'discover'|'change', form:Record<string,unknown>={}) {
+    await this.ready;
+    if(this.disposed || !this.providers) throw new SettingsError('当前宿主不支持模型设置',403);
+    if(operation==='list') return this.providers.snapshot();
+    if(operation==='discover') return this.providers.discover(form);
+    if(this.active.size || this.journaling.size || this.compacting.size) throw new SettingsError('请等待正在运行的任务结束后再保存',409);
+    const result=this.providers.change(form);
+    return {...result,connections:this.reloadResources().connections};
+  }
 
   // 约定：不用 TS 参数属性（strip-only 不支持），见 docs/PROGRESS.md §3 D5。
   constructor(ctx: Context, config: RuntimeConfig) {
@@ -150,12 +162,16 @@ export class VshRuntime extends Service {
       this.dispatcher = new ToolDispatcher(this.runs, this.policy?.interceptor);
       this.gateway = this.services.get("gateway")({
         // M0：凭据引用从环境变量解析。规划要求接系统凭据库且不落日志 —— 见 docs/PROGRESS.md §5 未测项。
-        resolveCredential: (ref) => process.env[ref],
+        resolveCredential: (ref) => this.providers?.resolve(ref) ?? process.env[ref],
       });
       this.gateway.addConnection(config.connection);
       for (const spec of config.extraConnections ?? []) this.gateway.addConnection(spec);
       this.workspacePolicy = this.services.get("workspace")({ protectedDirs: [config.backupDir, ...this.protectedDirs()].map(dir => path.resolve(dir)) });
       this.registerTools(this.dispatcher, config.fileRoots);
+      this.sessions = this.services.get("storage")(config.storeDir, this.workspacePolicy);
+      if (!config.readOnlyDemo && this.gateway.removeConnection && this.gateway.discoverModels && this.sessions.readProviders && this.sessions.writeProviders) {
+        this.providers = new ProviderSettings(this.gateway,this.sessions,config.storeDir);
+      }
       this.reloadResources();
       if (config.plugins) {
         this.profiles = new ProfileManager(ctx, config.plugins, !!this.policy, (_, generation) => {
@@ -164,7 +180,6 @@ export class VshRuntime extends Service {
           this.resources = { ...this.resources, tools, revision: this.resources.revision + 1 };
         });
       }
-      this.sessions = this.services.get("storage")(config.storeDir, this.workspacePolicy);
     } catch (error) {
       this.releaseBuiltins();
       throw error;
@@ -186,7 +201,7 @@ export class VshRuntime extends Service {
 
   private protectedDirs() {
     const dir = this.config.storeDir;
-    return dir && dir !== ":memory:" ? [dir] : [];
+    return dir && dir !== ":memory:" ? [dir,keyDirectory] : [keyDirectory];
   }
 
   private registerTools(dispatcher: ToolDispatcher<AuthorizationRequest>, roots: string[]) {
@@ -382,7 +397,7 @@ export class VshRuntime extends Service {
 
   connections() {
     // 只回报连接标识与端点主机，凭据引用名可以显示、值永远不显示。
-    return this.gateway.listConnections().map(({ id, baseUrl, modelId, credentialRef }) => ({ id, baseUrl, modelId, credentialRef }));
+    return this.gateway.listConnections().map(({ id, baseUrl, modelId, credentialRef }) => ({ id, baseUrl, modelId, credentialRef, ...(this.providers?.name(credentialRef) ? {providerName:this.providers.name(credentialRef)} : {}) }));
   }
 
   since(runId: RunId, seq: number): SequencedEvent[] {

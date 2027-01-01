@@ -162,6 +162,7 @@ export interface SequencedEvent {
 export interface ModelConnectionSpec {
   id: string;
   adapter: "openai-compatible";
+  protocol?: "openai-completions" | "openai-responses";
   baseUrl: string;
   modelId: string;
   credentialRef: string;
@@ -234,6 +235,8 @@ export interface SessionSnapshot {
   previews: Record<RequestId, string | null>;
 }
 export interface HttpResponses {
+  discovery: {models:string[]};
+  settings: {revision:number;providers:Array<{id:string;name:string;protocol:string;baseUrl:string;hasKey:boolean;models:string[];enabled:string[]}>;connections?:ConnectionSummary[];savedId?:string;selected?:string};
   bootstrap: BootstrapResponse;
   session: { connections: ConnectionSummary[] };
   connections: { connections: ConnectionSummary[] };

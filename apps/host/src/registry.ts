@@ -7,10 +7,10 @@ import type { FileChangeNotice, FileToolConfig, FileTools } from "./builtins/ser
 import type { SessionWorkspaces, SQLiteStore } from "./builtins/services/session-store.ts";
 
 // 仅声明宿主消费的结构；替换件不必继承内置类，也不需要实现其私有状态。
-export type Storage = SessionRepository & Partial<Pick<SQLiteStore, "readQueue" | "writeQueue" | "latestCompact" | "saveCompact" | "undoCompact">> & { recoverInterrupted?(): ReadonlySet<string> } & Pick<SQLiteStore,
+export type Storage = SessionRepository & Partial<Pick<SQLiteStore, "readProviders" | "writeProviders" | "readQueue" | "writeQueue" | "latestCompact" | "saveCompact" | "undoCompact">> & { recoverInterrupted?(): ReadonlySet<string> } & Pick<SQLiteStore,
   "workspaces" | "sessionCwd" | "saveApproval" | "resolveApproval" | "listApprovals">;
 export type Gateway = Pick<ModelGateway,
-  "addConnection" | "listConnections" | "buildModel" | "streamFnFor" | "egress">;
+  "addConnection" | "listConnections" | "buildModel" | "streamFnFor" | "egress"> & Partial<Pick<ModelGateway, "removeConnection" | "discoverModels">>;
 export type Engine = Pick<PiEngine, "run" | "abort">;
 export type Files = Pick<FileTools, "register">;
 

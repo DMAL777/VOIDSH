@@ -29,6 +29,9 @@ function metadata(row: Record<string, unknown>): SessionMetadata {
 const schema = `
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS model_settings (
+    id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, sealed BLOB NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
   );
@@ -100,6 +103,18 @@ export class SQLiteStore implements SessionRepository {
       this.db.close();
       throw error;
     }
+  }
+
+  readProviders() {
+    return this.db.prepare('SELECT revision, sealed FROM model_settings WHERE id=1').get() as
+      {revision:number;sealed:Uint8Array} | undefined;
+  }
+
+  writeProviders(revision: number, sealed: Uint8Array) {
+    const result = revision === 0
+      ? this.db.prepare('INSERT OR IGNORE INTO model_settings VALUES (1,1,?)').run(sealed)
+      : this.db.prepare('UPDATE model_settings SET revision=revision+1, sealed=? WHERE id=1 AND revision=?').run(sealed, revision);
+    return result.changes === 1;
   }
 
   async createSession(id: SessionId, workspaceId?: string): Promise<SessionMetadata> {

@@ -242,8 +242,9 @@ function mount({ actions, read, listen, watch }) {
     const signature = JSON.stringify(s.connections);
     if (signature !== connections) {
       connections = signature;
+      if (!menu.hidden && input.value.startsWith('/model ')) suggest();
       select.replaceChildren(...s.connections.map(c => {
-        const option = el('option', '', c.id + ' · ' + c.modelId);
+        const option = el('option', '', (c.providerName || c.id) + ' · ' + c.modelId);
         option.value = c.id;
         return option;
       }));
